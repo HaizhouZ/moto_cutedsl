@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cuteOpt"
+version = "0.1.0"
+description = "Batched trajectory optimization architecture on kCuteDSL with directed-graph ProblemFormulation (cycles allowed)."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "kCuteDSL",
+]
+
+[tool.uv.sources]
+kCuteDSL = { path = "../CuteDSL_Lint", editable = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-xdist>=3.6.0",
+    "pytest-testmon>=2.1.0",
+    "hypothesis>=6.115.0",
+    "crosshair-tool>=0.0.80",
+    "ruff>=0.8.0",
+    "basedpyright>=1.22.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cuteOpt"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "PIE", "PT", "RET", "SIM", "RUF", "PGH"]
+
+[tool.ruff.lint.isort]
+required-imports = ["from __future__ import annotations"]
+combine-as-imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "cuda: tests requiring live NVIDIA CUDA GPU and nvidia-cutlass-dsl runtime",
+    "symbolic: tests invoking CrossHair Z3 symbolic execution",
+]
+
+[tool.pyright]
+pythonVersion = "3.12"
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+reportMissingImports = "warning"
+reportMissingTypeStubs = "none"
+reportUnknownMemberType = "none"
+reportUnknownVariableType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownLambdaType = "none"
+
+[tool.kcutedsl]
+strict_ci = true
+lint_paths = ["src"]
+test_paths = ["tests"]
+enforced_modules = [
+    "src/cuteOpt/workspace.py",
+    "src/cuteOpt/functions",
+    "src/cuteOpt/backends/rollout",
+    "src/cuteOpt/backends/linalg",
+    "src/cuteOpt/optimizers/sampling",
+    "src/cuteOpt/optimizers/grad",
+    "src/cuteOpt/optimizers/sqp",
+]

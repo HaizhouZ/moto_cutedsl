@@ -1,0 +1,83 @@
+source_roots = ["src"]
+exact = true
+forbid_circular_dependencies = true
+
+[[modules]]
+path = "cuteOpt"
+depends_on = [
+    "cuteOpt.contracts",
+    "cuteOpt.workspace",
+]
+
+[[modules]]
+path = "cuteOpt.contracts"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.workspace"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.model"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.functions"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.backends"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.backends.rollout"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.backends.linalg"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.optimizers"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.optimizers.sampling"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.optimizers.grad"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.optimizers.sqp"
+depends_on = []
+
+[[interfaces]]
+expose = [
+    "VariableSpec",
+    "ProblemEdge",
+    "ProblemNode",
+    "ProblemFormulation",
+    "ZeroOrderFunctions",
+    "FirstOrderFunctions",
+    "SecondOrderFunctions",
+    "RolloutBackend",
+    "LinearAlgebraBackend",
+    "Optimizer",
+    "ViolationError",
+]
+from = ["cuteOpt.contracts"]
+
+[[interfaces]]
+expose = [
+    "OptimizationWorkspaceSpec",
+    "WorldWorkspace",
+    "SolverWorkspace",
+    "CaptureWorkspace",
+    "OptimizationWorkspace",
+    "WorkspaceLifetime",
+    "binding_change",
+    "require_lifetime",
+]
+from = ["cuteOpt.workspace"]

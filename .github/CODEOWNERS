@@ -1,0 +1,11 @@
+# Copy to `.github/CODEOWNERS` and enable "Require review from Code Owners"
+# in GitHub Branch Protection Rules to prevent AI agents or contributors from
+# weakening static typing, module boundaries, or CI gates.
+
+pyproject.toml          @maintainers
+tach.toml               @maintainers
+AGENTS.md               @maintainers
+skills/                 @maintainers
+.pre-commit-config.yaml @maintainers
+.github/workflows/      @maintainers
+.github/CODEOWNERS      @maintainers

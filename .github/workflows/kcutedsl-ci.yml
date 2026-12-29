@@ -1,0 +1,38 @@
+# Copy this workflow to `.github/workflows/kcutedsl-ci.yml` in any downstream CuTe DSL repo
+# and mark the `kcutedsl-gate` job as a Required Status Check in Branch Protection Rules.
+name: kCuteDSL Enforcement Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  kcutedsl-gate:
+    name: kCuteDSL Static, Symbolic & Property Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Verify lockfile consistency
+        run: uv lock --check
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run unified kCuteDSL gate
+        # Adjust --lint-paths to match your project layout.
+        # CrossHair runs automatically whenever @symbolic_verified models exist.
+        run: |
+          uv run --no-sync kcutedsl check \
+            --strict-ci \
+            --lint-paths src
