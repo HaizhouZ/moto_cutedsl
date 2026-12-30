@@ -11,6 +11,12 @@ dependencies = [
     "kCuteDSL",
 ]
 
+[project.optional-dependencies]
+symbolic = [
+    "casadi>=3.7",
+    "cusadi2 @ git+https://github.com/johnviljoen/cusadi2.git",
+]
+
 [tool.uv.sources]
 kCuteDSL = { git = "https://github.com/HaizhouZ/kcutedsl.git" }
 

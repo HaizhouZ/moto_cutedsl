@@ -734,6 +734,241 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         dlam_term = lam_all[:, offset + horizon] if has_term else None
         return node_steps, edge_dlams, dlam_init, dlam_term
 
+    def _is_same_state_dim(self, nodes: list[NodeBlock]) -> tuple[bool, int]:
+        nx = int(_BpOps.unwrap(nodes[0].Q).shape[1])
+        for nd in nodes[1:]:
+            if int(_BpOps.unwrap(nd.Q).shape[1]) != nx:
+                return False, 0
+        return True, nx
+
+    def _solve_blocks_bucketed(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        nx: int,
+        primal_reg: float,
+        dual_reg: float,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """Heterogeneous-``nu`` parallel BCE: bucketed condensation + unified ``reduce_batched``.
+
+        Groups stage nodes by exact ``nu`` (zero fake padding to ``max_nu``), solves each bucket's
+        primal Hessian in one fused ``SymmetricLdltSolver.solve`` call, assembles a single uniform
+        ``(B, M, nx, nx)`` SPD block-tridiagonal system across ALL edges, solves it in ``O(log T)``
+        parallel levels via ``reduce_batched``, and recovers ``(dx_t, du_t)`` per bucket.
+        """
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        horizon = len(edges)
+        q0 = unwrap(nodes[0].Q)
+        batch = int(q0.shape[0])
+        dev = q0.device
+        wrap: Any = type(nodes[0].Q) if hasattr(nodes[0].Q, "unwrap") else (lambda t: t)
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+        eye_x_b = eye_x.expand(batch, nx, nx)
+        has_init = nodes[0].has_init_anchor
+        has_term = nodes[horizon].has_term_anchor
+        offset = 1 if has_init else 0
+        m_blocks = offset + horizon + (1 if has_term else 0)
+
+        # Group stage node indices by exact control dim `nu` (no padding!)
+        buckets: dict[int, list[int]] = {}
+        for t in range(horizon):
+            nu_t = int(unwrap(nodes[t].R).shape[1])
+            buckets.setdefault(nu_t, []).append(t)
+
+        d_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        l_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        u_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        rhs_all = q0.new_zeros((batch, m_blocks, nx))
+        if dual_reg != 0.0:
+            d_all = d_all + (dual_reg * eye_x).unsqueeze(1)
+
+        res_e = unwrap(bk.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1))
+        rhs_all[:, offset : offset + horizon] = res_e
+        if has_init:
+            rhs_all[:, 0] = unwrap(nodes[0].r_init)
+
+        # Cache per-bucket factorized inverses for parallel primal recovery
+        bucket_cache: list[tuple[int, list[int], Any, Any, Any]] = []
+        for nu_k, idxs in sorted(buckets.items()):
+            cnt = len(idxs)
+            b_cnt = batch * cnt
+            q_b = (
+                unwrap(
+                    bk.cat(tuple(wrap(unwrap(nodes[t].Q).unsqueeze(1)) for t in idxs), dim=1)
+                ).reshape(b_cnt, nx, nx)
+                + primal_reg * eye_x
+            )
+            g_x_b = unwrap(
+                bk.cat(tuple(wrap(unwrap(nodes[t].q).unsqueeze(1)) for t in idxs), dim=1)
+            ).reshape(b_cnt, nx)
+            jsrc_b = unwrap(
+                bk.cat(tuple(wrap(unwrap(edges[t].J_src).unsqueeze(1)) for t in idxs), dim=1)
+            ).reshape(b_cnt, nx, nx)
+
+            e_in_x_list: list[Any] = []
+            for t in idxs:
+                if t == 0:
+                    e_in_x_list.append(
+                        wrap((eye_x_b if has_init else q0.new_zeros((batch, nx, nx))).unsqueeze(1))
+                    )
+                else:
+                    e_in_x_list.append(wrap(unwrap(edges[t - 1].J_dst).unsqueeze(1)))
+            e_in_x_b = unwrap(bk.cat(tuple(e_in_x_list), dim=1)).reshape(b_cnt, nx, nx)
+
+            if nu_k > 0:
+                eye_u = unwrap(bk.eye(nu_k, dtype="float64", device=dev)).unsqueeze(0)
+                r_b = (
+                    unwrap(
+                        bk.cat(tuple(wrap(unwrap(nodes[t].R).unsqueeze(1)) for t in idxs), dim=1)
+                    ).reshape(b_cnt, nu_k, nu_k)
+                    + primal_reg * eye_u
+                )
+                m_b = unwrap(
+                    bk.cat(tuple(wrap(unwrap(nodes[t].M).unsqueeze(1)) for t in idxs), dim=1)
+                ).reshape(b_cnt, nx, nu_k)
+                g_u_b = unwrap(
+                    bk.cat(tuple(wrap(unwrap(nodes[t].r).unsqueeze(1)) for t in idxs), dim=1)
+                ).reshape(b_cnt, nu_k)
+                ju_b = unwrap(
+                    bk.cat(tuple(wrap(unwrap(edges[t].J_u).unsqueeze(1)) for t in idxs), dim=1)
+                ).reshape(b_cnt, nx, nu_k)
+
+                top_b = unwrap(bk.cat((wrap(q_b), wrap(m_b)), dim=-1))
+                bot_b = unwrap(bk.cat((wrap(m_b.transpose(-1, -2)), wrap(r_b)), dim=-1))
+                h_b = unwrap(bk.cat((wrap(top_b), wrap(bot_b)), dim=-2))
+                g_b = unwrap(bk.cat((wrap(g_x_b), wrap(g_u_b)), dim=-1))
+                e_out_b = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1))
+                e_in_b = unwrap(
+                    bk.cat((wrap(e_in_x_b), wrap(q0.new_zeros((b_cnt, nx, nu_k)))), dim=-1)
+                )
+            else:
+                h_b = q_b
+                g_b = g_x_b
+                e_out_b = jsrc_b
+                e_in_b = e_in_x_b
+
+            rhs_b = unwrap(
+                bk.cat(
+                    (
+                        wrap(g_b.unsqueeze(-1)),
+                        wrap(e_in_b.transpose(-1, -2)),
+                        wrap(e_out_b.transpose(-1, -2)),
+                    ),
+                    dim=-1,
+                )
+            )
+            sol_b = SymmetricLdltSolver.solve(h_b, rhs_b)
+            hinv_g_b = sol_b[:, :, 0]
+            hinv_in_b = sol_b[:, :, 1 : 1 + nx]
+            hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
+
+            d_out_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
+            r_out_b = (
+                unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_g_b.unsqueeze(-1))))
+                .squeeze(-1)
+                .reshape(batch, cnt, nx)
+            )
+            l_src_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
+            d_in_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
+            r_in_b = (
+                unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_g_b.unsqueeze(-1))))
+                .squeeze(-1)
+                .reshape(batch, cnt, nx)
+            )
+            u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
+
+            for pos, t in enumerate(idxs):
+                out_i = offset + t
+                d_all[:, out_i] = d_all[:, out_i] + d_out_b[:, pos]
+                rhs_all[:, out_i] = rhs_all[:, out_i] - r_out_b[:, pos]
+                if t == 0:
+                    if has_init:
+                        d_all[:, 0] = d_all[:, 0] + d_in_b[:, pos]
+                        rhs_all[:, 0] = rhs_all[:, 0] - r_in_b[:, pos]
+                        u_all[:, 0] = u_dst_b[:, pos]
+                        l_all[:, 1] = l_src_b[:, pos]
+                else:
+                    in_i = offset + t - 1
+                    d_all[:, in_i] = d_all[:, in_i] + d_in_b[:, pos]
+                    rhs_all[:, in_i] = rhs_all[:, in_i] - r_in_b[:, pos]
+                    u_all[:, in_i] = u_dst_b[:, pos]
+                    l_all[:, out_i] = l_src_b[:, pos]
+
+            bucket_cache.append((nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b))
+
+        # Terminal node (single (B, nx, nx) fused LDL^T solve)
+        q_term = unwrap(nodes[horizon].Q) + primal_reg * eye_x
+        g_term = unwrap(nodes[horizon].q)
+        e_in_term = unwrap(edges[horizon - 1].J_dst)
+        rhs_t_parts: list[Any] = [wrap(g_term.unsqueeze(-1)), wrap(e_in_term.transpose(-1, -2))]
+        if has_term:
+            rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
+        sol_term = SymmetricLdltSolver.solve(q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)))
+        hinv_g_term = sol_term[:, :, 0]
+        hinv_in_term = sol_term[:, :, 1 : 1 + nx]
+        hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
+        last_e = offset + horizon - 1
+        d_all[:, last_e] = d_all[:, last_e] + unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
+        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
+            bk.bmm(wrap(e_in_term), wrap(hinv_g_term.unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            t_idx = offset + horizon
+            d_all[:, t_idx] = d_all[:, t_idx] + unwrap(bk.bmm(wrap(eye_x_b), wrap(hinv_out_term)))
+            rhs_all[:, t_idx] = unwrap(nodes[horizon].r_term) - unwrap(
+                bk.bmm(wrap(eye_x_b), wrap(hinv_g_term.unsqueeze(-1)))
+            ).squeeze(-1)
+            u_all[:, last_e] = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_out_term)))
+            l_all[:, t_idx] = hinv_in_term
+
+        # ONE single O(log T) parallel BCE solve across ALL heterogeneous edges!
+        self._last_plan = self._build_bcr_plan(m_blocks)
+        lam_all = self.reduce_batched(d_all, l_all, u_all, rhs_all, wrap)
+
+        # Parallel primal recovery per exact `nu` bucket
+        node_steps: list[tuple[Any, Any]] = [(None, None)] * (horizon + 1)
+        for nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b in bucket_cache:
+            cnt = len(idxs)
+            b_cnt = batch * cnt
+            ny_k = nx + nu_k
+            lam_in_list = [
+                wrap(
+                    (
+                        lam_all[:, 0]
+                        if (t == 0 and has_init)
+                        else (q0.new_zeros((batch, nx)) if t == 0 else lam_all[:, offset + t - 1])
+                    ).unsqueeze(1)
+                )
+                for t in idxs
+            ]
+            lam_out_list = [wrap(lam_all[:, offset + t].unsqueeze(1)) for t in idxs]
+            lam_in_b = unwrap(bk.cat(tuple(lam_in_list), dim=1)).reshape(b_cnt, nx, 1)
+            lam_out_b = unwrap(bk.cat(tuple(lam_out_list), dim=1)).reshape(b_cnt, nx, 1)
+            dy_b = (
+                -hinv_g_b
+                - unwrap(bk.bmm(wrap(hinv_in_b), wrap(lam_in_b))).squeeze(-1)
+                - unwrap(bk.bmm(wrap(hinv_out_b), wrap(lam_out_b))).squeeze(-1)
+            ).reshape(batch, cnt, ny_k)
+            for pos, t in enumerate(idxs):
+                node_steps[t] = (dy_b[:, pos, :nx], dy_b[:, pos, nx:ny_k])
+
+        dy_term = -hinv_g_term - unwrap(
+            bk.bmm(wrap(hinv_in_term), wrap(lam_all[:, last_e].unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            dy_term = dy_term - unwrap(
+                bk.bmm(wrap(hinv_out_term), wrap(lam_all[:, offset + horizon].unsqueeze(-1)))
+            ).squeeze(-1)
+        node_steps[horizon] = (dy_term, None)
+        dlam_init = lam_all[:, 0] if has_init else None
+        edge_dlams = [lam_all[:, offset + t] for t in range(horizon)]
+        dlam_term = lam_all[:, offset + horizon] if has_term else None
+        return node_steps, edge_dlams, dlam_init, dlam_term
+
     def solve_blocks(
         self,
         nodes: list[NodeBlock],
@@ -757,6 +992,15 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 edges,
                 nx=nx_h,
                 nu=nu_h,
+                primal_reg=primal_reg,
+                dual_reg=dual_reg,
+            )
+        same_nx, nx_s = self._is_same_state_dim(nodes)
+        if same_nx:
+            return self._solve_blocks_bucketed(
+                nodes,
+                edges,
+                nx=nx_s,
                 primal_reg=primal_reg,
                 dual_reg=dual_reg,
             )
@@ -1365,12 +1609,13 @@ class BackwardPassFactory(ContractBase):
         num_chunks = int(getattr(plan, "num_chunks", 1))
         if mode == "riccati":
             return RiccatiBackwardPass(backend)
-        if mode == "bce":
+        if mode in ("bce", "bucketed_runs"):
             return BlockCyclicElimination(backend)
         if mode == "hybrid":
             return HybridRiccatiBceBackwardPass(backend, num_chunks=num_chunks)
         raise ValueError(
-            f"Unsupported backward_mode {mode!r}; expected one of ('riccati', 'hybrid', 'bce')."
+            f"Unsupported backward_mode {mode!r}; "
+            "expected one of ('riccati', 'hybrid', 'bce', 'bucketed_runs')."
         )
 
 

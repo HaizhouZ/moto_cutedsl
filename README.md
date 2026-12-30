@@ -4,13 +4,26 @@
 
 Agentic-optimized trajectory optimizer collection based on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), directed-graph `ProblemFormulation` / heterogeneous `OCPGraph` (cycles and nesting allowed), orthogonal `ConstraintHandlingSpec` presets (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), unified `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), fused FP64 `SymmetricLdltKernel` (`n <= 64`), shared `O(log T)` `ParallelAffineScan`, polymorphic `BCE`/`Hybrid` residual fusion (`1.569 ms` end-to-end `T=256` on RTX 4090 `CudaGraphRunner`, `syncs == 0`), `CompiledStageFunc` hot-path guard, out-of-the-box `ScheduleDefaults` + `ScheduleAutotuner`, PMM-backed IPOPT Sec. 3.3 `FeasibilityRestorationPhase`, single generic `SubBlockSolver`, and single unified `LqOptimizer`.
 
-## Quick Start (Zero Config)
+## Quick Start (Declarative, Zero Config)
 
 ```python
+from moto_cutedsl import OCPBuilder
 from moto_cutedsl.solver import LqOptimizer
+from moto_cutedsl.symbolic import SymbolicEdgeConstraint
 
-opt = LqOptimizer(spec, formulation, backend=backend, autotune=True)
-result = opt.solve()  # auto-selects & caches optimal BCE/Hybrid/LDLT plan
+ocp = OCPBuilder("go2_gait", batch_size=4)
+x_st = ocp.sym("x_stance", 12)
+u_st = ocp.sym("u_stance", 12)
+x_fl = ocp.sym("x_flight", 12)
+
+n0 = ocp.add_node("stance", state=x_st, input=u_st, vars=(x_st, u_st))
+n1 = ocp.add_node("flight", state=x_fl, input=0, vars=(x_fl,))
+eq = SymbolicEdgeConstraint(lambda x_k, x_next: x_next - x_k)  # dims inferred
+formulation = ocp.add_edge(n0, n1, eq).build()
+
+result = LqOptimizer(spec, formulation, backend=backend, autotune=True).solve()
+state = ocp.node_state_view(n0, flat_solution)
+x_val, u_val = state[x_st], state[u_st]
 ```
 
 ## Documentation

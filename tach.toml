@@ -75,6 +75,13 @@ depends_on = [
 ]
 
 [[modules]]
+path = "moto_cutedsl.symbolic"
+depends_on = [
+    "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.fused",
+]
+
+[[modules]]
 path = "moto_cutedsl.rollout"
 depends_on = [
     "moto_cutedsl.model",
@@ -133,7 +140,9 @@ expose = [
     "FirstOrderFunctions",
     "SecondOrderFunctions",
     "DynamicsFunc",
+    "EdgeEqualityFunc",
     "CostFunc",
+    "ConstraintExpr",
     "ConstraintFunc",
     "BoundaryFunc",
     "TerminalCostFunc",
@@ -158,8 +167,12 @@ expose = [
     "Globalization",
     "LqocStep",
     "LqocEval",
+    "OCPBuilder",
     "OCPGraph",
     "OCPGraphEdge",
+    "StateView",
+    "SymVar",
+    "VarExpr",
     "Optimizer",
     "ParallelAffineScan",
     "ViolationError",

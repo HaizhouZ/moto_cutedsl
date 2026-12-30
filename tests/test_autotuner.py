@@ -152,3 +152,124 @@ def test_lq_optimizer_zero_config_default_and_autotune_rtx4090() -> None:
     res_auto = opt_auto.solve()
     assert res_auto.is_converged()
     assert opt_auto.selected_plan is not None
+
+
+def test_autotuner_submodule_scopes_and_cache_isolation() -> None:
+    """Scoped tuning restricts candidate axes, isolates cache keys, and fails closed."""
+    hw = HardwareSpec()
+    tuner = ScheduleAutotuner()
+
+    # Invalid / empty scopes fail closed
+    with pytest.raises(ValueError, match="Unknown autotune scope"):
+        ScheduleAutotuner.candidates(hw, batch_size=4, horizon=64, nx=8, scope="bogus")
+    with pytest.raises(ValueError, match="must not be empty"):
+        ScheduleAutotuner.candidates(hw, batch_size=4, horizon=64, nx=8, scope=())
+
+    # scope="backward": varies only (backward_mode, num_chunks)
+    bw_cands = ScheduleAutotuner.candidates(hw, batch_size=4, horizon=64, nx=8, scope="backward")
+    assert len({(c.backward_mode, c.num_chunks) for c in bw_cands}) >= 3
+    assert {c.symbolic_parallel_mode for c in bw_cands} == {"auto"}
+
+    # scope="recurrence": fixes backward, varies only recurrence_mode
+    rec_cands = ScheduleAutotuner.candidates(hw, batch_size=4, horizon=64, nx=8, scope="recurrence")
+    assert len({(c.backward_mode, c.num_chunks) for c in rec_cands}) == 1
+    assert {c.recurrence_mode for c in rec_cands} == {
+        "sequential",
+        "parallel_scan",
+        "fused_with_bce",
+    }
+
+    # scope="symbolic": fixes backward/recurrence, varies only symbolic_parallel_mode
+    sym_cands = ScheduleAutotuner.candidates(
+        hw,
+        batch_size=4,
+        horizon=1,
+        nx=12,
+        scope="symbolic",
+        num_levels=9,
+        max_level_width=66,
+        peak_live_slots=90,
+        total_insts=196,
+    )
+    assert len({(c.backward_mode, c.num_chunks) for c in sym_cands}) == 1
+    assert {c.symbolic_parallel_mode for c in sym_cands} == {"batch", "stage", "level"}
+
+    # SMEM overflow excludes "level"
+    sym_big = ScheduleAutotuner.candidates(
+        hw,
+        batch_size=4,
+        horizon=1,
+        nx=12,
+        scope="symbolic",
+        num_levels=9,
+        max_level_width=66,
+        peak_live_slots=5000,
+    )
+    assert {c.symbolic_parallel_mode for c in sym_big} == {"batch", "stage"}
+
+    # Multi-scope tuple ("backward", "symbolic")
+    combo_cands = ScheduleAutotuner.candidates(
+        hw,
+        batch_size=4,
+        horizon=16,
+        nx=8,
+        scope=("symbolic", "backward"),
+        num_levels=9,
+        max_level_width=66,
+        peak_live_slots=90,
+    )
+    assert len({(c.backward_mode, c.num_chunks) for c in combo_cands}) >= 3
+    assert {c.symbolic_parallel_mode for c in combo_cands} == {"batch", "stage", "level"}
+
+    # Independent cache keys: tuning symbolic does not collide with or overwrite backward
+    k_bw = ScheduleAutotuner.cache_key(hw, batch_size=4, horizon=64, nx=8, scope="backward")
+    k_sym = ScheduleAutotuner.cache_key(hw, batch_size=4, horizon=64, nx=8, scope="symbolic")
+    k_all = ScheduleAutotuner.cache_key(hw, batch_size=4, horizon=64, nx=8, scope="all")
+    assert len({k_bw, k_sym, k_all}) == 3
+
+    bw_best = tuner.tune(
+        hw,
+        batch_size=4,
+        horizon=64,
+        nx=8,
+        scope="backward",
+        measure_fn=lambda p: (0.4 if p.backward_mode == "bce" else 1.2, 1e-12),
+    )
+    sym_best = tuner.tune(
+        hw,
+        batch_size=4,
+        horizon=64,
+        nx=8,
+        scope="symbolic",
+        num_levels=9,
+        max_level_width=66,
+        peak_live_slots=90,
+        measure_fn=lambda p: (0.1 if p.symbolic_parallel_mode == "stage" else 0.9, 1e-12),
+    )
+    assert bw_best.backward_mode == "bce"
+    assert sym_best.symbolic_parallel_mode == "stage"
+    assert len(tuner.to_dict()) == 2
+
+    # Retuning only "symbolic" preserves cached "backward" entry untouched
+    sym_retuned = tuner.tune(
+        hw,
+        batch_size=4,
+        horizon=64,
+        nx=8,
+        scope="symbolic",
+        num_levels=9,
+        max_level_width=66,
+        peak_live_slots=90,
+        force_retune=True,
+        measure_fn=lambda p: (0.05 if p.symbolic_parallel_mode == "level" else 0.9, 1e-12),
+    )
+    assert sym_retuned.symbolic_parallel_mode == "level"
+    bw_cached = tuner.tune(
+        hw,
+        batch_size=4,
+        horizon=64,
+        nx=8,
+        scope="backward",
+        measure_fn=lambda _p: (_ for _ in ()).throw(AssertionError("backward cache must stay")),
+    )
+    assert bw_cached == bw_best

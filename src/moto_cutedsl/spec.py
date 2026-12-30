@@ -1251,6 +1251,822 @@ class ParallelAffineScan(ContractBase):
         return out
 
 
+class EdgeEqualityFunc(ContractBase):
+    """Focused edge equality contract ``f(x_src, x_dst[, u_src, p]) = 0`` (stackable per edge)."""
+
+    def solver_kind(self) -> str | None:
+        return None
+
+    @abstractmethod
+    def eval_and_linearize(
+        self,
+        state_src: CuteTensorLike,
+        state_dst: CuteTensorLike,
+        control_src: CuteTensorLike,
+        params: CuteTensorLike,
+        out_residual: CuteTensorLike,
+        out_jac_src: CuteTensorLike,
+        out_jac_dst: CuteTensorLike,
+        out_jac_control: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None: ...
+
+
+class _BuilderZeroOrderStub(ZeroOrderFunctions, ContractBase):
+    """Minimal topology descriptor for ``OCPBuilder`` (zero compute fallback)."""
+
+    def __init__(self, state_dim: int, input_dim: int) -> None:
+        super().__init__()
+        self._x_spec = VariableSpec(name="x", shape=(state_dim,), dtype=DType.FLOAT64)
+        self._u_spec = VariableSpec(name="u", shape=(input_dim,), dtype=DType.FLOAT64)
+
+    def state_spec(self) -> VariableSpec:
+        return self._x_spec
+
+    def input_spec(self) -> VariableSpec:
+        return self._u_spec
+
+    def dynamics(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        params: CuteTensorLike,
+        out_next_state: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        _ = (state, control, params, out_next_state, stream)
+        raise NotImplementedError("Use formulation.funcs['<node>.dynamics'] small-func contract.")
+
+    def constraints(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        params: CuteTensorLike,
+        out_residual: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        _ = (state, control, params, out_residual, stream)
+        raise NotImplementedError(
+            "Use formulation.funcs['<node>.constraints'] small-func contract."
+        )
+
+    def cost(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        params: CuteTensorLike,
+        out_cost: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        _ = (state, control, params, out_cost, stream)
+        raise NotImplementedError("Use formulation.funcs['<node>.cost'] small-func contract.")
+
+
+@dataclass(frozen=True)
+class ConstraintExpr(ContractBase):
+    """Operator-built constraint ``lhs <op> rhs`` (``op in {'==', '<=', '>='}``).
+
+    Zero CasADi imports: works identically for typed ``SymVar`` handles, arithmetic
+    ``VarExpr`` combinations, and pluggable symbolic expressions.
+    """
+
+    op: str
+    lhs: object
+    rhs: object
+    vars: tuple[SymVar, ...] = ()
+
+    @property
+    def kind(self) -> str:
+        return "equality" if self.op == "==" else "inequality"
+
+    @property
+    def normalized_op(self) -> str:
+        return "==" if self.op == "==" else "<="
+
+    def referenced_nodes(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for v in self.vars:
+            if v.node_name is not None and v.node_name not in seen:
+                seen.append(v.node_name)
+        return tuple(seen)
+
+    @staticmethod
+    def collect_vars(obj: object) -> tuple[SymVar, ...]:
+        if isinstance(obj, SymVar):
+            return (obj,)
+        if isinstance(obj, VarExpr):
+            return obj.vars
+        return ()
+
+    @staticmethod
+    def merge_vars(a: object, b: object) -> tuple[SymVar, ...]:
+        out: list[SymVar] = []
+        for item in ConstraintExpr.collect_vars(a) + ConstraintExpr.collect_vars(b):
+            if not any(x.name == item.name and x.node_name == item.node_name for x in out):
+                out.append(item)
+        return tuple(out)
+
+
+class VarExpr(ContractBase):
+    """Lightweight arithmetic expression over ``SymVar`` handles supporting ``== <= >=``."""
+
+    def __init__(self, op: str, lhs: object, rhs: object = None) -> None:
+        super().__init__()
+        self.op = op
+        self.lhs = lhs
+        self.rhs = rhs
+        self.vars: tuple[SymVar, ...] = ConstraintExpr.merge_vars(lhs, rhs)
+
+    def __sub__(self, other: object) -> VarExpr:
+        return VarExpr("-", self, other)
+
+    def __rsub__(self, other: object) -> VarExpr:
+        return VarExpr("-", other, self)
+
+    def __add__(self, other: object) -> VarExpr:
+        return VarExpr("+", self, other)
+
+    def __radd__(self, other: object) -> VarExpr:
+        return VarExpr("+", other, self)
+
+    def __neg__(self) -> VarExpr:
+        return VarExpr("neg", self)
+
+    def __mul__(self, other: object) -> VarExpr:
+        return VarExpr("*", self, other)
+
+    def __rmul__(self, other: object) -> VarExpr:
+        return VarExpr("*", other, self)
+
+    def __eq__(self, other: object) -> ConstraintExpr:  # type: ignore[override]
+        return ConstraintExpr(
+            op="==", lhs=self, rhs=other, vars=ConstraintExpr.merge_vars(self, other)
+        )
+
+    def __le__(self, other: object) -> ConstraintExpr:
+        return ConstraintExpr(
+            op="<=", lhs=self, rhs=other, vars=ConstraintExpr.merge_vars(self, other)
+        )
+
+    def __ge__(self, other: object) -> ConstraintExpr:
+        return ConstraintExpr(
+            op=">=", lhs=self, rhs=other, vars=ConstraintExpr.merge_vars(self, other)
+        )
+
+
+class SymVar(VariableSpec, ContractBase):
+    """Typed variable handle supporting ``==``, ``<=``, ``>=`` and arithmetic expressions."""
+
+    def __init__(
+        self,
+        name: str,
+        shape: tuple[int, ...],
+        dtype: DType = DType.FLOAT64,
+        *,
+        node_name: str | None = None,
+    ) -> None:
+        super().__init__(name=name, shape=shape, dtype=dtype)
+        object.__setattr__(self, "node_name", node_name)
+
+    node_name: str | None = None
+
+    def bind_node(self, node_name: str) -> SymVar:
+        """Return a handle copy tagged with its owning graph node."""
+        return SymVar(self.name, self.shape, self.dtype, node_name=node_name)
+
+    def __hash__(self) -> int:
+        return hash((self.name, self.shape, self.dtype, self.node_name))
+
+    def __sub__(self, other: object) -> VarExpr:
+        return VarExpr("-", self, other)
+
+    def __rsub__(self, other: object) -> VarExpr:
+        return VarExpr("-", other, self)
+
+    def __add__(self, other: object) -> VarExpr:
+        return VarExpr("+", self, other)
+
+    def __radd__(self, other: object) -> VarExpr:
+        return VarExpr("+", other, self)
+
+    def __neg__(self) -> VarExpr:
+        return VarExpr("neg", self)
+
+    def __mul__(self, other: object) -> VarExpr:
+        return VarExpr("*", self, other)
+
+    def __rmul__(self, other: object) -> VarExpr:
+        return VarExpr("*", other, self)
+
+    def __eq__(self, other: object) -> ConstraintExpr:  # type: ignore[override]
+        return ConstraintExpr(
+            op="==", lhs=self, rhs=other, vars=ConstraintExpr.merge_vars(self, other)
+        )
+
+    def __le__(self, other: object) -> ConstraintExpr:
+        return ConstraintExpr(
+            op="<=", lhs=self, rhs=other, vars=ConstraintExpr.merge_vars(self, other)
+        )
+
+    def __ge__(self, other: object) -> ConstraintExpr:
+        return ConstraintExpr(
+            op=">=", lhs=self, rhs=other, vars=ConstraintExpr.merge_vars(self, other)
+        )
+
+
+class OCPBuilder(ContractBase):
+    """Moto-style declarative OCP graph builder with inferred variable dimensions.
+
+    Backend-agnostic (zero CasADi/CusADi2 imports): works identically with analytic,
+    compiled, or symbolic small-func entries. Stackable ``add_constraint`` and
+    ``add_edge_equality`` calls store multiple independent funcs in the single
+    ``ProblemFormulation.funcs`` container without requiring ``(nx, nu, nr)`` on every func.
+    """
+
+    def __init__(
+        self,
+        name: str = "ocp",
+        *,
+        batch_size: int = 1,
+        horizon: int = 1,
+        state: int | VariableSpec | object | None = None,
+        input: int | VariableSpec | object | None = None,
+        params: int | VariableSpec | object | None = None,
+    ) -> None:
+        super().__init__()
+        if not name.strip():
+            raise ViolationError("OCPBuilder.name must not be whitespace-only")
+        if batch_size <= 0:
+            raise ViolationError("OCPBuilder.batch_size must be positive")
+        if horizon <= 0:
+            raise ViolationError("OCPBuilder.horizon must be positive")
+        self._name = name
+        self._batch_size = batch_size
+        self._horizon = horizon
+        self._state_dim: int | None = None
+        self._input_dim: int | None = None
+        self._param_dim: int = 0
+        self._syms: dict[str, VariableSpec] = {}
+        self._graph_nodes: list[tuple[str, int, int, tuple[VariableSpec, ...]]] = []
+        self._graph_edges: list[tuple[str, str]] = []
+        self._node_vars: dict[str, tuple[VariableSpec, ...]] = {}
+        self._dynamics: list[tuple[ContractBase, tuple[str, ...] | None, str | None]] = []
+        self._costs: list[tuple[ContractBase, tuple[str, ...] | None, str | None]] = []
+        self._term_costs: list[tuple[ContractBase, str | None, str | None]] = []
+        self._constraints: list[tuple[ContractBase, tuple[str, ...] | None, str | None]] = []
+        self._edge_eqs: list[
+            tuple[ContractBase, tuple[tuple[str, str], ...] | None, str | None]
+        ] = []
+        self._boundaries: list[tuple[ContractBase, str | None, str | None]] = []
+        self._subject_constraints: list[tuple[ConstraintExpr, str | None]] = []
+        self.declare_vars(state=state, input=input, params=params)
+
+    @staticmethod
+    def _infer_dim(spec_or_val: int | VariableSpec | object | None) -> int | None:
+        if spec_or_val is None:
+            return None
+        if isinstance(spec_or_val, bool):
+            raise ViolationError("Variable dimension must be an integer, VariableSpec, or tensor")
+        if isinstance(spec_or_val, int):
+            if spec_or_val <= 0:
+                raise ViolationError(f"Variable dimension must be positive, got {spec_or_val}")
+            return spec_or_val
+        if isinstance(spec_or_val, VariableSpec):
+            dim = 1
+            for s in spec_or_val.shape:
+                dim *= int(s)
+            return dim
+        shape: Any = getattr(spec_or_val, "shape", None)
+        if shape is not None and len(shape) >= 1:
+            return int(shape[-1])
+        raise ViolationError(f"Cannot infer variable dimension from {type(spec_or_val).__name__}")
+
+    def declare_vars(
+        self,
+        *,
+        state: int | VariableSpec | object | None = None,
+        input: int | VariableSpec | object | None = None,
+        params: int | VariableSpec | object | None = None,
+    ) -> OCPBuilder:
+        """Declare or infer ``(state, input, params)`` dimensions once for the whole graph."""
+        sd = OCPBuilder._infer_dim(state)
+        ud = (
+            0
+            if (isinstance(input, int) and not isinstance(input, bool) and input == 0)
+            else (OCPBuilder._infer_dim(input))
+        )
+        pd = OCPBuilder._infer_dim(params)
+        if sd is not None:
+            self._state_dim = sd
+        if ud is not None:
+            self._input_dim = ud
+        if pd is not None:
+            self._param_dim = pd
+        return self
+
+    def sym(
+        self,
+        name: str,
+        init_or_shape: int | tuple[int, ...] | VariableSpec | object | None = None,
+        *,
+        dtype: DType = DType.FLOAT64,
+    ) -> SymVar:
+        """Declare a named typed variable handle with inferred shape (zero CasADi leak).
+
+        Also updates ``self._state_dim`` / ``self._input_dim`` / ``self._param_dim`` when
+        ``name`` matches ``"x"``/``"state"``, ``"u"``/``"input"``, or ``"p"``/``"params"``.
+        """
+        if not name.strip():
+            raise ViolationError("Variable name must not be whitespace-only")
+        if init_or_shape is None:
+            shape: tuple[int, ...] = (1,)
+        elif isinstance(init_or_shape, tuple):
+            shape = tuple(int(s) for s in init_or_shape)
+        elif isinstance(init_or_shape, int) and not isinstance(init_or_shape, bool):
+            shape = (init_or_shape,)
+        elif isinstance(init_or_shape, VariableSpec):
+            shape = init_or_shape.shape
+        else:
+            raw_shape: Any = getattr(init_or_shape, "shape", None)
+            if raw_shape is not None and len(raw_shape) >= 1:
+                shape = (int(raw_shape[-1]),)
+            else:
+                raise ViolationError(
+                    f"Cannot infer shape for sym({name!r}) from {type(init_or_shape).__name__}"
+                )
+        spec = SymVar(name=name, shape=shape, dtype=dtype)
+        self._syms[name] = spec
+        key = name.strip().lower()
+        if key in ("x", "state"):
+            self._state_dim = OCPBuilder._infer_dim(spec)
+        elif key in ("u", "input"):
+            self._input_dim = OCPBuilder._infer_dim(spec)
+        elif key in ("p", "params"):
+            dim = OCPBuilder._infer_dim(spec)
+            if dim is not None:
+                self._param_dim = dim
+        return spec
+
+    def add_node(
+        self,
+        name: str,
+        *,
+        state: int | VariableSpec | object | None = None,
+        input: int | VariableSpec | object | None = None,
+        vars: tuple[VariableSpec, ...] = (),
+    ) -> str:
+        """Register a graph node with its own heterogeneous ``(state, input, vars)``."""
+        if not name.strip():
+            raise ViolationError("Node name must not be whitespace-only")
+        if any(existing == name for existing, _, _, _ in self._graph_nodes):
+            raise ViolationError(f"Duplicate node name {name!r}")
+        sd = OCPBuilder._infer_dim(state)
+        ud = (
+            0
+            if (isinstance(input, int) and not isinstance(input, bool) and input == 0)
+            else (OCPBuilder._infer_dim(input))
+        )
+        if sd is None:
+            for v in vars:
+                if v.name.lower().startswith("x") or "state" in v.name.lower():
+                    sd = OCPBuilder._infer_dim(v)
+                    break
+        if sd is None:
+            sd = self._state_dim
+        if sd is None:
+            raise ViolationError(
+                f"Could not infer state_dim for node {name!r}; pass state=... or vars=(x, ...)."
+            )
+        if ud is None:
+            for v in vars:
+                if v.name.lower().startswith("u") or "input" in v.name.lower():
+                    ud = OCPBuilder._infer_dim(v)
+                    break
+        if ud is None:
+            ud = 0
+        bound_vars: list[VariableSpec] = []
+        for v in vars:
+            if isinstance(v, SymVar):
+                object.__setattr__(v, "node_name", name)
+            self._syms[v.name] = v
+            bound_vars.append(v)
+        self._graph_nodes.append((name, sd, ud, tuple(bound_vars)))
+        self._node_vars[name] = tuple(bound_vars)
+        if self._state_dim is None:
+            self._state_dim = sd
+        if self._input_dim is None and ud > 0:
+            self._input_dim = ud
+        return name
+
+    def add_edge(
+        self,
+        src: str,
+        dst: str,
+        *edge_eqs: ContractBase,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Connect two nodes ``src -> dst`` (supports branching/merging/phase switches/cycles)."""
+        self._graph_edges.append((src, dst))
+        for idx, eq in enumerate(edge_eqs):
+            eq_label = (
+                name
+                if (name is not None and len(edge_eqs) == 1)
+                else (f"{name}_{idx}" if name is not None else None)
+            )
+            self._edge_eqs.append((eq, ((src, dst),), eq_label))
+        return self
+
+    def add_dynamics(
+        self,
+        fn: ContractBase,
+        *,
+        nodes: tuple[str, ...] | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Attach explicit or implicit dynamics to nodes (default: all nodes)."""
+        self._dynamics.append((fn, nodes, name))
+        return self
+
+    def add_cost(
+        self,
+        fn: ContractBase,
+        *,
+        nodes: tuple[str, ...] | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Attach stage cost to nodes (default: all nodes)."""
+        self._costs.append((fn, nodes, name))
+        return self
+
+    def add_terminal_cost(
+        self,
+        fn: ContractBase,
+        *,
+        node: str | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Attach terminal cost to a node (default: last node ``n_{T-1}``)."""
+        self._term_costs.append((fn, node, name))
+        return self
+
+    def add_constraint(
+        self,
+        fn: ContractBase,
+        *,
+        nodes: tuple[str, ...] | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Attach stackable inequality/stage constraint to nodes (default: all nodes)."""
+        self._constraints.append((fn, nodes, name))
+        return self
+
+    def add_edge_equality(
+        self,
+        fn: ContractBase,
+        *,
+        edges: tuple[tuple[str, str], ...] | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Attach stackable edge equality ``f(x_src, x_dst[, u_src, p]) = 0`` to edges."""
+        self._edge_eqs.append((fn, edges, name))
+        return self
+
+    def subject_to(
+        self,
+        constraint: ConstraintExpr | ContractBase,
+        *,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Unified declarative constraint entry accepting ``==``, ``<=``, ``>=`` expressions.
+
+        Automatically infers:
+        - Constraint kind: ``==`` -> equality, ``<=`` / ``>=`` -> inequality (normalized ``<= 0``).
+        - Graph attachment: 2 referenced nodes -> edge (auto-added if missing),
+          1 node -> boundary/node constraint, 0 nodes -> broadcast across all nodes.
+        """
+        if isinstance(constraint, ConstraintExpr):
+            nodes = constraint.referenced_nodes()
+            if len(nodes) == 2:
+                order = {nn: idx for idx, (nn, _, _, _) in enumerate(self._graph_nodes)}
+                a, b = nodes
+                src, dst = (a, b) if order.get(a, 0) <= order.get(b, 0) else (b, a)
+                if (src, dst) not in self._graph_edges:
+                    self._graph_edges.append((src, dst))
+            self._subject_constraints.append((constraint, name))
+            return self
+        if isinstance(constraint, EdgeEqualityFunc):
+            return self.add_edge_equality(constraint, name=name)
+        if isinstance(constraint, BoundaryFunc):
+            return self.add_boundary(constraint, name=name)
+        return self.add_constraint(constraint, name=name)
+
+    def add_boundary(
+        self,
+        fn: ContractBase,
+        *,
+        node: str | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Attach boundary anchor to a node (default: ``n_0``)."""
+        self._boundaries.append((fn, node, name))
+        return self
+
+    def _infer_dims_from_funcs(self) -> tuple[int, int]:
+        sd = self._state_dim
+        ud = self._input_dim
+        all_entries: list[ContractBase] = (
+            [f for f, _, _ in self._dynamics]
+            + [f for f, _, _ in self._costs]
+            + [f for f, _, _ in self._constraints]
+            + [f for f, _, _ in self._edge_eqs]
+            + [f for f, _, _ in self._term_costs]
+        )
+        for fn in all_entries:
+            if sd is None:
+                s_spec_fn = getattr(fn, "state_spec", None)
+                if callable(s_spec_fn):
+                    spec_s = s_spec_fn()
+                    if isinstance(spec_s, VariableSpec):
+                        sd = OCPBuilder._infer_dim(spec_s)
+                else:
+                    s_attr = getattr(fn, "state_dim", None)
+                    if isinstance(s_attr, int) and s_attr > 0:
+                        sd = s_attr
+            if ud is None:
+                u_spec_fn = getattr(fn, "input_spec", None)
+                if callable(u_spec_fn):
+                    spec_u = u_spec_fn()
+                    if isinstance(spec_u, VariableSpec):
+                        ud = OCPBuilder._infer_dim(spec_u)
+                else:
+                    u_attr = getattr(fn, "input_dim", None)
+                    if isinstance(u_attr, int) and u_attr > 0:
+                        ud = u_attr
+        if sd is None:
+            raise ViolationError(
+                "Could not infer state_dim; pass state=<tensor|VariableSpec|int> to OCPBuilder."
+            )
+        if ud is None:
+            ud = 0
+        return sd, ud
+
+    def _bind_if_needed(self, fn: ContractBase, state_dim: int, input_dim: int) -> ContractBase:
+        bind_fn: Any = getattr(fn, "bind", None)
+        if callable(bind_fn) and not bool(getattr(fn, "is_bound", True)):
+            bound: Any = bind_fn(
+                state_dim=state_dim,
+                input_dim=input_dim,
+                param_dim=self._param_dim,
+            )
+            return bound  # type: ignore[no-any-return]
+        return fn
+
+    def build(self) -> ProblemFormulation:
+        """Assemble the pure ``ProblemFormulation`` with a single ``funcs`` container."""
+        if self._graph_nodes:
+            nodes = tuple(
+                ProblemNode(
+                    name=nn,
+                    state=VariableSpec(name="x", shape=(sd,), dtype=DType.FLOAT64),
+                    input=VariableSpec(
+                        name="u_none" if ud == 0 else "u",
+                        shape=(max(1, ud),),
+                        dtype=DType.FLOAT64,
+                    ),
+                    funcs=_BuilderZeroOrderStub(sd, max(1, ud)),
+                )
+                for nn, sd, ud, _ in self._graph_nodes
+            )
+            node_dims = {nn: (sd, ud) for nn, sd, ud, _ in self._graph_nodes}
+            node_names = tuple(nn for nn, _, _, _ in self._graph_nodes)
+            edges = tuple(ProblemEdge(src=s, dst=d) for s, d in self._graph_edges)
+            edge_pairs = tuple((e.src, e.dst) for e in edges)
+            state_dim, input_dim = self._graph_nodes[0][1], self._graph_nodes[0][2]
+        else:
+            state_dim, input_dim = self._infer_dims_from_funcs()
+            stub = _BuilderZeroOrderStub(state_dim, max(1, input_dim))
+            x_spec = VariableSpec(name="x", shape=(state_dim,), dtype=DType.FLOAT64)
+            u_spec = VariableSpec(name="u", shape=(max(1, input_dim),), dtype=DType.FLOAT64)
+            node_names = tuple(f"n_{t}" for t in range(self._horizon))
+            nodes = tuple(
+                ProblemNode(name=nn, state=x_spec, input=u_spec, funcs=stub) for nn in node_names
+            )
+            node_dims = dict.fromkeys(node_names, (state_dim, input_dim))
+            edges = tuple(
+                ProblemEdge(src=node_names[t], dst=node_names[t + 1])
+                for t in range(self._horizon - 1)
+            )
+            edge_pairs = tuple((e.src, e.dst) for e in edges)
+        funcs: dict[str, ContractBase] = {}
+
+        for fn, target_nodes, label in self._dynamics:
+            for nn in target_nodes if target_nodes is not None else node_names:
+                n_sd, n_ud = node_dims.get(nn, (state_dim, input_dim))
+                bound = self._bind_if_needed(fn, n_sd, n_ud)
+                if label is not None:
+                    key = f"{nn}.{label}"
+                else:
+                    k_i = 0
+                    key = f"{nn}.dynamics"
+                    while key in funcs:
+                        k_i += 1
+                        key = f"{nn}.dynamics_{k_i}"
+                funcs[key] = bound
+
+        for fn, target_nodes, label in self._costs:
+            for nn in target_nodes if target_nodes is not None else node_names:
+                n_sd, n_ud = node_dims.get(nn, (state_dim, input_dim))
+                bound = self._bind_if_needed(fn, n_sd, n_ud)
+                if label is not None:
+                    key = f"{nn}.{label}"
+                else:
+                    k_i = 0
+                    key = f"{nn}.cost"
+                    while key in funcs:
+                        k_i += 1
+                        key = f"{nn}.cost_{k_i}"
+                funcs[key] = bound
+
+        for idx, (fn, target_node, label) in enumerate(self._term_costs):
+            nn = target_node if target_node is not None else node_names[-1]
+            n_sd, n_ud = node_dims.get(nn, (state_dim, input_dim))
+            suffix = (
+                label
+                if label is not None
+                else ("terminal_cost" if idx == 0 else f"terminal_cost_{idx}")
+            )
+            funcs[f"{nn}.{suffix}"] = self._bind_if_needed(fn, n_sd, n_ud)
+
+        for fn, target_nodes, label in self._constraints:
+            for nn in target_nodes if target_nodes is not None else node_names:
+                n_sd, n_ud = node_dims.get(nn, (state_dim, input_dim))
+                bound = self._bind_if_needed(fn, n_sd, n_ud)
+                if label is not None:
+                    key = f"{nn}.{label}"
+                else:
+                    k_i = 0
+                    key = f"{nn}.constraints"
+                    while key in funcs:
+                        k_i += 1
+                        key = f"{nn}.constraints_{k_i}"
+                funcs[key] = bound
+
+        for idx, (fn, target_edges, label) in enumerate(self._edge_eqs):
+            suffix = label if label is not None else f"eq_{idx}"
+            for src, dst in target_edges if target_edges is not None else edge_pairs:
+                s_sd, s_ud = node_dims.get(src, (state_dim, input_dim))
+                funcs[f"{src}->{dst}.{suffix}"] = self._bind_if_needed(fn, s_sd, s_ud)
+
+        for idx, (fn, target_node, label) in enumerate(self._boundaries):
+            nn = target_node if target_node is not None else node_names[0]
+            suffix = (
+                label if label is not None else ("boundary_init" if idx == 0 else f"boundary_{idx}")
+            )
+            funcs[f"{nn}.{suffix}"] = fn
+
+        node_order = {nn: idx for idx, nn in enumerate(node_names)}
+        for idx, (expr, label) in enumerate(self._subject_constraints):
+            ref_nodes = expr.referenced_nodes()
+            tag = label if label is not None else f"{expr.kind}_{idx}"
+            if len(ref_nodes) == 2:
+                a, b = ref_nodes
+                src, dst = (a, b) if node_order.get(a, 0) <= node_order.get(b, 0) else (b, a)
+                funcs[f"{src}->{dst}.{tag}"] = expr
+            elif len(ref_nodes) == 1:
+                nn = ref_nodes[0]
+                prefix = "boundary_" if (nn == node_names[0] and expr.kind == "equality") else ""
+                funcs[f"{nn}.{prefix}{tag}"] = expr
+            else:
+                for nn in node_names:
+                    funcs[f"{nn}.{tag}"] = expr
+
+        return ProblemFormulation(
+            name=self._name,
+            nodes=nodes,
+            edges=edges,
+            funcs=funcs,
+            batch_size=self._batch_size,
+        )
+
+    def state_view(self, flat: Any | None = None) -> StateView:
+        """Create a handle-indexed :class:`StateView` for all ``.sym(...)`` handles."""
+        return StateView(tuple(self._syms.values()), flat=flat)
+
+    def node_state_view(self, node_name: str, flat: Any | None = None) -> StateView:
+        """Create a handle-indexed :class:`StateView` scoped to a single graph node."""
+        if node_name not in self._node_vars:
+            raise KeyError(
+                f"Unknown graph node {node_name!r}; registered: {sorted(self._node_vars)}"
+            )
+        return StateView(self._node_vars[node_name], flat=flat)
+
+
+class StateView(ContractBase):
+    """Moto-style handle-indexed view/deserializer over packed flat GPU tensors.
+
+    Supports ``state[x]``, ``state[x] = val``, ``pack()``, and ``unpack(flat)`` using
+    either ``VariableSpec`` handles, string names, or symbolic handles with ``.name()``.
+    Zero host-device sync and zero ``torch`` imports inside ``src/moto_cutedsl/``.
+    """
+
+    def __init__(self, specs: tuple[VariableSpec, ...], flat: Any | None = None) -> None:
+        super().__init__()
+        self._specs = specs
+        self._layout: dict[str, tuple[int, int]] = {}
+        offset = 0
+        for spec in specs:
+            dim = 1
+            for s in spec.shape:
+                dim *= int(s)
+            self._layout[spec.name] = (offset, offset + dim)
+            offset += dim
+        self._total_dim = offset
+        self._flat: Any = flat
+        self._buffers: dict[str, Any] = {}
+
+    @classmethod
+    def from_flat(cls, specs: tuple[VariableSpec, ...], flat: Any) -> StateView:
+        """Bind a ``StateView`` directly to a packed flat GPU tensor."""
+        return cls(specs, flat=flat)
+
+    @property
+    def total_dim(self) -> int:
+        return self._total_dim
+
+    @property
+    def specs(self) -> tuple[VariableSpec, ...]:
+        return self._specs
+
+    @staticmethod
+    def _resolve_key(handle: VariableSpec | str | tuple[str, object] | object) -> str:
+        if isinstance(handle, tuple) and len(handle) == 2:
+            return StateView._resolve_key(handle[1])
+        if isinstance(handle, str):
+            return handle
+        if isinstance(handle, VariableSpec):
+            return handle.name
+        is_scalar_fn = getattr(handle, "is_scalar", None)
+        if callable(is_scalar_fn) and not bool(is_scalar_fn()):
+            getitem_fn: Any = getattr(handle, "__getitem__", None)
+            if callable(getitem_fn):
+                elem = getitem_fn(0)
+                elem_name_fn = getattr(elem, "name", None)
+                if callable(elem_name_fn):
+                    raw = str(elem_name_fn())
+                    if raw.endswith("_0"):
+                        return raw[:-2]
+                    return raw
+        name_attr = getattr(handle, "name", None)
+        if callable(name_attr):
+            return str(name_attr())
+        if isinstance(name_attr, str):
+            return name_attr
+        raise KeyError(f"Cannot resolve StateView key from {type(handle).__name__}")
+
+    def _bounds(self, handle: VariableSpec | str | object) -> tuple[int, int]:
+        key = StateView._resolve_key(handle)
+        if key not in self._layout:
+            raise KeyError(f"Unknown variable {key!r}; registered: {sorted(self._layout)}")
+        return self._layout[key]
+
+    def __getitem__(self, handle: VariableSpec | str | object) -> Any:
+        key = StateView._resolve_key(handle)
+        if self._flat is not None:
+            lo, hi = self._bounds(key)
+            return self._flat[..., lo:hi]
+        if key in self._buffers:
+            return self._buffers[key]
+        raise KeyError(f"Variable {key!r} has no backing flat tensor or buffer.")
+
+    def __setitem__(self, handle: VariableSpec | str | object, value: Any) -> None:
+        key = StateView._resolve_key(handle)
+        if self._flat is not None:
+            lo, hi = self._bounds(key)
+            self._flat[..., lo:hi].copy_(value)
+            return
+        self._buffers[key] = value
+
+    def unpack(self, flat: Any) -> StateView:
+        """Return a new ``StateView`` bound to ``flat`` (zero-copy slice access)."""
+        return StateView(self._specs, flat=flat)
+
+    def pack(self, target: Any | None = None) -> Any:
+        """Return the packed flat tensor (optionally writing buffered entries into ``target``)."""
+        if target is not None:
+            for spec in self._specs:
+                if spec.name in self._buffers:
+                    lo, hi = self._layout[spec.name]
+                    target[..., lo:hi].copy_(self._buffers[spec.name])
+            return target
+        if self._flat is not None:
+            return self._flat
+        raise RuntimeError("No flat tensor bound; pass target=... to pack() or call unpack().")
+
+
 __all__ = [
     "BackwardPassBlockElimination",
     "BlockLinalgBackend",
@@ -1259,10 +2075,12 @@ __all__ = [
     "BoundaryFunc",
     "CompiledPipelineGuard",
     "CompiledStageFunc",
+    "ConstraintExpr",
     "ConstraintFunc",
     "CostFunc",
     "DynamicsFunc",
     "EdgeBlock",
+    "EdgeEqualityFunc",
     "ExecutionPlan",
     "ExplicitDynamics",
     "FirstOrderFunctions",
@@ -1276,6 +2094,7 @@ __all__ = [
     "LqocEval",
     "LqocStep",
     "NodeBlock",
+    "OCPBuilder",
     "OCPGraph",
     "OCPGraphEdge",
     "Optimizer",
@@ -1288,8 +2107,11 @@ __all__ = [
     "SecondOrderFunctions",
     "SparseBlockScheduler",
     "SparseLinearAlgebraBackend",
+    "StateView",
+    "SymVar",
     "SymmetricLdltSolver",
     "TerminalCostFunc",
+    "VarExpr",
     "VariableSpec",
     "ViolationError",
     "ZeroOrderFunctions",

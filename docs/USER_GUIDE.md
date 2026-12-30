@@ -10,21 +10,39 @@ uv sync
 
 `kCuteDSL` is pulled directly from `https://github.com/HaizhouZ/kcutedsl.git` as configured in `pyproject.toml`.
 
-## 2. Quick Start (True Zero-Config, 1 Flag)
-
-Users do **not** need to import `HardwareSpec`, `ScheduleOptimizer`, `ScheduleAutotuner`, `TileSchedulePlan`, or `BackwardPassFactory`:
+## 2. Quick Start (Declarative Graph, Zero Config)
 
 ```python
+from moto_cutedsl import OCPBuilder
 from moto_cutedsl.solver import LqOptimizer
+from moto_cutedsl.symbolic import SymbolicEdgeConstraint
 
-opt = LqOptimizer(spec, formulation, backend=backend, autotune=True)
-result = opt.solve()  # auto-tunes & caches best (backward_mode, num_chunks, recurrence_mode)
+# 1. Declare typed symbols once — zero manual (nx, nu, nr) on funcs
+ocp = OCPBuilder("go2_gait", batch_size=4)
+x_st = ocp.sym("x_stance", 12)
+u_st = ocp.sym("u_stance", 12)
+x_fl = ocp.sym("x_flight", 12)
+
+# 2. Build a heterogeneous graph (stance nu=12 -> flight nu=0)
+n0 = ocp.add_node("stance", state=x_st, input=u_st, vars=(x_st, u_st))
+n1 = ocp.add_node("flight", state=x_fl, input=0, vars=(x_fl,))
+eq = SymbolicEdgeConstraint(lambda x_k, x_next: x_next - x_k)
+formulation = ocp.add_edge(n0, n1, eq).build()
+
+# 3. Solve with 1-flag autotuning (auto-selects & caches optimal schedule)
+result = LqOptimizer(spec, formulation, backend=backend, autotune=True).solve()
+
+# 4. Deserialize results directly by handle (zero manual offset slicing)
+state = ocp.node_state_view(n0, flat_solution)
+x_val, u_val = state[x_st], state[u_st]
 ```
 
-- **`autotune=False` (default)**: automatically infers `(batch_size, horizon, nx, nu)` and selects the calibrated `ScheduleDefaults.plan(...)` out of the box.
-- **`autotune=True`**: automatically runs `ScheduleAutotuner` internally on first `solve()`, caches the winner across calls, and fails closed if no candidate is numerically valid.
+- **`autotune=False` (default)**: automatically infers problem dims and selects calibrated `ScheduleDefaults.plan(...)` out of the box.
+- **`autotune=True`**: runs `ScheduleAutotuner` internally on first `solve()`, caches the winner across calls, and fails closed if no candidate is numerically valid.
+- **Public surface**: core (`OCPBuilder`, `StateView`, `ProblemFormulation`, `OCPGraph`, `OptimizationResult`), symbolic (`SymbolicOcpBuilder`, `SymbolicEdgeConstraint`, `SymbolicDynamics`, `SymbolicImplicitDynamics`, `SymbolicCost`, `SymbolicConstraint`), scheduler (`ScheduleOptimizer`, `ScheduleAutotuner`, `ScheduleDefaults`, `GraphScheduleSummary`).
 
-## 3. Advanced: Manual Defaults & `ScheduleAutotuner`
+<details>
+<summary><h2>3. Advanced: Scoped Autotuning & Low-Level Primitives</h2></summary>
 
 When targeting a new GPU or problem shape, use `ScheduleAutotuner` with a real **`kCuteDSL.aot.CudaGraphRunner`** replay measurement callback. Candidates exceeding `max_residual` are rejected, and `tune(...)` fails closed with `ValueError` if no candidate is valid:
 
@@ -78,6 +96,8 @@ assert result.is_converged()
 ```
 
 Access results strictly through `moto_cutedsl.optimizers.results` (`result.node(name)`, `result.batch_item(b)`, `result.metrics`).
+
+</details>
 
 ## 6. End-to-End RTX 4090 `CudaGraphRunner` Replay Benchmarks (`syncs == 0`)
 

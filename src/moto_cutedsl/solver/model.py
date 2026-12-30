@@ -30,7 +30,7 @@ from moto_cutedsl.model import (
 from moto_cutedsl.optimizers.fused import (
     HardwareSpec,
     ScheduleAutotuner,
-    ScheduleDefaults,
+    ScheduleOptimizer,
     TileSchedulePlan,
 )
 from moto_cutedsl.optimizers.results import OptimizationResult
@@ -220,12 +220,9 @@ class LqOptimizer(Optimizer, ContractBase):
         self._autotune = bool(autotune)
         resolved_bp = backward_pass
         if backend is not None:
-            self._selected_plan = ScheduleDefaults.plan(
-                batch_size=spec.batch_size,
-                horizon=spec.horizon,
-                nx=spec.state_dim,
-                nu=spec.input_dim,
-            )
+            self._selected_plan = ScheduleOptimizer.plan_graph(
+                HardwareSpec(), formulation, batch_size=spec.batch_size
+            ).plan
             if resolved_bp is None and lqoc_solver is None and autotune:
                 resolved_bp = BackwardPassFactory.build(backend, self._selected_plan)
         self._backward_pass = resolved_bp
@@ -377,6 +374,36 @@ class LqOptimizer(Optimizer, ContractBase):
         )
         assert isinstance(res, OptimizationResult)
         self._last_result = res
+
+    def solve_blocks(
+        self,
+        nodes: list[Any],
+        edges: list[Any],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """Solve a heterogeneous or homogeneous block-KKT step via the planner-selected solver."""
+        if self._backward_pass is None:
+            bk = self._backend
+            if bk is None:
+                raise RuntimeError("LqOptimizer.solve_blocks requires a backend.")
+            plan = (
+                self._selected_plan
+                if self._selected_plan is not None
+                else ScheduleOptimizer.plan_graph(
+                    HardwareSpec(), self._formulation, batch_size=self._spec.batch_size
+                ).plan
+            )
+            self._backward_pass = BackwardPassFactory.build(bk, plan)
+        return self._backward_pass.solve_blocks(
+            nodes,
+            edges,
+            primal_reg=primal_reg,
+            dual_reg=dual_reg,
+            stream=stream,
+        )
 
     def solve(
         self,
