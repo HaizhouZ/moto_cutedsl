@@ -63,6 +63,12 @@ path = "cuteOpt.optimizers.sqp"
 depends_on = []
 
 [[modules]]
+path = "cuteOpt.optimizers.fused"
+depends_on = [
+    "cuteOpt.model",
+]
+
+[[modules]]
 path = "cuteOpt.backward_pass"
 depends_on = [
     "cuteOpt.model",
@@ -136,6 +142,7 @@ expose = [
     "ScheduledLevel",
     "ExecutionPlan",
     "BlockLinalgBackend",
+    "BlockStructure",
     "NodeBlock",
     "EdgeBlock",
     "LQOCSolver",

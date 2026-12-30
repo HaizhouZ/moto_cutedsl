@@ -16,6 +16,15 @@ from kCuteDSL.contracts import ContractBase, ViolationError, host_contract, inva
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 
 
+class BlockStructure(ContractBase):
+    """Algebraic sparsity structure tag enabling zero-overhead block fast paths."""
+
+    GENERAL = "general"
+    DIAGONAL = "diagonal"
+    IDENTITY = "identity"
+    ZERO = "zero"
+
+
 @invariant(lambda self: len(self.name) > 0, "VariableSpec.name must be non-empty")
 @invariant(
     lambda self: len(self.shape) > 0 and all(dim > 0 for dim in self.shape),
@@ -1070,6 +1079,7 @@ class Optimizer(ContractBase):
 __all__ = [
     "BackwardPassBlockElimination",
     "BlockLinalgBackend",
+    "BlockStructure",
     "BlockTask",
     "BoundaryFunc",
     "ConstraintFunc",

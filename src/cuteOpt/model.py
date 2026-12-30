@@ -5,6 +5,7 @@ from __future__ import annotations
 from cuteOpt.spec import (
     BackwardPassBlockElimination,
     BlockLinalgBackend,
+    BlockStructure,
     BlockTask,
     BoundaryFunc,
     ConstraintFunc,
@@ -44,6 +45,7 @@ from cuteOpt.spec import (
 __all__ = [
     "BackwardPassBlockElimination",
     "BlockLinalgBackend",
+    "BlockStructure",
     "BlockTask",
     "BoundaryFunc",
     "ConstraintFunc",
