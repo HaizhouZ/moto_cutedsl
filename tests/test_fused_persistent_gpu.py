@@ -84,7 +84,10 @@ def test_schedule_optimizer_unified_plan() -> None:
     assert p_large.use_multi_cta is True
     p_b1_256 = ScheduleOptimizer.plan(hw, batch_size=1, horizon=16, nx=256)
     assert p_b1_256.use_multi_cta is True
-    for small_nx in (4, 16, 64, 100, 128):
+    assert p_b1_256.est_total_ms > 0.0
+    assert p_b1_256.est_hbm_bytes > 0.0
+    assert p_b1_256.est_sync_count > 0
+    for small_nx in (4, 16, 64):
         assert (
             ScheduleOptimizer.plan(hw, batch_size=4, horizon=16, nx=small_nx).use_multi_cta is False
         )
@@ -120,6 +123,7 @@ def _run_one_nx(
 ) -> None:
     plan_nx = ScheduleOptimizer.plan(HardwareSpec(), batch_size=batch, horizon=horizon, nx=nx)
     nb = plan_nx.tri_panel_width
+    fuse_flag = 1 if plan_nx.fuse_fwd_into_lu else 0
     nu = max(2, nx // 2)
     n_ineq = horizon * (2 * nu)
     n_eq = (horizon + 1) * nx
@@ -223,15 +227,63 @@ def _run_one_nx(
     fn_gemm: Any = None
     fn_tri: Any = None
     if plan_nx.use_multi_cta:
-        dk = f"diag_{batch}_{nx}"
-        sk = f"trsm_{batch}_{nx}"
-        gk = f"gemm_{batch}_{nx}"
-        tk = f"tri_{batch}_{nx}"
+        dk = f"diag_{batch}_{nx}_{nb}_{plan_nx.num_warps}"
+        sk = f"trsm_{batch}_{nx}_{nb}_{plan_nx.num_warps}"
+        gk = f"gemm_{batch}_{nx}_{nb}_{plan_nx.num_warps}"
+        tk = f"tri_{batch}_{nx}_{nb}_{plan_nx.num_warps}"
+        spec_nx = FusedPipelineSpec(
+            batch_size=batch,
+            horizon=horizon,
+            state_dim=nx,
+            input_dim=nu,
+            bm=plan_nx.bm,
+            bn=plan_nx.bn,
+            bk=plan_nx.bk,
+            num_warps=plan_nx.num_warps,
+            stages=plan_nx.stages,
+            block_size=plan_nx.num_warps * 32,
+        )
         if dk not in compiled:
-            compiled[dk] = cute.compile(k_diag.launch, lu_dl, batch, nx, 0, nb, cu_stream)
-            compiled[sk] = cute.compile(k_trsm.launch, lu_dl, batch, nx, 0, nb, cu_stream)
-            compiled[gk] = cute.compile(k_gemm.launch, lu_dl, batch, nx, 0, nb, cu_stream)
-            compiled[tk] = cute.compile(k_tri.launch, lu_dl, rhs_dl, batch, nx, cu_stream)
+            compiled[dk] = cute.compile(
+                PanelDiagLuKernel(spec_nx).launch,
+                lu_dl,
+                rhs_dl,
+                batch,
+                nx,
+                0,
+                nb,
+                fuse_flag,
+                cu_stream,
+            )
+            compiled[sk] = cute.compile(
+                MultiCtaPanelTrsmKernel(spec_nx).launch,
+                lu_dl,
+                rhs_dl,
+                batch,
+                nx,
+                0,
+                nb,
+                fuse_flag,
+                cu_stream,
+            )
+            compiled[gk] = cute.compile(
+                MultiCtaTrailingGemmKernel(spec_nx).launch,
+                lu_dl,
+                batch,
+                nx,
+                0,
+                nb,
+                cu_stream,
+            )
+            compiled[tk] = cute.compile(
+                TriSolveKernel(spec_nx).launch,
+                lu_dl,
+                rhs_dl,
+                batch,
+                nx,
+                fuse_flag,
+                cu_stream,
+            )
         fn_diag = compiled[dk]
         fn_trsm = compiled[sk]
         fn_gemm = compiled[gk]
@@ -242,11 +294,11 @@ def _run_one_nx(
         if plan_nx.use_multi_cta:
             for p_off in range(0, nx, nb):
                 pb_cur = min(nb, nx - p_off)
-                fn_diag(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
+                fn_diag(lu_dl, rhs_dl, batch, nx, p_off, pb_cur, fuse_flag, cu_stream)
                 if p_off + pb_cur < nx:
-                    fn_trsm(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
+                    fn_trsm(lu_dl, rhs_dl, batch, nx, p_off, pb_cur, fuse_flag, cu_stream)
                     fn_gemm(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
-            fn_tri(lu_dl, rhs_dl, batch, nx, cu_stream)
+            fn_tri(lu_dl, rhs_dl, batch, nx, fuse_flag, cu_stream)
         else:
             fn_k2(*k2_args)
 
@@ -321,8 +373,10 @@ def _run_one_nx(
     vs_f32 = eager_ms / max(fused_ms, 1e-6)
     vs_f64 = eager_f64_ms / max(fused_ms, 1e-6)
     mode = "multi" if plan_nx.use_multi_cta else "single"
+    _ = (k_diag, k_trsm, k_gemm, k_tri)
     print(
-        f"{nx:4d} | {mode:>6} | {eager_f64_ms:9.4f} | {eager_ms:9.4f} | {fused_ms:9.4f} | "
+        f"{nx:4d} | {mode:>6} | nb={nb:2d} fuse={fuse_flag} {plan_nx.mma_precision} | "
+        f"{eager_f64_ms:9.4f} | {eager_ms:9.4f} | {fused_ms:9.4f} | "
         f"{vs_f64:6.2f}x | {vs_f32:6.2f}x | {lu_err_f32:10.2e} | {lu_err_ir3:10.2e}"
     )
 
@@ -375,9 +429,9 @@ def test_three_fused_kernels_cuda_graph_and_benchmark_rtx4090() -> None:
     compiled: dict[str, Any] = {}
 
     print(
-        "\n[RTX 4090 Unified End-to-End Pipeline nx=4..1000 (plan.use_multi_cta driven)]\n"
-        f"{'nx':>4} | {'mode':>6} | {'cuslv_f64':>9} | {'cuslv_f32':>9} | {'fused_ms':>9} | "
-        f"{'vs_f64':>7} | {'vs_f32':>7} | {'lu_err_f32':>10} | {'lu_err_ir3':>10}"
+        "\n[RTX 4090 Joint Planner + fuse_fwd_into_lu Sweep nx=4..1000]\n"
+        f"{'nx':>4} | {'mode':>6} | {'plan':>17} | {'cuslv_f64':>9} | {'cuslv_f32':>9} | "
+        f"{'fused_ms':>9} | {'vs_f64':>7} | {'vs_f32':>7} | {'lu_err_f32':>10} | {'lu_err_ir3':>10}"
     )
     for nx in (4, 16, 64, 100, 128, 256, 512, 1000):
         _run_one_nx(

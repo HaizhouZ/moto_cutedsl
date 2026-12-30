@@ -61,6 +61,12 @@ class TileSchedulePlan(ContractBase):
     use_multi_cta: bool = False
     trsm_tiles: int = 0
     tri_panel_width: int = 32
+    fuse_fwd_into_lu: bool = False
+    lookahead: bool = False
+    mma_precision: str = "fp32"
+    est_total_ms: float = 0.0
+    est_hbm_bytes: float = 0.0
+    est_sync_count: int = 0
 
 
 @invariant(lambda self: self.batch_size > 0, "batch_size must be positive")
@@ -124,20 +130,25 @@ class ScheduleOptimizer(ContractBase):
     ) -> TileSchedulePlan:
         """Solve constrained tile selection over ``(BM, BN, BK, num_warps, stages)``."""
         candidates = (
+            (16, 16, 16, 4, 2),
             (32, 32, 32, 4, 2),
+            (32, 32, 32, 8, 2),
             (64, 64, 32, 4, 2),
             (64, 64, 32, 8, 2),
-            (64, 64, 16, 4, 2),
-            (128, 64, 32, 8, 2),
         )
         best: TileSchedulePlan | None = None
-        best_score = -1.0
+        best_cost_ms = float("inf")
         working_set = batch_size * horizon * nx * nx * elem_bytes * 4
         l2_fits = working_set <= hw.l2_bytes
         bcr_levels = max(1, math.ceil(math.log2(max(horizon, 2))))
         work_flops = float(batch_size * horizon) * (2.0 * (float(nx) ** 3) / 3.0)
         span_flops = float(bcr_levels) * (2.0 * (float(nx) ** 3) / 3.0)
         brent_bound = work_flops / float(hw.sms) + span_flops
+        bw_bytes_s = hw.peak_bw_gbps * 1e9
+        fp32_eff_s = hw.peak_fp32_tflops * 1e12 * 0.008
+        cta_flops_s = fp32_eff_s / float(hw.sms)
+        sync_s = 1.5e-6
+        launch_s = 12e-6
 
         for bm, bn, bk, warps, stages in candidates:
             smem = stages * (bm * bk + bk * bn) * elem_bytes + bm * bn * acc_bytes
@@ -147,10 +158,13 @@ class ScheduleOptimizer(ContractBase):
             regs_needed = threads * 64
             if regs_needed > hw.regs_per_sm:
                 continue
+            # Require s_diag (bm*bm) and s_vec (threads*bm) to fit SMEM for Multi-CTA TRSM
+            trsm_smem = (bm * bm + threads * bm) * elem_bytes
+            if trsm_smem > hw.smem_bytes:
+                continue
             occ_smem = hw.smem_bytes // smem
             occ_regs = hw.regs_per_sm // regs_needed
             occ = max(1, min(occ_smem, occ_regs, 8))
-            # Hong-Kung optimal ratio: FLOPs / bytes moved for one tiled GEMM/Schur step
             flops = 2.0 * float(bm * bn * bk)
             bytes_moved = float((bm * bk + bk * bn + bm * bn) * elem_bytes)
             intensity = flops / bytes_moved
@@ -160,38 +174,87 @@ class ScheduleOptimizer(ContractBase):
             t_n = (rem + bn - 1) // bn if rem > 0 else 0
             t_ctas = batch_size * t_m * t_n
             num_panels = max(1, (nx + bm - 1) // bm)
-            # First-principles single-CTA vs multi-CTA latency model (no nx threshold).
-            trailing_flops = float(batch_size) * 2.0 * float(rem) * float(rem) * float(bm)
-            cta_flops_s = (hw.peak_fp32_tflops * 1e12 * 0.008) / float(hw.sms)
+            lu_flops = float(batch_size) * (2.0 * (float(nx) ** 3) / 3.0)
             single_sms = float(max(1, min(batch_size, hw.sms)))
             multi_sms = float(max(1, min(t_ctas, hw.sms)))
-            t_single_s = trailing_flops / (single_sms * cta_flops_s)
-            launch_s = 30e-6
-            t_multi_s = (trailing_flops / (multi_sms * cta_flops_s)) + float(num_panels) * launch_s
+            t_single_s = lu_flops / (single_sms * cta_flops_s)
+            t_multi_s = (lu_flops / (multi_sms * cta_flops_s)) + float(num_panels) * 30e-6
             use_multi = (t_ctas > batch_size) and (t_multi_s < t_single_s)
             trsm_t = (rem + threads - 1) // threads if rem > 0 else 0
-            score = intensity * math.log2(1.0 + float(occ))
-            if score > best_score:
-                best_score = score
-                best = TileSchedulePlan(
-                    bm=bm,
-                    bn=bn,
-                    bk=bk,
-                    num_warps=warps,
-                    stages=stages,
-                    smem_bytes=smem,
-                    cta_occupancy=occ,
-                    hong_kung_io_ratio=hk_ratio,
-                    roofline_intensity=intensity,
-                    brent_upper_bound=brent_bound,
-                    l2_fits=l2_fits,
-                    trailing_tiles_m=t_m,
-                    trailing_tiles_n=t_n,
-                    trailing_ctas=t_ctas,
-                    use_multi_cta=use_multi,
-                    trsm_tiles=trsm_t,
-                    tri_panel_width=bm,
-                )
+
+            # Joint decision over fuse_fwd_into_lu & mma_precision (zero hardcoded nx thresholds)
+            n_f = float(nx)
+            b_f = float(batch_size)
+            for fuse_fwd in (False, True):
+                for mma_prec in ("fp32", "tf32"):
+                    prec_speed = 1.6 if (mma_prec == "tf32" and bm >= 32 and use_multi) else 1.0
+                    t_diag = (
+                        float(num_panels)
+                        * (2.0 * float(bm) ** 3 / 3.0)
+                        * b_f
+                        / (single_sms * cta_flops_s)
+                    )
+                    t_trsm = (
+                        (b_f * n_f * n_f * float(bm))
+                        / (max(1.0, float(min(2 * trsm_t * batch_size, hw.sms))) * cta_flops_s)
+                        if use_multi
+                        else 0.0
+                    )
+                    t_gemm = (
+                        (b_f * 2.0 * (n_f**3) / 3.0) / (multi_sms * cta_flops_s * prec_speed)
+                        if use_multi
+                        else 0.0
+                    )
+                    tri_passes = 1.0 if fuse_fwd else 2.0
+                    t_tri = tri_passes * (b_f * n_f * n_f) / (single_sms * cta_flops_s * 2.0)
+                    # HBM bytes: fusing forward pass eliminates reading L (0.5 * B * n^2 * elem)
+                    l_read_saved = (0.5 * b_f * n_f * n_f * float(elem_bytes)) if fuse_fwd else 0.0
+                    hbm_bytes = max(
+                        1.0,
+                        b_f * n_f * n_f * float(elem_bytes) * (1.0 + float(num_panels) * 0.25)
+                        - l_read_saved,
+                    )
+                    t_hbm = hbm_bytes / bw_bytes_s
+                    sync_cnt = (
+                        2 * num_panels * (bm + 1) + (num_panels if fuse_fwd else 2 * num_panels) * 3
+                    )
+                    t_sync = float(sync_cnt) * sync_s + float(num_panels) * launch_s * (
+                        1.0 if use_multi else 0.0
+                    )
+                    est_ms = (
+                        (t_diag + t_trsm + t_gemm + t_tri + t_hbm + t_sync) * 1e3
+                        if use_multi
+                        else (t_single_s + t_diag + t_tri + t_hbm) * 1e3
+                    )
+                    # Mild penalty for oversized panel SMEM vs occupancy
+                    est_ms = est_ms / math.log2(1.0 + float(occ))
+                    if est_ms < best_cost_ms:
+                        best_cost_ms = est_ms
+                        best = TileSchedulePlan(
+                            bm=bm,
+                            bn=bn,
+                            bk=bk,
+                            num_warps=warps,
+                            stages=stages,
+                            smem_bytes=smem,
+                            cta_occupancy=occ,
+                            hong_kung_io_ratio=hk_ratio,
+                            roofline_intensity=intensity,
+                            brent_upper_bound=brent_bound,
+                            l2_fits=l2_fits,
+                            trailing_tiles_m=t_m,
+                            trailing_tiles_n=t_n,
+                            trailing_ctas=t_ctas,
+                            use_multi_cta=use_multi,
+                            trsm_tiles=trsm_t,
+                            tri_panel_width=bm,
+                            fuse_fwd_into_lu=fuse_fwd,
+                            lookahead=use_multi and (num_panels >= 4),
+                            mma_precision=mma_prec,
+                            est_total_ms=est_ms,
+                            est_hbm_bytes=hbm_bytes,
+                            est_sync_count=sync_cnt,
+                        )
 
         if best is None:
             raise ValueError("No feasible tile schedule satisfies HardwareSpec constraints.")
