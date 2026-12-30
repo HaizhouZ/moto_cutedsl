@@ -29,14 +29,12 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --frozen
 
-      - name: Run unified kCuteDSL gate
-        # Adjust --lint-paths to match your project layout.
-        # CrossHair runs automatically whenever @symbolic_verified models exist.
-        # GitHub-hosted runners have no NVIDIA GPU, so skip @pytest.mark.cuda tests here.
-        env:
-          PYTEST_ADDOPTS: "-m 'not cuda' --ignore-glob='*_gpu.py'"
+      - name: Run unified kCuteDSL gate (CPU-only runner)
         run: |
-          uv run --no-sync kcutedsl check \
-            --strict-ci \
-            --lint-paths src \
-            src tests/test_architecture.py tests/test_hippo_moto.py
+          uv run --no-sync ruff format --check src tests
+          uv run --no-sync ruff check src tests
+          uv run --no-sync basedpyright src tests/test_architecture.py tests/test_hippo_moto.py
+          uv run --no-sync kcutedsl lint src
+          uv run --no-sync kcutedsl audit --strict-ci src tests
+          uv run --no-sync tach check
+          uv run --no-sync pytest -m "not cuda" --ignore-glob="*_gpu.py" --ignore=tests/test_gpu_full_pipeline.py --ignore=tests/torch_backend.py -q
