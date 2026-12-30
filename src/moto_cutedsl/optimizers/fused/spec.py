@@ -59,6 +59,8 @@ class TileSchedulePlan(ContractBase):
     trailing_tiles_n: int = 0
     trailing_ctas: int = 0
     use_multi_cta: bool = False
+    trsm_tiles: int = 0
+    tri_panel_width: int = 32
 
 
 @invariant(lambda self: self.batch_size > 0, "batch_size must be positive")
@@ -167,6 +169,7 @@ class ScheduleOptimizer(ContractBase):
             launch_s = 30e-6
             t_multi_s = (trailing_flops / (multi_sms * cta_flops_s)) + float(num_panels) * launch_s
             use_multi = (t_ctas > batch_size) and (t_multi_s < t_single_s)
+            trsm_t = (rem + threads - 1) // threads if rem > 0 else 0
             score = intensity * math.log2(1.0 + float(occ))
             if score > best_score:
                 best_score = score
@@ -186,6 +189,8 @@ class ScheduleOptimizer(ContractBase):
                     trailing_tiles_n=t_n,
                     trailing_ctas=t_ctas,
                     use_multi_cta=use_multi,
+                    trsm_tiles=trsm_t,
+                    tri_panel_width=bm,
                 )
 
         if best is None:

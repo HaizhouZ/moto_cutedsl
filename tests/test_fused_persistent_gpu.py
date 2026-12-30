@@ -30,9 +30,10 @@ from moto_cutedsl.optimizers.fused import (
     FusedPipelineSpec,
     FusedSolveAdapter,
     HardwareSpec,
+    MultiCtaPanelTrsmKernel,
     MultiCtaTrailingGemmKernel,
     NodeParallelFusedKernel,
-    PanelLuTrsmKernel,
+    PanelDiagLuKernel,
     PersistentBcrFactorSolveKernel,
     ScheduleOptimizer,
     StructuredBlockOps,
@@ -111,13 +112,14 @@ def _run_one_nx(
     k1: NodeParallelFusedKernel,
     k2: PersistentBcrFactorSolveKernel,
     k3: TailStateMachineFusedKernel,
-    k_panel: PanelLuTrsmKernel,
+    k_diag: PanelDiagLuKernel,
+    k_trsm: MultiCtaPanelTrsmKernel,
     k_gemm: MultiCtaTrailingGemmKernel,
     k_tri: TriSolveKernel,
     compiled: dict[str, Any],
 ) -> None:
     plan_nx = ScheduleOptimizer.plan(HardwareSpec(), batch_size=batch, horizon=horizon, nx=nx)
-    nb = plan_nx.bm
+    nb = plan_nx.tri_panel_width
     nu = max(2, nx // 2)
     n_ineq = horizon * (2 * nu)
     n_eq = (horizon + 1) * nx
@@ -216,18 +218,22 @@ def _run_one_nx(
 
     lu_dl = from_dlpack(lu_work, assumed_align=16)
     rhs_dl = from_dlpack(rhs_work, assumed_align=16)
-    fn_panel: Any = None
+    fn_diag: Any = None
+    fn_trsm: Any = None
     fn_gemm: Any = None
     fn_tri: Any = None
     if plan_nx.use_multi_cta:
-        pk = f"panel_{batch}_{nx}"
+        dk = f"diag_{batch}_{nx}"
+        sk = f"trsm_{batch}_{nx}"
         gk = f"gemm_{batch}_{nx}"
         tk = f"tri_{batch}_{nx}"
-        if pk not in compiled:
-            compiled[pk] = cute.compile(k_panel.launch, lu_dl, batch, nx, 0, nb, cu_stream)
+        if dk not in compiled:
+            compiled[dk] = cute.compile(k_diag.launch, lu_dl, batch, nx, 0, nb, cu_stream)
+            compiled[sk] = cute.compile(k_trsm.launch, lu_dl, batch, nx, 0, nb, cu_stream)
             compiled[gk] = cute.compile(k_gemm.launch, lu_dl, batch, nx, 0, nb, cu_stream)
             compiled[tk] = cute.compile(k_tri.launch, lu_dl, rhs_dl, batch, nx, cu_stream)
-        fn_panel = compiled[pk]
+        fn_diag = compiled[dk]
+        fn_trsm = compiled[sk]
         fn_gemm = compiled[gk]
         fn_tri = compiled[tk]
     torch.cuda.synchronize(device)
@@ -236,8 +242,9 @@ def _run_one_nx(
         if plan_nx.use_multi_cta:
             for p_off in range(0, nx, nb):
                 pb_cur = min(nb, nx - p_off)
-                fn_panel(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
+                fn_diag(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
                 if p_off + pb_cur < nx:
+                    fn_trsm(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
                     fn_gemm(lu_dl, batch, nx, p_off, pb_cur, cu_stream)
             fn_tri(lu_dl, rhs_dl, batch, nx, cu_stream)
         else:
@@ -353,7 +360,8 @@ def test_three_fused_kernels_cuda_graph_and_benchmark_rtx4090() -> None:
     k1 = NodeParallelFusedKernel(spec)
     k2 = PersistentBcrFactorSolveKernel(spec)
     k3 = TailStateMachineFusedKernel(spec)
-    k_panel = PanelLuTrsmKernel(spec)
+    k_diag = PanelDiagLuKernel(spec)
+    k_trsm = MultiCtaPanelTrsmKernel(spec)
     k_gemm = MultiCtaTrailingGemmKernel(spec)
     k_tri = TriSolveKernel(spec)
     k2_cfg = k2.launch_config(batch)
@@ -383,7 +391,8 @@ def test_three_fused_kernels_cuda_graph_and_benchmark_rtx4090() -> None:
             k1=k1,
             k2=k2,
             k3=k3,
-            k_panel=k_panel,
+            k_diag=k_diag,
+            k_trsm=k_trsm,
             k_gemm=k_gemm,
             k_tri=k_tri,
             compiled=compiled,

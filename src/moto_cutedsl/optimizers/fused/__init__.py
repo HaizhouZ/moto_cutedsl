@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from moto_cutedsl.optimizers.fused.components import FusedMathComponent
 from moto_cutedsl.optimizers.fused.kernel import (
+    MultiCtaPanelTrsmKernel,
     MultiCtaTrailingGemmKernel,
     NodeParallelFusedKernel,
+    PanelDiagLuKernel,
     PanelLuTrsmKernel,
     PersistentBcrFactorSolveKernel,
     TailStateMachineFusedKernel,
@@ -28,8 +30,10 @@ __all__ = [
     "FusedPipelineWorkspace",
     "FusedSolveAdapter",
     "HardwareSpec",
+    "MultiCtaPanelTrsmKernel",
     "MultiCtaTrailingGemmKernel",
     "NodeParallelFusedKernel",
+    "PanelDiagLuKernel",
     "PanelLuTrsmKernel",
     "PersistentBcrFactorSolveKernel",
     "ScheduleOptimizer",
