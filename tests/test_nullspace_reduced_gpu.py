@@ -11,10 +11,10 @@ from tests.test_hippo_moto_gpu import (
 )
 from tests.torch_backend import TensorHandle, TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.backward_pass import BlockCyclicElimination
-from cuteOpt.constraint_handling import ConstraintHandlingSpec, NullSpaceProjection
-from cuteOpt.globalization import FilterLineSearchGlobalization, MeritBacktrackGlobalization
-from cuteOpt.model import (
+from moto_cutedsl.backward_pass import BlockCyclicElimination
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec, NullSpaceProjection
+from moto_cutedsl.globalization import FilterLineSearchGlobalization, MeritBacktrackGlobalization
+from moto_cutedsl.model import (
     EdgeBlock,
     LqocEval,
     LqocStep,
@@ -22,9 +22,9 @@ from cuteOpt.model import (
     NodeBlock,
     ProblemFormulation,
 )
-from cuteOpt.optimizers.results import ConvergenceMetrics, OptimizationResult
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.results import ConvergenceMetrics, OptimizationResult
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _build_lqr_with_dense_ref(

@@ -14,21 +14,21 @@ from tests.test_implicit_dynamics_gpu import (
 )
 from tests.torch_backend import TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.constraint_handling import ConstraintHandlingSpec
-from cuteOpt.globalization import (
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec
+from moto_cutedsl.globalization import (
     FilterLineSearchGlobalization,
     MeritBacktrackGlobalization,
     TrustRegionGlobalization,
 )
-from cuteOpt.lqoc import (
+from moto_cutedsl.lqoc import (
     CompositeSubBlockSolver,
     LqocBaseState,
     SubBlockSolver,
     migrate_subblock_state,
 )
-from cuteOpt.optimizers.results import OptimizationResult
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.results import OptimizationResult
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _check_and_print(

@@ -1,7 +1,7 @@
 """Live RTX 4090 CUDA implementation of ``BlockLinalgBackend`` for tests.
 
-Lives outside ``src/cuteOpt`` so the entire ``cuteOpt`` package remains 100% sealed
-under ``enforced_modules = ["src/cuteOpt"]`` with zero ``torch`` / ``cuda.bindings`` /
+Lives outside ``src/moto_cutedsl`` so the entire ``moto_cutedsl`` package remains 100% sealed
+under ``enforced_modules = ["src/moto_cutedsl"]`` with zero ``torch`` / ``cuda.bindings`` /
 ``cute.compile`` imports.
 """
 
@@ -15,7 +15,7 @@ from cutlass.cute.runtime import from_dlpack
 from kCuteDSL.dsl import cute
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike
 
-from cuteOpt.model import BlockLinalgBackend
+from moto_cutedsl.model import BlockLinalgBackend
 
 _DTYPE_MAP: dict[str, torch.dtype] = {
     "float32": torch.float32,

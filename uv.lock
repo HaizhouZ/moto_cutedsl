@@ -159,39 +159,6 @@ wheels = [
 ]
 
 [[package]]
-name = "cuteopt"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "kcutedsl" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "basedpyright" },
-    { name = "crosshair-tool" },
-    { name = "hypothesis" },
-    { name = "pytest" },
-    { name = "pytest-testmon" },
-    { name = "pytest-xdist" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "kcutedsl", editable = "../CuteDSL_Lint" }]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "basedpyright", specifier = ">=1.22.0" },
-    { name = "crosshair-tool", specifier = ">=0.0.80" },
-    { name = "hypothesis", specifier = ">=6.115.0" },
-    { name = "pytest", specifier = ">=8.3.0" },
-    { name = "pytest-testmon", specifier = ">=2.1.0" },
-    { name = "pytest-xdist", specifier = ">=3.6.0" },
-    { name = "ruff", specifier = ">=0.8.0" },
-]
-
-[[package]]
 name = "execnet"
 version = "2.1.2"
 source = { registry = "https://pypi.org/simple" }
@@ -312,38 +279,13 @@ wheels = [
 [[package]]
 name = "kcutedsl"
 version = "0.1.0"
-source = { editable = "../CuteDSL_Lint" }
+source = { git = "https://github.com/HaizhouZ/kcutedsl.git#aec44f1e94dcb1ed5619ed365a57ba9ef019f90f" }
 dependencies = [
     { name = "ast-grep-cli" },
     { name = "beartype" },
     { name = "icontract" },
     { name = "tach" },
     { name = "typing-extensions" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "ast-grep-cli", specifier = ">=0.51.4" },
-    { name = "beartype", specifier = ">=0.23.1" },
-    { name = "cuda-python", marker = "extra == 'cuda'", specifier = ">=12.0.0" },
-    { name = "icontract", specifier = ">=2.7.3" },
-    { name = "nvidia-cutlass-dsl", marker = "extra == 'cuda'", specifier = ">=4.0.0" },
-    { name = "tach", specifier = ">=0.35.3" },
-    { name = "torch", marker = "extra == 'cuda'", specifier = ">=2.5.0" },
-    { name = "typing-extensions", specifier = ">=4.12.0" },
-]
-provides-extras = ["cuda"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "basedpyright", specifier = ">=1.22.0" },
-    { name = "crosshair-tool", specifier = ">=0.0.80" },
-    { name = "hypothesis", specifier = ">=6.115.0" },
-    { name = "pre-commit", specifier = ">=4.0.0" },
-    { name = "pytest", specifier = ">=8.3.0" },
-    { name = "pytest-testmon", specifier = ">=2.4.2" },
-    { name = "pytest-xdist", specifier = ">=3.9.0" },
-    { name = "ruff", specifier = ">=0.8.0" },
 ]
 
 [[package]]
@@ -378,6 +320,39 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz", hash = "sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba", size = 8729, upload-time = "2022-08-14T12:40:10.846Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", hash = "sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8", size = 9979, upload-time = "2022-08-14T12:40:09.779Z" },
+]
+
+[[package]]
+name = "moto-cutedsl"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "kcutedsl" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "basedpyright" },
+    { name = "crosshair-tool" },
+    { name = "hypothesis" },
+    { name = "pytest" },
+    { name = "pytest-testmon" },
+    { name = "pytest-xdist" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "kcutedsl", git = "https://github.com/HaizhouZ/kcutedsl.git" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "basedpyright", specifier = ">=1.22.0" },
+    { name = "crosshair-tool", specifier = ">=0.0.80" },
+    { name = "hypothesis", specifier = ">=6.115.0" },
+    { name = "pytest", specifier = ">=8.3.0" },
+    { name = "pytest-testmon", specifier = ">=2.1.0" },
+    { name = "pytest-xdist", specifier = ">=3.6.0" },
+    { name = "ruff", specifier = ">=0.8.0" },
 ]
 
 [[package]]

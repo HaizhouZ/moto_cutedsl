@@ -1,4 +1,4 @@
-# `cuteOpt` Unified Scheduling, Fusion & Persistence Design
+# `moto_cutedsl` Unified Scheduling, Fusion & Persistence Design
 
 > **Design constraint (non-negotiable):** **NO size-based kernel specialization** (no `if nx <= 16: kernel_small() else: kernel_large()`). A **single parameterized tiled persistent scheme** handles every problem size uniformly: small `nx` degenerates naturally to `1` tile; large `nx ≥ 100` streams across tiles along the **exact same code path**.
 

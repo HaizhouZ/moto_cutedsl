@@ -3,116 +3,116 @@ exact = true
 forbid_circular_dependencies = true
 
 [[modules]]
-path = "cuteOpt"
+path = "moto_cutedsl"
 depends_on = [
-    "cuteOpt.model",
-    "cuteOpt.optimizers.results",
-    "cuteOpt.workspace",
+    "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.results",
+    "moto_cutedsl.workspace",
 ]
 
 [[modules]]
-path = "cuteOpt.spec"
+path = "moto_cutedsl.spec"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.model"
+path = "moto_cutedsl.model"
 depends_on = [
-    "cuteOpt.spec",
+    "moto_cutedsl.spec",
 ]
 
 [[modules]]
-path = "cuteOpt.workspace"
+path = "moto_cutedsl.workspace"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.functions"
+path = "moto_cutedsl.functions"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.backends"
+path = "moto_cutedsl.backends"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.backends.rollout"
+path = "moto_cutedsl.backends.rollout"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.backends.linalg"
+path = "moto_cutedsl.backends.linalg"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.optimizers"
+path = "moto_cutedsl.optimizers"
 depends_on = [
-    "cuteOpt.optimizers.results",
+    "moto_cutedsl.optimizers.results",
 ]
 
 [[modules]]
-path = "cuteOpt.optimizers.results"
+path = "moto_cutedsl.optimizers.results"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.optimizers.sampling"
+path = "moto_cutedsl.optimizers.sampling"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.optimizers.grad"
+path = "moto_cutedsl.optimizers.grad"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.optimizers.sqp"
+path = "moto_cutedsl.optimizers.sqp"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.optimizers.fused"
+path = "moto_cutedsl.optimizers.fused"
 depends_on = [
-    "cuteOpt.model",
+    "moto_cutedsl.model",
 ]
 
 [[modules]]
-path = "cuteOpt.backward_pass"
+path = "moto_cutedsl.backward_pass"
 depends_on = [
-    "cuteOpt.model",
+    "moto_cutedsl.model",
 ]
 
 [[modules]]
-path = "cuteOpt.rollout"
+path = "moto_cutedsl.rollout"
 depends_on = []
 
 [[modules]]
-path = "cuteOpt.lqoc"
+path = "moto_cutedsl.lqoc"
 depends_on = [
-    "cuteOpt.backward_pass",
-    "cuteOpt.constraint_handling",
-    "cuteOpt.model",
-    "cuteOpt.optimizers.results",
-    "cuteOpt.optimizers.sqp",
-    "cuteOpt.rollout",
+    "moto_cutedsl.backward_pass",
+    "moto_cutedsl.constraint_handling",
+    "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.results",
+    "moto_cutedsl.optimizers.sqp",
+    "moto_cutedsl.rollout",
 ]
 
 [[modules]]
-path = "cuteOpt.constraint_handling"
+path = "moto_cutedsl.constraint_handling"
 depends_on = [
-    "cuteOpt.rollout",
+    "moto_cutedsl.rollout",
 ]
 
 [[modules]]
-path = "cuteOpt.globalization"
+path = "moto_cutedsl.globalization"
 depends_on = [
-    "cuteOpt.backward_pass",
-    "cuteOpt.constraint_handling",
-    "cuteOpt.model",
-    "cuteOpt.optimizers.results",
+    "moto_cutedsl.backward_pass",
+    "moto_cutedsl.constraint_handling",
+    "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.results",
 ]
 
 [[modules]]
-path = "cuteOpt.solver"
+path = "moto_cutedsl.solver"
 depends_on = [
-    "cuteOpt.constraint_handling",
-    "cuteOpt.globalization",
-    "cuteOpt.lqoc",
-    "cuteOpt.model",
-    "cuteOpt.optimizers.results",
-    "cuteOpt.optimizers.sqp",
+    "moto_cutedsl.constraint_handling",
+    "moto_cutedsl.globalization",
+    "moto_cutedsl.lqoc",
+    "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.results",
+    "moto_cutedsl.optimizers.sqp",
 ]
 
 [[interfaces]]
@@ -155,7 +155,7 @@ expose = [
     "Optimizer",
     "ViolationError",
 ]
-from = ["cuteOpt.model"]
+from = ["moto_cutedsl.model"]
 
 [[interfaces]]
 expose = [
@@ -168,7 +168,7 @@ expose = [
     "binding_change",
     "require_lifetime",
 ]
-from = ["cuteOpt.workspace"]
+from = ["moto_cutedsl.workspace"]
 
 [[interfaces]]
 expose = [
@@ -181,14 +181,14 @@ expose = [
     "RolloutCapabilities",
     "SimultaneousStepRollout",
 ]
-from = ["cuteOpt.rollout"]
+from = ["moto_cutedsl.rollout"]
 
 [[interfaces]]
 expose = [
     "BlockCyclicElimination",
     "RiccatiBackwardPass",
 ]
-from = ["cuteOpt.backward_pass"]
+from = ["moto_cutedsl.backward_pass"]
 
 [[interfaces]]
 expose = [
@@ -200,7 +200,7 @@ expose = [
     "migrate_pmm_to_ipm",
     "migrate_subblock_state",
 ]
-from = ["cuteOpt.lqoc"]
+from = ["moto_cutedsl.lqoc"]
 
 [[interfaces]]
 expose = [
@@ -219,7 +219,7 @@ expose = [
     "PmmParamUpdate",
     "ProximalParamUpdate",
 ]
-from = ["cuteOpt.constraint_handling"]
+from = ["moto_cutedsl.constraint_handling"]
 
 [[interfaces]]
 expose = [
@@ -229,7 +229,7 @@ expose = [
     "RestorationResult",
     "TrustRegionGlobalization",
 ]
-from = ["cuteOpt.globalization"]
+from = ["moto_cutedsl.globalization"]
 
 [[interfaces]]
 expose = [
@@ -237,7 +237,7 @@ expose = [
     "GpuPipelineState",
     "LqOptimizer",
 ]
-from = ["cuteOpt.solver"]
+from = ["moto_cutedsl.solver"]
 
 [[interfaces]]
 expose = [
@@ -249,4 +249,4 @@ expose = [
     "OCPGraphResult",
     "OptimizationResult",
 ]
-from = ["cuteOpt.optimizers.results"]
+from = ["moto_cutedsl.optimizers.results"]

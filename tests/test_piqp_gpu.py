@@ -14,7 +14,7 @@ from tests.test_hippo_moto_gpu import (
 )
 from tests.torch_backend import TorchCudaBlockLinalgBackend
 
-from cuteOpt.constraint_handling import (
+from moto_cutedsl.constraint_handling import (
     ConstraintHandlingSpec,
     ExplicitIpm,
     ImplicitIpm,
@@ -22,8 +22,8 @@ from cuteOpt.constraint_handling import (
     PiqpParamUpdate,
     PmmEquality,
 )
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def test_piqp_param_update_coupled_schedule() -> None:

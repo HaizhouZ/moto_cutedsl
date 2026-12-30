@@ -18,8 +18,8 @@ from kCuteDSL.contracts import ContractBase
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 from tests.torch_backend import TorchCudaBlockLinalgBackend
 
-from cuteOpt.constraint_handling import ConstraintHandlingSpec
-from cuteOpt.model import (
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec
+from moto_cutedsl.model import (
     BoundaryFunc,
     ConstraintFunc,
     CostFunc,
@@ -31,9 +31,9 @@ from cuteOpt.model import (
     VariableSpec,
     ZeroOrderFunctions,
 )
-from cuteOpt.optimizers.results import BatchItemResult, NodeResult, OptimizationResult
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.results import BatchItemResult, NodeResult, OptimizationResult
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _as_torch(handle: CuteTensorLike) -> torch.Tensor:

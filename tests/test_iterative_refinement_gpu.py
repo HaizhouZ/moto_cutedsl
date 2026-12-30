@@ -6,7 +6,7 @@ import pytest
 import torch
 from kCuteDSL.aot import CudaGraphRunner, CudaStream
 
-from cuteOpt.model import IterativeRefinement
+from moto_cutedsl.model import IterativeRefinement
 
 
 def _make_ill_conditioned_batch(

@@ -30,21 +30,21 @@ from tests.test_implicit_dynamics_gpu import (
 )
 from tests.torch_backend import TensorHandle, TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.constraint_handling import (
+from moto_cutedsl.constraint_handling import (
     BarrierUpdate,
     ConstraintHandlingSpec,
     FractionToBoundary,
     ParamUpdate,
     PmmParamUpdate,
 )
-from cuteOpt.globalization import FilterLineSearchGlobalization, MeritBacktrackGlobalization
-from cuteOpt.lqoc import (
+from moto_cutedsl.globalization import FilterLineSearchGlobalization, MeritBacktrackGlobalization
+from moto_cutedsl.lqoc import (
     CompositeSubBlockSolver,
     LqocBaseState,
     SubBlockSolver,
     migrate_subblock_state,
 )
-from cuteOpt.model import (
+from moto_cutedsl.model import (
     BoundaryFunc,
     ConstraintFunc,
     CostFunc,
@@ -56,8 +56,8 @@ from cuteOpt.model import (
     VariableSpec,
     ZeroOrderFunctions,
 )
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _make_spec(batch_size: int = 4, horizon: int = 10, max_iters: int = 80) -> SqpIpmSpec:

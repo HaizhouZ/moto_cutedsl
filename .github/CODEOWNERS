@@ -5,7 +5,6 @@
 pyproject.toml          @maintainers
 tach.toml               @maintainers
 AGENTS.md               @maintainers
-skills/                 @maintainers
 .pre-commit-config.yaml @maintainers
 .github/workflows/      @maintainers
 .github/CODEOWNERS      @maintainers

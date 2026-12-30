@@ -32,6 +32,9 @@ jobs:
       - name: Run unified kCuteDSL gate
         # Adjust --lint-paths to match your project layout.
         # CrossHair runs automatically whenever @symbolic_verified models exist.
+        # GitHub-hosted runners have no NVIDIA GPU, so skip @pytest.mark.cuda tests here.
+        env:
+          PYTEST_ADDOPTS: "-m 'not cuda'"
         run: |
           uv run --no-sync kcutedsl check \
             --strict-ci \

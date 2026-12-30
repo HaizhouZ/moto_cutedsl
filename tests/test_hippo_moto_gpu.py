@@ -3,7 +3,7 @@
 All dynamics, costs, inequality constraints, boundary anchors, and terminal costs are
 small single-responsibility contracts stored strictly inside ``ProblemFormulation.funcs``.
 ``HippoSqpSolver`` receives **only** ``(spec, formulation)`` and returns a strongly-typed
-``OptimizationResult`` from ``cuteOpt.optimizers.results``.
+``OptimizationResult`` from ``moto_cutedsl.optimizers.results``.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from kCuteDSL.contracts import ContractBase
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 from tests.torch_backend import TorchCudaBlockLinalgBackend
 
-from cuteOpt.model import (
+from moto_cutedsl.model import (
     BoundaryFunc,
     ConstraintFunc,
     CostFunc,
@@ -28,9 +28,9 @@ from cuteOpt.model import (
     VariableSpec,
     ZeroOrderFunctions,
 )
-from cuteOpt.optimizers.results import BatchItemResult, NodeResult, OptimizationResult
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.results import BatchItemResult, NodeResult, OptimizationResult
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _as_torch(handle: CuteTensorLike) -> torch.Tensor:

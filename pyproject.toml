@@ -3,16 +3,16 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "cuteOpt"
+name = "moto_cutedsl"
 version = "0.1.0"
-description = "Batched trajectory optimization architecture on kCuteDSL with directed-graph ProblemFormulation (cycles allowed)."
+description = "Agentic-optimized trajectory optimizer collection based on CuteDSL."
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "kCuteDSL",
 ]
 
 [tool.uv.sources]
-kCuteDSL = { path = "../CuteDSL_Lint", editable = true }
+kCuteDSL = { git = "https://github.com/HaizhouZ/kcutedsl.git" }
 
 [dependency-groups]
 dev = [
@@ -26,7 +26,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/cuteOpt"]
+packages = ["src/moto_cutedsl"]
 
 [tool.ruff]
 target-version = "py312"
@@ -70,5 +70,5 @@ strict_ci = true
 lint_paths = ["src"]
 test_paths = ["tests"]
 enforced_modules = [
-    "src/cuteOpt",
+    "src/moto_cutedsl",
 ]

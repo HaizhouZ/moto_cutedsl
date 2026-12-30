@@ -8,8 +8,8 @@ import pytest
 import torch
 from tests.torch_backend import TorchCudaBlockLinalgBackend
 
-from cuteOpt.backward_pass import BlockCyclicElimination, RiccatiBackwardPass
-from cuteOpt.model import BlockTask, EdgeBlock, NodeBlock, SparseBlockScheduler
+from moto_cutedsl.backward_pass import BlockCyclicElimination, RiccatiBackwardPass
+from moto_cutedsl.model import BlockTask, EdgeBlock, NodeBlock, SparseBlockScheduler
 
 
 def _build_lqr_blocks(

@@ -1,4 +1,4 @@
-"""Architecture contract tests for ``cuteOpt`` v1."""
+"""Architecture contract tests for ``moto_cutedsl`` v1."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from kCuteDSL.contracts import ContractBase, ViolationError
 from kCuteDSL.traits import ConceptError
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 
-from cuteOpt import (
+from moto_cutedsl import (
     CaptureWorkspace,
     ExplicitDynamics,
     FirstOrderFunctions,
@@ -107,7 +107,7 @@ def _make_node(name: str) -> ProblemNode:
 
 
 def test_no_selector_module_exists() -> None:
-    src_root = Path(__file__).resolve().parents[1] / "src" / "cuteOpt"
+    src_root = Path(__file__).resolve().parents[1] / "src" / "moto_cutedsl"
     assert not (src_root / "selector").exists()
     assert not (src_root / "selector.py").exists()
 
@@ -386,9 +386,9 @@ def test_tach_enforces_exact_module_boundaries(tmp_path: Path) -> None:
     shutil.copytree(repo_root / "src", tmp_repo / "src")
     shutil.copy2(repo_root / "tach.toml", tmp_repo / "tach.toml")
 
-    sampling_init = tmp_repo / "src" / "cuteOpt" / "optimizers" / "sampling" / "__init__.py"
+    sampling_init = tmp_repo / "src" / "moto_cutedsl" / "optimizers" / "sampling" / "__init__.py"
     sampling_init.write_text(
-        "from __future__ import annotations\nimport cuteOpt.optimizers.grad\n",
+        "from __future__ import annotations\nimport moto_cutedsl.optimizers.grad\n",
         encoding="utf-8",
     )
     bad_opt = subprocess.run(
@@ -404,9 +404,9 @@ def test_tach_enforces_exact_module_boundaries(tmp_path: Path) -> None:
         "from __future__ import annotations\n__all__: list[str] = []\n",
         encoding="utf-8",
     )
-    linalg_init = tmp_repo / "src" / "cuteOpt" / "backends" / "linalg" / "__init__.py"
+    linalg_init = tmp_repo / "src" / "moto_cutedsl" / "backends" / "linalg" / "__init__.py"
     linalg_init.write_text(
-        "from __future__ import annotations\nimport cuteOpt.functions\n",
+        "from __future__ import annotations\nimport moto_cutedsl.functions\n",
         encoding="utf-8",
     )
     bad_linalg = subprocess.run(

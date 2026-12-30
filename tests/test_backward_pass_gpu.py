@@ -14,13 +14,13 @@ from tests.test_implicit_dynamics_gpu import (
 )
 from tests.torch_backend import TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.backward_pass import BlockCyclicElimination, RiccatiBackwardPass
-from cuteOpt.constraint_handling import ConstraintHandlingSpec
-from cuteOpt.globalization import FilterLineSearchGlobalization
-from cuteOpt.lqoc import SubBlockSolver
-from cuteOpt.model import EdgeBlock, NodeBlock
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.backward_pass import BlockCyclicElimination, RiccatiBackwardPass
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec
+from moto_cutedsl.globalization import FilterLineSearchGlobalization
+from moto_cutedsl.lqoc import SubBlockSolver
+from moto_cutedsl.model import EdgeBlock, NodeBlock
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _make_spec(horizon: int = 10, batch_size: int = 4) -> SqpIpmSpec:
@@ -56,7 +56,7 @@ def test_riccati_and_block_cyclic_match_dense_kkt_rtx4090() -> None:
     ny = n_states + n_inputs
     ne = (horizon + 1) * nx
 
-    # Build NodeBlock / EdgeBlock lists directly (zero global KKT inside src/cuteOpt/)
+    # Build NodeBlock / EdgeBlock lists directly (zero global KKT inside src/moto_cutedsl/)
     Q = torch.zeros((batch, horizon, nx, nx), dtype=torch.float64, device=device)
     R = torch.zeros((batch, horizon, nu, nu), dtype=torch.float64, device=device)
     M = torch.zeros((batch, horizon, nx, nu), dtype=torch.float64, device=device)

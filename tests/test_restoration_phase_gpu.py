@@ -20,22 +20,22 @@ from tests.test_hippo_moto_gpu import build_batched_double_integrator_formulatio
 from tests.test_implicit_dynamics_gpu import build_implicit_damped_formulation
 from tests.torch_backend import TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.constraint_handling import ConstraintHandlingSpec
-from cuteOpt.globalization import (
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec
+from moto_cutedsl.globalization import (
     FeasibilityRestorationPhase,
     FilterLineSearchGlobalization,
 )
-from cuteOpt.lqoc import (
+from moto_cutedsl.lqoc import (
     CompositeSubBlockSolver,
     SubBlockSolver,
 )
-from cuteOpt.model import (
+from moto_cutedsl.model import (
     ConstraintFunc,
     ProblemFormulation,
     VariableSpec,
 )
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _make_spec(batch_size: int = 2, horizon: int = 6) -> SqpIpmSpec:

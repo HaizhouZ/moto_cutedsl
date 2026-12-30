@@ -16,12 +16,12 @@ from kCuteDSL.core import (
 )
 from kCuteDSL.traits import ConceptError
 
-from cuteOpt.optimizers.results import (
+from moto_cutedsl.optimizers.results import (
     ConvergenceMetrics,
     NodeLayoutEntry,
     OptimizationResult,
 )
-from cuteOpt.optimizers.sqp import (
+from moto_cutedsl.optimizers.sqp import (
     IpmBarrierComponent,
     SqpIpmKernel,
     SqpIpmSpec,

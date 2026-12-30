@@ -25,8 +25,8 @@ from tests.test_hippo_moto_gpu import (
 )
 from tests.torch_backend import TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.model import BlockStructure, IterativeRefinement
-from cuteOpt.optimizers.fused import (
+from moto_cutedsl.model import BlockStructure, IterativeRefinement
+from moto_cutedsl.optimizers.fused import (
     FusedPipelineSpec,
     FusedSolveAdapter,
     HardwareSpec,
@@ -39,8 +39,8 @@ from cuteOpt.optimizers.fused import (
     TailStateMachineFusedKernel,
     TriSolveKernel,
 )
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def _bench_ms(

@@ -15,14 +15,14 @@ from tests.test_implicit_dynamics_gpu import (
 )
 from tests.torch_backend import TensorHandle, TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.backward_pass import BlockCyclicElimination
-from cuteOpt.constraint_handling import ConstraintHandlingSpec, NullSpaceProjection
-from cuteOpt.globalization import FilterLineSearchGlobalization
-from cuteOpt.lqoc import SubBlockSolver
-from cuteOpt.model import EdgeBlock, NodeBlock, OCPGraph, OCPGraphEdge
-from cuteOpt.optimizers.results import OCPGraphEdgeResult, OCPGraphResult
-from cuteOpt.optimizers.sqp import SqpIpmSpec
-from cuteOpt.solver import LqOptimizer
+from moto_cutedsl.backward_pass import BlockCyclicElimination
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec, NullSpaceProjection
+from moto_cutedsl.globalization import FilterLineSearchGlobalization
+from moto_cutedsl.lqoc import SubBlockSolver
+from moto_cutedsl.model import EdgeBlock, NodeBlock, OCPGraph, OCPGraphEdge
+from moto_cutedsl.optimizers.results import OCPGraphEdgeResult, OCPGraphResult
+from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+from moto_cutedsl.solver import LqOptimizer
 
 
 def test_ocp_graph_single_wrapper_and_validation() -> None:

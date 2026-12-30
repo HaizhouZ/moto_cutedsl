@@ -1,6 +1,6 @@
-# `cuteOpt` Architecture
+# `moto_cutedsl` Architecture
 
-`cuteOpt` is a fully sealed (`enforced_modules = ["src/cuteOpt"]`), strong-typed, Design-by-Contract batched trajectory optimization framework built on **`kCuteDSL`**.
+`moto_cutedsl` is a fully sealed (`enforced_modules = ["src/moto_cutedsl"]`), strong-typed, Design-by-Contract batched trajectory optimization framework built on **`kCuteDSL`**.
 
 ## 1. End-to-End Execution Workflow
 
@@ -46,13 +46,13 @@ flowchart TD
 > - **`[GPU / CUDA Graph]`**: Captured hot-path GPU tensor ops **including** the branchless outer state machine (filter, restoration trigger/exit, convergence, `local_infeasibility`) replayed via **`kCuteDSL.aot.CudaGraphRunner`** (pure `cuda.bindings.driver`: `cuStreamBeginCapture` / `cuGraphInstantiate` / `cuGraphLaunch`, zero `import torch`) with **zero `.item()`, zero `.cpu()`, zero Python scalar branches**.
 > - **`[GPU CuTe DSL]`**: Compiled sealed CuTe DSL kernel (`SqpIpmKernel`) executing directly on the captured RTX 4090 CUDA stream.
 
-## 2. Core Principles & Layering (`enforced_modules = ["src/cuteOpt"]`)
+## 2. Core Principles & Layering (`enforced_modules = ["src/moto_cutedsl"]`)
 
-- **Zero** `import torch`, **zero** `import cuda.bindings.driver`, **zero** bare `cute.compile(...)` in `src/cuteOpt/`.
+- **Zero** `import torch`, **zero** `import cuda.bindings.driver`, **zero** bare `cute.compile(...)` in `src/moto_cutedsl/`.
 - **Zero** global dense KKT assembly (strictly per-node **`NodeBlock`** and per-edge **`EdgeBlock`**).
 - **Strict unidirectional layering**: `spec/model` → `backward_pass, rollout` → `constraint_handling` (`BarrierUpdate`, `FractionToBoundary`, `ConstraintHandlingSpec`) → `lqoc` (`SubBlockSolver`, `CompositeSubBlockSolver`) → `globalization` → `solver` (`LqOptimizer`).
-- **Single polymorphic dispatch**: `SubBlockSolver` dispatches via `EqualityHandling.solve_step(...)` with **zero `.kind() ==` branches** in `src/cuteOpt/`. `NullSpaceProjection.solve_step(...)` always executes `solve_reduced_nullspace(...)`; `PmmEquality` and `PmmInequality` expose Aligator-gated `param_update: PmmParamUpdate`.
-- **Symmetric `ParamUpdate` hierarchy (`cuteOpt.constraint_handling`)**:
+- **Single polymorphic dispatch**: `SubBlockSolver` dispatches via `EqualityHandling.solve_step(...)` with **zero `.kind() ==` branches** in `src/moto_cutedsl/`. `NullSpaceProjection.solve_step(...)` always executes `solve_reduced_nullspace(...)`; `PmmEquality` and `PmmInequality` expose Aligator-gated `param_update: PmmParamUpdate`.
+- **Symmetric `ParamUpdate` hierarchy (`moto_cutedsl.constraint_handling`)**:
   - `BarrierUpdate(ParamUpdate)` — IPM adaptive barrier `mu` shrink & Mehrotra centering
   - `ProximalParamUpdate(ParamUpdate)` — simple floor-clamped proximal update
   - `PmmParamUpdate(ParamUpdate)` — Aligator tolerance-gated PMM/AL update (`theta <= eta` holds `mu` & tightens `eta`; `theta > eta` shrinks `mu` / grows `rho = 1/mu`)
@@ -61,25 +61,25 @@ flowchart TD
 
 | Module | `depends_on` | Role |
 |---|---|---|
-| `cuteOpt.spec` / `cuteOpt.model` | `[]` / `["cuteOpt.spec"]` | Core contracts (`ProblemFormulation`, `OCPGraph`, `NodeBlock`, `EdgeBlock`, `SparseLinearAlgebraBackend`, `BlockLinalgBackend`, `SparseBlockScheduler`, `IterativeRefinement`, `BlockTask`, `ScheduledLevel`, `ExecutionPlan`, `BackwardPassBlockElimination`, `LQOCSubBlockSolver`, `Globalization`, `Optimizer`) |
-| `cuteOpt.workspace` | `[]` | `OptimizationWorkspace` (`WORLD` / `SOLVER` / `CAPTURE`), `binding_change` |
-| `cuteOpt.optimizers.results` | `[]` | `OptimizationResult`, `NodeResult`, `BatchItemResult`, `ConvergenceMetrics`, `OCPGraphResult`, `OCPGraphEdgeResult` |
-| `cuteOpt.optimizers.sqp` | `[]` | Sealed CuTe DSL operator (`SqpIpmSpec`, `SqpIpmWorkspace`, `IpmBarrierComponent`, `SqpIpmKernel`) |
-| `cuteOpt.backward_pass` | `["cuteOpt.model"]` | Node/edge `RiccatiBackwardPass` (serial `T` levels) & `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`) |
-| `cuteOpt.rollout` | `[]` | `NullSpaceProjector` + 5 `ForwardRollout` strategies (linear rollouts under unified `SparseLinearAlgebraBackend`; nonlinear keep `DynamicsFunc` callbacks) |
-| `cuteOpt.constraint_handling` | `["cuteOpt.rollout"]` | Orthogonal `ConstraintHandlingSpec` (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), `FractionToBoundary`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality` |
-| `cuteOpt.lqoc` | `["cuteOpt.backward_pass", "cuteOpt.constraint_handling", "cuteOpt.model", "cuteOpt.optimizers.results", "cuteOpt.optimizers.sqp", "cuteOpt.rollout"]` | Single generic `SubBlockSolver`, `CompositeSubBlockSolver`, `LqocBaseState`, `StateMigrator` |
-| `cuteOpt.globalization` | `["cuteOpt.backward_pass", "cuteOpt.constraint_handling", "cuteOpt.model", "cuteOpt.optimizers.results"]` | `MeritBacktrackGlobalization`, `FilterLineSearchGlobalization`, `TrustRegionGlobalization`, PMM-backed `FeasibilityRestorationPhase` |
-| `cuteOpt.solver` | `["cuteOpt.constraint_handling", "cuteOpt.globalization", "cuteOpt.lqoc", "cuteOpt.model", "cuteOpt.optimizers.results", "cuteOpt.optimizers.sqp"]` | Single unified top-level `LqOptimizer(Optimizer)` |
-| `cuteOpt.functions`, `cuteOpt.backends.{rollout,linalg}`, `cuteOpt.optimizers.{sampling,grad}` | `[]` | Sealed extension placeholders |
+| `moto_cutedsl.spec` / `moto_cutedsl.model` | `[]` / `["moto_cutedsl.spec"]` | Core contracts (`ProblemFormulation`, `OCPGraph`, `NodeBlock`, `EdgeBlock`, `SparseLinearAlgebraBackend`, `BlockLinalgBackend`, `SparseBlockScheduler`, `IterativeRefinement`, `BlockTask`, `ScheduledLevel`, `ExecutionPlan`, `BackwardPassBlockElimination`, `LQOCSubBlockSolver`, `Globalization`, `Optimizer`) |
+| `moto_cutedsl.workspace` | `[]` | `OptimizationWorkspace` (`WORLD` / `SOLVER` / `CAPTURE`), `binding_change` |
+| `moto_cutedsl.optimizers.results` | `[]` | `OptimizationResult`, `NodeResult`, `BatchItemResult`, `ConvergenceMetrics`, `OCPGraphResult`, `OCPGraphEdgeResult` |
+| `moto_cutedsl.optimizers.sqp` | `[]` | Sealed CuTe DSL operator (`SqpIpmSpec`, `SqpIpmWorkspace`, `IpmBarrierComponent`, `SqpIpmKernel`) |
+| `moto_cutedsl.backward_pass` | `["moto_cutedsl.model"]` | Node/edge `RiccatiBackwardPass` (serial `T` levels) & `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`) |
+| `moto_cutedsl.rollout` | `[]` | `NullSpaceProjector` + 5 `ForwardRollout` strategies (linear rollouts under unified `SparseLinearAlgebraBackend`; nonlinear keep `DynamicsFunc` callbacks) |
+| `moto_cutedsl.constraint_handling` | `["moto_cutedsl.rollout"]` | Orthogonal `ConstraintHandlingSpec` (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), `FractionToBoundary`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality` |
+| `moto_cutedsl.lqoc` | `["moto_cutedsl.backward_pass", "moto_cutedsl.constraint_handling", "moto_cutedsl.model", "moto_cutedsl.optimizers.results", "moto_cutedsl.optimizers.sqp", "moto_cutedsl.rollout"]` | Single generic `SubBlockSolver`, `CompositeSubBlockSolver`, `LqocBaseState`, `StateMigrator` |
+| `moto_cutedsl.globalization` | `["moto_cutedsl.backward_pass", "moto_cutedsl.constraint_handling", "moto_cutedsl.model", "moto_cutedsl.optimizers.results"]` | `MeritBacktrackGlobalization`, `FilterLineSearchGlobalization`, `TrustRegionGlobalization`, PMM-backed `FeasibilityRestorationPhase` |
+| `moto_cutedsl.solver` | `["moto_cutedsl.constraint_handling", "moto_cutedsl.globalization", "moto_cutedsl.lqoc", "moto_cutedsl.model", "moto_cutedsl.optimizers.results", "moto_cutedsl.optimizers.sqp"]` | Single unified top-level `LqOptimizer(Optimizer)` |
+| `moto_cutedsl.functions`, `moto_cutedsl.backends.{rollout,linalg}`, `moto_cutedsl.optimizers.{sampling,grad}` | `[]` | Sealed extension placeholders |
 
 ## 3. Execution Boundary (Honest Accounting)
 
 | Responsibility | Execution Location | Implementation |
 |---|---|---|
-| Primal/dual/slack/barrier in-place update (`y, lam, s, z, mu`) with positivity guard & adaptive barrier shrink | **Sealed CuTe DSL GPU kernel** (`src/cuteOpt/optimizers/sqp/kernel.py`) | `SqpIpmKernel` compiled and launched on the live RTX 4090 CUDA stream every iteration |
-| Local **block-level** linear algebra (`bmm`, `solve` on `(nx,nx)`, `(nu,nu)`, `(nr,nr)` blocks ONLY), `CUstream` handle wrapping, and `from_dlpack` + `cute.compile` dispatch | **Injected `BlockLinalgBackend`** (`tests/torch_backend.py`, outside `src/cuteOpt`) | `TorchCudaBlockLinalgBackend` running `float64` `torch.bmm` / `torch.linalg.solve` on RTX 4090 (with `solve_calls` counter for scheduler verification) |
-| Graph topology, `NodeBlock`/`EdgeBlock` assembly, `ConstraintHandlingSpec`, `SparseBlockScheduler`, `SubBlockSolver`, `FeasibilityRestorationPhase`, `LqOptimizer`, `OptimizationResult` / `OCPGraphResult` | **Sealed pure-Python host layer** (`src/cuteOpt/`) | Zero `torch`, zero `cuda.bindings.driver`, zero bare `cute.compile` |
+| Primal/dual/slack/barrier in-place update (`y, lam, s, z, mu`) with positivity guard & adaptive barrier shrink | **Sealed CuTe DSL GPU kernel** (`src/moto_cutedsl/optimizers/sqp/kernel.py`) | `SqpIpmKernel` compiled and launched on the live RTX 4090 CUDA stream every iteration |
+| Local **block-level** linear algebra (`bmm`, `solve` on `(nx,nx)`, `(nu,nu)`, `(nr,nr)` blocks ONLY), `CUstream` handle wrapping, and `from_dlpack` + `cute.compile` dispatch | **Injected `BlockLinalgBackend`** (`tests/torch_backend.py`, outside `src/moto_cutedsl`) | `TorchCudaBlockLinalgBackend` running `float64` `torch.bmm` / `torch.linalg.solve` on RTX 4090 (with `solve_calls` counter for scheduler verification) |
+| Graph topology, `NodeBlock`/`EdgeBlock` assembly, `ConstraintHandlingSpec`, `SparseBlockScheduler`, `SubBlockSolver`, `FeasibilityRestorationPhase`, `LqOptimizer`, `OptimizationResult` / `OCPGraphResult` | **Sealed pure-Python host layer** (`src/moto_cutedsl/`) | Zero `torch`, zero `cuda.bindings.driver`, zero bare `cute.compile` |
 
 ## 4. State Migration Between Presets (`StateMigrator`)
 
@@ -96,7 +96,7 @@ flowchart LR
     NS <-->|"preserve (y, lam, s>0, z>0, mu>0)"| IMPD
 ```
 
-## 5. `ForwardRollout` / Recovery Compatibility Matrix (`cuteOpt.rollout`)
+## 5. `ForwardRollout` / Recovery Compatibility Matrix (`moto_cutedsl.rollout`)
 
 Linear rollouts (`SimultaneousStepRollout`, `PlainLinearRollout`, `ProjectedLinearRollout`) belong to the unified `SparseLinearAlgebraBackend` architecture; nonlinear rollouts keep `DynamicsFunc` callbacks. Every strategy enforces `validate_compatibility(...)` and **fails closed with `ViolationError`** on incompatible pairs.
 
@@ -146,59 +146,56 @@ uv run --no-sync pytest -s -v \
   tests/test_gpu_full_pipeline.py \
   tests/test_iterative_refinement_gpu.py \
   tests/test_nullspace_reduced_gpu.py \
-  tests/test_piqp_gpu.py
+  tests/test_piqp_gpu.py \
+  tests/test_fused_persistent_gpu.py
 ```
 
 <details>
 <summary>Auto-generated module dependency graph (tach)</summary>
 
-Generated directly from `tach.toml` via `tach show --mermaid -o -` with dotted module names mechanically escaped to Mermaid-safe node IDs (since Mermaid parses `.foo` as a CSS class). **Do NOT hand-draw module dependency diagrams.**
+Generated directly from `tach.toml` via **`uv run --no-sync kcutedsl arch-graph`**. **Do NOT hand-draw module dependency diagrams.**
 
 ```bash
-uv run --no-sync tach show --mermaid -o - | python3 -c '
-import re, sys
-for line in sys.stdin:
-    if line.startswith("graph ") or " --> " in line or line.startswith("    cuteOpt"):
-        print(re.sub(r"\bcuteOpt(?:\.[A-Za-z0-9_]+)*\b", lambda m: f"{m.group(0).replace(\".\", \"_\")}[\"{m.group(0)}\"]", line), end="")
-'
+uv run --no-sync kcutedsl arch-graph
 ```
 
 ```mermaid
 graph TD
-    cuteOpt["cuteOpt"] --> cuteOpt_model["cuteOpt.model"]
-    cuteOpt["cuteOpt"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
-    cuteOpt["cuteOpt"] --> cuteOpt_workspace["cuteOpt.workspace"]
-    cuteOpt_model["cuteOpt.model"] --> cuteOpt_spec["cuteOpt.spec"]
-    cuteOpt_optimizers["cuteOpt.optimizers"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
-    cuteOpt_backward_pass["cuteOpt.backward_pass"] --> cuteOpt_model["cuteOpt.model"]
-    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_backward_pass["cuteOpt.backward_pass"]
-    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_constraint_handling["cuteOpt.constraint_handling"]
-    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_model["cuteOpt.model"]
-    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
-    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_optimizers_sqp["cuteOpt.optimizers.sqp"]
-    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_rollout["cuteOpt.rollout"]
-    cuteOpt_constraint_handling["cuteOpt.constraint_handling"] --> cuteOpt_rollout["cuteOpt.rollout"]
-    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_backward_pass["cuteOpt.backward_pass"]
-    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_constraint_handling["cuteOpt.constraint_handling"]
-    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_model["cuteOpt.model"]
-    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
-    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_constraint_handling["cuteOpt.constraint_handling"]
-    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_globalization["cuteOpt.globalization"]
-    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_lqoc["cuteOpt.lqoc"]
-    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_model["cuteOpt.model"]
-    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
-    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_optimizers_sqp["cuteOpt.optimizers.sqp"]
-    cuteOpt_spec["cuteOpt.spec"]
-    cuteOpt_workspace["cuteOpt.workspace"]
-    cuteOpt_functions["cuteOpt.functions"]
-    cuteOpt_backends["cuteOpt.backends"]
-    cuteOpt_backends_rollout["cuteOpt.backends.rollout"]
-    cuteOpt_backends_linalg["cuteOpt.backends.linalg"]
-    cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
-    cuteOpt_optimizers_sampling["cuteOpt.optimizers.sampling"]
-    cuteOpt_optimizers_grad["cuteOpt.optimizers.grad"]
-    cuteOpt_optimizers_sqp["cuteOpt.optimizers.sqp"]
-    cuteOpt_rollout["cuteOpt.rollout"]
+    moto_cutedsl --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl --> moto_cutedsl_workspace["moto_cutedsl.workspace"]
+    moto_cutedsl_model["moto_cutedsl.model"] --> moto_cutedsl_spec["moto_cutedsl.spec"]
+    moto_cutedsl_optimizers["moto_cutedsl.optimizers"] --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl_optimizers_fused["moto_cutedsl.optimizers.fused"] --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl_backward_pass["moto_cutedsl.backward_pass"] --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_backward_pass["moto_cutedsl.backward_pass"]
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_constraint_handling["moto_cutedsl.constraint_handling"]
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_optimizers_sqp["moto_cutedsl.optimizers.sqp"]
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_rollout["moto_cutedsl.rollout"]
+    moto_cutedsl_constraint_handling["moto_cutedsl.constraint_handling"] --> moto_cutedsl_rollout["moto_cutedsl.rollout"]
+    moto_cutedsl_globalization["moto_cutedsl.globalization"] --> moto_cutedsl_backward_pass["moto_cutedsl.backward_pass"]
+    moto_cutedsl_globalization["moto_cutedsl.globalization"] --> moto_cutedsl_constraint_handling["moto_cutedsl.constraint_handling"]
+    moto_cutedsl_globalization["moto_cutedsl.globalization"] --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl_globalization["moto_cutedsl.globalization"] --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl_solver["moto_cutedsl.solver"] --> moto_cutedsl_constraint_handling["moto_cutedsl.constraint_handling"]
+    moto_cutedsl_solver["moto_cutedsl.solver"] --> moto_cutedsl_globalization["moto_cutedsl.globalization"]
+    moto_cutedsl_solver["moto_cutedsl.solver"] --> moto_cutedsl_lqoc["moto_cutedsl.lqoc"]
+    moto_cutedsl_solver["moto_cutedsl.solver"] --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl_solver["moto_cutedsl.solver"] --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl_solver["moto_cutedsl.solver"] --> moto_cutedsl_optimizers_sqp["moto_cutedsl.optimizers.sqp"]
+    moto_cutedsl_spec["moto_cutedsl.spec"]
+    moto_cutedsl_workspace["moto_cutedsl.workspace"]
+    moto_cutedsl_functions["moto_cutedsl.functions"]
+    moto_cutedsl_backends["moto_cutedsl.backends"]
+    moto_cutedsl_backends_rollout["moto_cutedsl.backends.rollout"]
+    moto_cutedsl_backends_linalg["moto_cutedsl.backends.linalg"]
+    moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl_optimizers_sampling["moto_cutedsl.optimizers.sampling"]
+    moto_cutedsl_optimizers_grad["moto_cutedsl.optimizers.grad"]
+    moto_cutedsl_optimizers_sqp["moto_cutedsl.optimizers.sqp"]
+    moto_cutedsl_rollout["moto_cutedsl.rollout"]
 ```
 
 </details>

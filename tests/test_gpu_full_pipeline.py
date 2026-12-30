@@ -29,8 +29,8 @@ from tests.test_hippo_moto_gpu import (
 )
 from tests.torch_backend import TorchCudaBlockLinalgBackend
 
-from cuteOpt.optimizers.sqp import SqpIpmKernel, SqpIpmSpec
-from cuteOpt.solver import BranchlessGpuStateMachine, GpuPipelineState, LqOptimizer
+from moto_cutedsl.optimizers.sqp import SqpIpmKernel, SqpIpmSpec
+from moto_cutedsl.solver import BranchlessGpuStateMachine, GpuPipelineState, LqOptimizer
 
 
 def _solve_capture_safe(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

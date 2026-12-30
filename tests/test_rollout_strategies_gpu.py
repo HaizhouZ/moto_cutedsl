@@ -9,7 +9,7 @@ import torch
 from kCuteDSL.contracts import ViolationError
 from tests.torch_backend import TensorHandle, TorchCudaBlockLinalgBackend, unwrap_tensor
 
-from cuteOpt.rollout import (
+from moto_cutedsl.rollout import (
     NonlinearClosedLoopRollout,
     NonlinearOpenLoopRollout,
     PlainLinearRollout,
