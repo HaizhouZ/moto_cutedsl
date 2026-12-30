@@ -137,7 +137,58 @@ flowchart LR
    - `DIAGONAL`：退化为 $O(n^2)$ / $O(n)$ 逐元素缩放/除法，避免 $O(n^3)$ `bmm` / `solve`；
    - `GENERAL`：进入统一参数化 tiled 核或 `MultiCtaTrailingGemmKernel`。
 
-## 5. Phased Implementation Roadmap
+## 5. Measured RTX 4090 Results & Hybrid Backward Pass
+
+### 5.1 Joint Cost-Model `ScheduleOptimizer` & Fused Multi-CTA Pipeline (`batch = 4`, `tests/test_fused_persistent_gpu.py`)
+
+`ScheduleOptimizer.plan(...)` searches jointly over `bm ∈ {16, 32, 64}`, `num_warps ∈ {4, 8}`, `fuse_fwd_into_lu ∈ {False, True}`, `mma_precision ∈ {"fp32", "tf32"}`, and latency-modeled `use_multi_cta` (reporting `est_total_ms`, `est_hbm_bytes`, `est_sync_count`, `lookahead`, `trsm_tiles`, `tri_panel_width`):
+
+- Fusing `L[11] y = b` into `PanelDiagLuKernel` + `MultiCtaPanelTrsmKernel` eliminates the separate forward pass in blocked `TriSolveKernel` (`0.647 ms → 0.356 ms`, **`1.82×`** speedup).
+- `lu_err_ir3` remains at machine precision (`8.33e-17 ~ 3.33e-16`) across `nx = 4..1000`.
+
+| `nx` | Mode / Plan | Fused (ms) | vs `cuSOLVER f64` | vs `cuSOLVER f32` | `lu_err_ir3` |
+|---:|---|---:|---:|---:|---:|
+| 4 | `single nb=16 fuse=1 fp32` | 0.0082 | **5.83×** | **4.81×** | machine zero |
+| 16 | `single nb=16 fuse=1 fp32` | 0.0144 | **4.37×** | **3.27×** | machine zero |
+| 64 | `single nb=16 fuse=1 fp32` | 0.0759 | **5.31×** | **1.83×** | machine zero |
+| 100 | `single nb=16 fuse=1 fp32` | 0.1618 | **4.58×** | **1.51×** | machine zero |
+| 128 | `multi nb=16 fuse=1 fp32` | 0.1447 | **6.57×** | **2.24×** | machine zero |
+| 256 | `multi nb=16 fuse=1 fp32` | 0.3211 | **5.61×** | **4.67×** | machine zero |
+| 512 | `multi nb=16 fuse=1 fp32` | 0.7866 | **5.24×** | **4.20×** | machine zero |
+| 1000 | `multi nb=32 fuse=1 tf32` | 2.4357 | **6.19×** | **4.41×** | `8.33e-17` |
+
+- `batch = 1, nx = 256`: planner selects `use_multi_cta = True` (`1.1879 ms` vs `3.3755 ms` single = **`2.84×`**, **`1.84×`** vs `cuSOLVER f32`).
+- `BlockStructure.DIAGONAL` vs `GENERAL` (`nx = 128`): `0.0040 ms` vs `0.9011 ms` (**`222.79×`**).
+
+### 5.2 Vectorized `BCE` & True 3-Stage `(B * P)` Batched `HybridRiccatiBceBackwardPass` (`B = 4, nx = 8, nu = 4`)
+
+- **`BlockCyclicElimination._solve_blocks_vectorized` + `reduce_batched`** packs all `T` stage nodes into contiguous `(B * T, ...)` tensors for Schur assembly and runs `O(log T)` batched elimination (slashing `T = 256` Graph ops from **`6,424 → 117`**, a **`54.9×`** reduction).
+- **`HybridRiccatiBceBackwardPass(backend, num_chunks=P)`** (with `ScheduleOptimizer.plan_chunks(...)`) implements:
+  1. **Stage 1:** **1** parallel batched backward loop of `L_chunk = ceil(T / P)` steps over `(B * P, ...)` chunks (exact identity-stage padding for non-divisible `T`).
+  2. **Stage 2:** Tiny interface block-tridiagonal system solved via `BlockCyclicElimination.reduce_batched`.
+  3. **Stage 3:** **1** parallel batched forward loop of `L_chunk` steps over `(B * P, ...)` chunks + 1 batched edge-multiplier solve.
+
+Measured via **`kCuteDSL.aot.CudaGraphRunner` Graph replay** on RTX 4090 (`tests/test_hybrid_backward_gpu.py`, capture-safe Gauss-Jordan backend across all `P`):
+
+| `T` | `P` | `ops` | `stage_lvls (s1, s2, s3)` | Graph replay (ms) | vs `P = 1` | `max_diff` vs `Riccati` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 64 | `1 (Riccati)` | 1,217 | `(64, 0, 64)` | 14.455 | 1.00× | `5.95e-14` |
+| 64 | `2` | 797 | `(32, 1, 32)` | 4.152 | **3.48×** | `1.74e-13` |
+| 64 | `4` | 433 | `(16, 3, 16)` | 2.530 | **5.71×** | `9.59e-14` |
+| 64 | `8` | 251 | `(8, 4, 8)` | 1.743 | **8.29×** | `3.06e-13` |
+| 64 | **`64 (BCE)`** | **97** | `(1, 8, 1)` | **1.175** | **12.30×** | `3.14e-11` |
+| 128 | `1 (Riccati)` | 2,433 | `(128, 0, 128)` | 28.380 | 1.00× | `1.10e-13` |
+| 128 | `2` | 1,565 | `(64, 1, 64)` | 7.936 | **3.58×** | `1.99e-13` |
+| 128 | `4` | 817 | `(32, 3, 32)` | 4.458 | **6.37×** | `2.02e-13` |
+| 128 | `8` | 443 | `(16, 4, 16)` | 2.731 | **10.39×** | `3.45e-13` |
+| 128 | **`128 (BCE)`** | **107** | `(1, 9, 1)` | **1.350** | **21.02×** | `4.54e-11` |
+| 256 | `1 (Riccati)` | 4,865 | `(256, 0, 256)` | 56.872 | 1.00× | `1.49e-13` |
+| 256 | `2` | 3,101 | `(128, 1, 128)` | 15.498 | **3.67×** | `5.35e-13` |
+| 256 | `4` | 1,585 | `(64, 3, 64)` | 8.323 | **6.83×** | `3.45e-13` |
+| 256 | `8` | 827 | `(32, 4, 32)` | 4.720 | **12.05×** | `3.20e-13` |
+| 256 | **`256 (BCE)`** | **117** | `(1, 10, 1)` | **1.588** | **35.81×** | `5.02e-11` |
+
+## 6. Phased Implementation Roadmap
 
 1. **Phase 1 (IndexModel & Contracts):** Add `TileLayoutModel(IndexModel)` with `@symbolic_verified` CrossHair invariants for tile coverage, SMEM budget, swizzle bijection, and BCR termination.
 2. **Phase 2 (Kernel 2 Prototype — Biggest Win):** Implement the unified parameterized `(BM, BN, BK)` tiled persistent BCR kernel in a sealed `kCuteDSL` module (`spec/workspace/components/kernel.py`), benchmark directly against the Section 1 baseline (`nx = 4, 16, 64, 100`) on RTX 4090.

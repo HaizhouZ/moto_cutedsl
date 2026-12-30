@@ -8,6 +8,7 @@ Zero ``torch`` imports and **zero global dense KKT assembly**:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from kCuteDSL.contracts import ContractBase
@@ -303,6 +304,105 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         )
         return SparseBlockScheduler.schedule_dag("block_cyclic", tasks)
 
+    def reduce_batched(
+        self,
+        D_t: Any,
+        L_t: Any,
+        U_t: Any,
+        rhs_t: Any,
+        wrap: Any,
+    ) -> Any:
+        """Fully vectorized ``O(log n)`` BCR over contiguous ``(B, n, nr, nr)`` tensors.
+
+        Each elimination level issues only a constant number of batched GPU operations
+        (independent of ``n``), compressing ``T=256`` Graph nodes from ``~6,400`` to ``O(log T)``.
+        """
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        b_sz = int(D_t.shape[0])
+        n = int(D_t.shape[1])
+        nr = int(D_t.shape[2])
+        if n == 1:
+            return unwrap(bk.solve(wrap(D_t[:, 0]), wrap(rhs_t[:, 0]))).unsqueeze(1)
+
+        n_o = n // 2
+        n_e = (n + 1) // 2
+        D_o = D_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+        L_o = L_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+        U_o = U_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+        r_o = rhs_t[:, 1::2].reshape(b_sz * n_o, nr, 1)
+
+        # 1 single batched solve for ALL odd blocks at this level
+        rhs_cat = unwrap(bk.cat((wrap(r_o), wrap(L_o), wrap(U_o)), dim=-1))
+        sol_o = unwrap(bk.solve(wrap(D_o), wrap(rhs_cat)))
+        inv_r = sol_o[:, :, 0].reshape(b_sz, n_o, nr)
+        inv_l = sol_o[:, :, 1 : 1 + nr].reshape(b_sz, n_o, nr, nr)
+        inv_u = sol_o[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_o, nr, nr)
+
+        D_new = D_t[:, 0::2].clone()
+        rhs_new = rhs_t[:, 0::2].clone()
+        L_new = D_new.new_zeros(D_new.shape)
+        U_new = D_new.new_zeros(D_new.shape)
+        L_e = L_t[:, 0::2]
+        U_e = U_t[:, 0::2]
+
+        # Vectorized left odd coupling (even e = 2k gets contribution from odd o = 2k-1)
+        n_left = min(n_e - 1, n_o)
+        if n_left > 0:
+            le_s = L_e[:, 1 : 1 + n_left].reshape(b_sz * n_left, nr, nr)
+            iu_s = inv_u[:, :n_left].reshape(b_sz * n_left, nr, nr)
+            il_s = inv_l[:, :n_left].reshape(b_sz * n_left, nr, nr)
+            ir_s = inv_r[:, :n_left].reshape(b_sz * n_left, nr, 1)
+            D_new[:, 1 : 1 + n_left] = D_new[:, 1 : 1 + n_left] - unwrap(
+                bk.bmm(wrap(le_s), wrap(iu_s))
+            ).reshape(b_sz, n_left, nr, nr)
+            rhs_new[:, 1 : 1 + n_left] = rhs_new[:, 1 : 1 + n_left] - unwrap(
+                bk.bmm(wrap(le_s), wrap(ir_s))
+            ).reshape(b_sz, n_left, nr)
+            L_new[:, 1 : 1 + n_left] = -unwrap(bk.bmm(wrap(le_s), wrap(il_s))).reshape(
+                b_sz, n_left, nr, nr
+            )
+
+        # Vectorized right odd coupling (even e = 2k gets contribution from odd o = 2k+1)
+        n_right = n_o
+        if n_right > 0:
+            ue_s = U_e[:, :n_right].reshape(b_sz * n_right, nr, nr)
+            il_r = inv_l[:, :n_right].reshape(b_sz * n_right, nr, nr)
+            iu_r = inv_u[:, :n_right].reshape(b_sz * n_right, nr, nr)
+            ir_r = inv_r[:, :n_right].reshape(b_sz * n_right, nr, 1)
+            D_new[:, :n_right] = D_new[:, :n_right] - unwrap(
+                bk.bmm(wrap(ue_s), wrap(il_r))
+            ).reshape(b_sz, n_right, nr, nr)
+            rhs_new[:, :n_right] = rhs_new[:, :n_right] - unwrap(
+                bk.bmm(wrap(ue_s), wrap(ir_r))
+            ).reshape(b_sz, n_right, nr)
+            U_new[:, :n_right] = -unwrap(bk.bmm(wrap(ue_s), wrap(iu_r))).reshape(
+                b_sz, n_right, nr, nr
+            )
+
+        lam_even = self.reduce_batched(D_new, L_new, U_new, rhs_new, wrap)
+
+        # Vectorized back-substitution for ALL odd blocks at this level
+        lam_odd = inv_r - unwrap(
+            bk.bmm(
+                wrap(inv_l.reshape(b_sz * n_o, nr, nr)),
+                wrap(lam_even[:, :n_o].reshape(b_sz * n_o, nr, 1)),
+            )
+        ).reshape(b_sz, n_o, nr)
+        n_u_back = min(n_o, n_e - 1)
+        if n_u_back > 0:
+            lam_odd[:, :n_u_back] = lam_odd[:, :n_u_back] - unwrap(
+                bk.bmm(
+                    wrap(inv_u[:, :n_u_back].reshape(b_sz * n_u_back, nr, nr)),
+                    wrap(lam_even[:, 1 : 1 + n_u_back].reshape(b_sz * n_u_back, nr, 1)),
+                )
+            ).reshape(b_sz, n_u_back, nr)
+
+        lam_full = rhs_t.new_zeros((b_sz, n, nr))
+        lam_full[:, 0::2] = lam_even
+        lam_full[:, 1::2] = lam_odd
+        return lam_full
+
     def _reduce_block_tridiagonal(
         self,
         D: list[Any],
@@ -311,12 +411,28 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         rhs: list[Any],
         wrap: Any,
     ) -> list[Any]:
-        """Solve block-tridiagonal SPD system via auto-scheduled batched odd/even reduction."""
+        """Solve block-tridiagonal SPD system via vectorized batched odd/even reduction."""
         bk = self._backend
         unwrap = _BpOps.unwrap
         n = len(D)
         if n == 1:
             return [unwrap(bk.solve(wrap(D[0]), wrap(rhs[0])))]
+
+        # Fast vectorized path when all blocks share uniform shape (B, nr, nr)
+        b_sz, nr = int(D[0].shape[0]), int(D[0].shape[1])
+        uniform = all(int(d.shape[1]) == nr and int(d.shape[2]) == nr for d in D)
+        if uniform:
+            zero_m = D[0].new_zeros((b_sz, nr, nr))
+            D_t = unwrap(bk.cat(tuple(wrap(d.unsqueeze(1)) for d in D), dim=1))
+            L_t = unwrap(
+                bk.cat(tuple(wrap((m if m is not None else zero_m).unsqueeze(1)) for m in L), dim=1)
+            )
+            U_t = unwrap(
+                bk.cat(tuple(wrap((m if m is not None else zero_m).unsqueeze(1)) for m in U), dim=1)
+            )
+            rhs_t = unwrap(bk.cat(tuple(wrap(r.unsqueeze(1)) for r in rhs), dim=1))
+            lam_t = self.reduce_batched(D_t, L_t, U_t, rhs_t, wrap)
+            return [lam_t[:, i] for i in range(n)]
 
         even_idx = list(range(0, n, 2))
         odd_idx = list(range(1, n, 2))
@@ -399,6 +515,221 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             lam_full[o] = lo
         return lam_full
 
+    def _is_homogeneous_chain(
+        self, nodes: list[NodeBlock], edges: list[EdgeBlock]
+    ) -> tuple[bool, int, int]:
+        horizon = len(edges)
+        if horizon == 0:
+            return False, 0, 0
+        q0 = _BpOps.unwrap(nodes[0].Q)
+        nx = int(q0.shape[1])
+        if nodes[0].R is None or nodes[horizon].R is not None:
+            return False, 0, 0
+        nu = int(_BpOps.unwrap(nodes[0].R).shape[1])
+        if int(_BpOps.unwrap(nodes[horizon].Q).shape[1]) != nx:
+            return False, 0, 0
+        for t in range(horizon):
+            nd = nodes[t]
+            if nd.R is None or int(_BpOps.unwrap(nd.Q).shape[1]) != nx:
+                return False, 0, 0
+            if int(_BpOps.unwrap(nd.R).shape[1]) != nu:
+                return False, 0, 0
+            if int(_BpOps.unwrap(edges[t].res).shape[1]) != nx:
+                return False, 0, 0
+        return True, nx, nu
+
+    def _solve_blocks_vectorized(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        nx: int,
+        nu: int,
+        primal_reg: float,
+        dual_reg: float,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """Vectorized ``(B * T, ...)`` Schur assembly + ``O(log T)`` ``reduce_batched``."""
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        horizon = len(edges)
+        wrap: Any = type(nodes[0].Q) if hasattr(nodes[0].Q, "unwrap") else (lambda t: t)
+        q0 = unwrap(nodes[0].Q)
+        batch = int(q0.shape[0])
+        dev = q0.device
+        bt = batch * horizon
+        has_init = nodes[0].has_init_anchor
+        has_term = nodes[horizon].has_term_anchor
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+        eye_u = unwrap(bk.eye(nu, dtype="float64", device=dev)).unsqueeze(0)
+        eye_x_b = eye_x.expand(batch, nx, nx)
+
+        # Stack all T stage nodes into contiguous (B, T, ...) tensors (1 cat per field)
+        q_mat = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.Q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        r_mat = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.R).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        m_mat = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.M).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        q_vec = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        r_vec = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.r).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        jsrc = unwrap(bk.cat(tuple(wrap(unwrap(e.J_src).unsqueeze(1)) for e in edges), dim=1))
+        ju = unwrap(bk.cat(tuple(wrap(unwrap(e.J_u).unsqueeze(1)) for e in edges), dim=1))
+        jdst = unwrap(bk.cat(tuple(wrap(unwrap(e.J_dst).unsqueeze(1)) for e in edges), dim=1))
+        res_e = unwrap(bk.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1))
+
+        # Batched stage primal Hessian H_s: (B*T, nx+nu, nx+nu)
+        qs = q_mat.reshape(bt, nx, nx) + primal_reg * eye_x
+        rs = r_mat.reshape(bt, nu, nu) + primal_reg * eye_u
+        ms = m_mat.reshape(bt, nx, nu)
+        top_s = unwrap(bk.cat((wrap(qs), wrap(ms)), dim=-1))
+        bot_s = unwrap(bk.cat((wrap(ms.transpose(-1, -2)), wrap(rs)), dim=-1))
+        h_s = unwrap(bk.cat((wrap(top_s), wrap(bot_s)), dim=-2))
+        g_s = unwrap(bk.cat((wrap(q_vec.reshape(bt, nx)), wrap(r_vec.reshape(bt, nu))), dim=-1))
+
+        # E_out_s = [J_src, J_u]: (B*T, nx, nx+nu)
+        e_out_s = unwrap(
+            bk.cat((wrap(jsrc.reshape(bt, nx, nx)), wrap(ju.reshape(bt, nx, nu))), dim=-1)
+        )
+
+        # E_in_s = [[I if has_init else 0; J_dst[:-1]], 0]: (B*T, nx, nx+nu)
+        e_in_x = q0.new_zeros((batch, horizon, nx, nx))
+        if has_init:
+            e_in_x[:, 0] = eye_x_b
+        if horizon > 1:
+            e_in_x[:, 1:] = jdst[:, : horizon - 1]
+        z_in_u = q0.new_zeros((bt, nx, nu))
+        e_in_s = unwrap(bk.cat((wrap(e_in_x.reshape(bt, nx, nx)), wrap(z_in_u)), dim=-1))
+
+        # 1 single batched solve for ALL T stage nodes
+        rhs_s = unwrap(
+            bk.cat(
+                (
+                    wrap(g_s.unsqueeze(-1)),
+                    wrap(e_in_s.transpose(-1, -2)),
+                    wrap(e_out_s.transpose(-1, -2)),
+                ),
+                dim=-1,
+            )
+        )
+        sol_s = unwrap(bk.solve(wrap(h_s), wrap(rhs_s)))
+        ny = nx + nu
+        hinv_g_s = sol_s[:, :, 0]
+        hinv_in_s = sol_s[:, :, 1 : 1 + nx]
+        hinv_out_s = sol_s[:, :, 1 + nx : 1 + 2 * nx]
+
+        # Terminal node (single (B, nx, nx) solve)
+        q_term = unwrap(nodes[horizon].Q) + primal_reg * eye_x
+        g_term = unwrap(nodes[horizon].q)
+        e_in_term = jdst[:, horizon - 1]
+        rhs_t_parts: list[Any] = [wrap(g_term.unsqueeze(-1)), wrap(e_in_term.transpose(-1, -2))]
+        if has_term:
+            rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
+        sol_term = unwrap(bk.solve(wrap(q_term), wrap(unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)))))
+        hinv_g_term = sol_term[:, :, 0]
+        hinv_in_term = sol_term[:, :, 1 : 1 + nx]
+        hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
+
+        # Batched Schur complement products across all T stage nodes (6 bmm calls total!)
+        d_out_s = unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_out_s))).reshape(batch, horizon, nx, nx)
+        r_out_s = (
+            unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        l_src_s = unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_in_s))).reshape(batch, horizon, nx, nx)
+
+        d_in_s = unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_in_s))).reshape(batch, horizon, nx, nx)
+        r_in_s = (
+            unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        u_dst_s = unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_out_s))).reshape(batch, horizon, nx, nx)
+
+        # Assemble contiguous (B, M, nx, nx) block-tridiagonal system
+        offset = 1 if has_init else 0
+        m_blocks = offset + horizon + (1 if has_term else 0)
+        d_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        l_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        u_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        rhs_all = q0.new_zeros((batch, m_blocks, nx))
+        if dual_reg != 0.0:
+            d_all = d_all + (dual_reg * eye_x).unsqueeze(1)
+
+        # Dynamics edges (offset .. offset + horizon - 1)
+        d_all[:, offset : offset + horizon] = d_all[:, offset : offset + horizon] + d_out_s
+        rhs_all[:, offset : offset + horizon] = res_e - r_out_s
+        if horizon > 1:
+            d_all[:, offset : offset + horizon - 1] = (
+                d_all[:, offset : offset + horizon - 1] + d_in_s[:, 1:]
+            )
+            rhs_all[:, offset : offset + horizon - 1] = (
+                rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
+            )
+            u_all[:, offset : offset + horizon - 1] = u_dst_s[:, 1:]
+            l_all[:, offset + 1 : offset + horizon] = l_src_s[:, 1:]
+        if has_init:
+            d_all[:, 0] = d_all[:, 0] + d_in_s[:, 0]
+            rhs_all[:, 0] = unwrap(nodes[0].r_init) - r_in_s[:, 0]
+            u_all[:, 0] = u_dst_s[:, 0]
+            l_all[:, 1] = l_src_s[:, 0]
+
+        # Terminal node contribution to last dynamics edge (and optional term anchor)
+        last_e = offset + horizon - 1
+        d_all[:, last_e] = d_all[:, last_e] + unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
+        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
+            bk.bmm(wrap(e_in_term), wrap(hinv_g_term.unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            u_all[:, last_e] = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_out_term)))
+            t_idx = offset + horizon
+            d_all[:, t_idx] = d_all[:, t_idx] + hinv_out_term
+            rhs_all[:, t_idx] = unwrap(nodes[horizon].r_term) - hinv_g_term
+            l_all[:, t_idx] = hinv_in_term
+
+        self._last_plan = self._build_bcr_plan(m_blocks)
+        lam_all = self.reduce_batched(d_all, l_all, u_all, rhs_all, wrap)
+
+        # Batched primal recovery for ALL T stage nodes (2 bmm calls total!)
+        lam_in_s = q0.new_zeros((batch, horizon, nx))
+        if has_init:
+            lam_in_s[:, 0] = lam_all[:, 0]
+        if horizon > 1:
+            lam_in_s[:, 1:] = lam_all[:, offset : offset + horizon - 1]
+        lam_out_s = lam_all[:, offset : offset + horizon]
+
+        dy_s = (
+            -hinv_g_s
+            - unwrap(bk.bmm(wrap(hinv_in_s), wrap(lam_in_s.reshape(bt, nx, 1)))).squeeze(-1)
+            - unwrap(bk.bmm(wrap(hinv_out_s), wrap(lam_out_s.reshape(bt, nx, 1)))).squeeze(-1)
+        ).reshape(batch, horizon, ny)
+
+        dy_term = -hinv_g_term - unwrap(
+            bk.bmm(wrap(hinv_in_term), wrap(lam_all[:, last_e].unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            dy_term = dy_term - unwrap(
+                bk.bmm(wrap(hinv_out_term), wrap(lam_all[:, offset + horizon].unsqueeze(-1)))
+            ).squeeze(-1)
+
+        node_steps: list[tuple[Any, Any]] = [
+            (dy_s[:, t, :nx], dy_s[:, t, nx:ny]) for t in range(horizon)
+        ]
+        node_steps.append((dy_term, None))
+        dlam_init = lam_all[:, 0] if has_init else None
+        edge_dlams = [lam_all[:, offset + t] for t in range(horizon)]
+        dlam_term = lam_all[:, offset + horizon] if has_term else None
+        return node_steps, edge_dlams, dlam_init, dlam_term
+
     def solve_blocks(
         self,
         nodes: list[NodeBlock],
@@ -414,6 +745,17 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         horizon = len(edges)
         if len(nodes) != horizon + 1:
             raise ValueError(f"Expected {horizon + 1} nodes for {horizon} edges, got {len(nodes)}")
+
+        is_homog, nx_h, nu_h = self._is_homogeneous_chain(nodes, edges)
+        if is_homog:
+            return self._solve_blocks_vectorized(
+                nodes,
+                edges,
+                nx=nx_h,
+                nu=nu_h,
+                primal_reg=primal_reg,
+                dual_reg=dual_reg,
+            )
 
         wrap: Any = type(nodes[0].Q) if hasattr(nodes[0].Q, "unwrap") else (lambda t: t)
         Q0 = unwrap(nodes[0].Q)
@@ -583,7 +925,430 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         return node_steps, edge_dlams, dlam_init, dlam_term
 
 
+class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
+    """True 3-stage ``P``-chunk Hybrid backward pass (Riccati + Multiplier-Sensitivity BCR).
+
+    - **Stage 1 (chunk-parallel Riccati)**: Each chunk ``c in [0, P)`` independently runs
+      local Riccati recursion with terminal multiplier sensitivity, yielding
+      ``(P_c, p_c, S_c, W_c, w_c)`` with zero inter-chunk dependencies.
+    - **Stage 2 (interface BCR)**: Assembles ONLY the ``P`` chunk interfaces as a tiny
+      block-tridiagonal system ordered ``[lam_0, x_{e_0}, lam_1, x_{e_1}, ...]`` (so all
+      odd pivot blocks are strictly SPD ``P_{c+1} > 0``!) and solves via
+      ``BlockCyclicElimination.reduce_batched``.
+    - **Stage 3 (chunk-parallel recovery)**: Feeds exact ``(x_{s_c}, lam_c)`` back into
+      each chunk independently to recover all ``(dx_t, du_t, dlam_e)``.
+    """
+
+    def __init__(self, backend: BlockLinalgBackend, *, num_chunks: int = 4) -> None:
+        super().__init__()
+        if num_chunks < 1:
+            raise ValueError(f"num_chunks must be >= 1, got {num_chunks}")
+        self._backend = backend
+        self._num_chunks = int(num_chunks)
+        self._riccati = RiccatiBackwardPass(backend)
+        self._bce = BlockCyclicElimination(backend)
+        self._last_plan: ExecutionPlan | None = None
+        self._last_stage_levels: tuple[int, int, int] = (0, 0, 0)
+
+    @property
+    def num_chunks(self) -> int:
+        return self._num_chunks
+
+    @property
+    def last_plan(self) -> ExecutionPlan | None:
+        return self._last_plan
+
+    @property
+    def last_stage_levels(self) -> tuple[int, int, int]:
+        """Return ``(stage1_riccati_depth, stage2_bcr_levels, stage3_recovery_depth)``."""
+        return self._last_stage_levels
+
+    def kind(self) -> str:
+        return f"hybrid_riccati_bce_p{self._num_chunks}"
+
+    def requires_feedback_gains(self) -> bool:
+        return True
+
+    def solve_blocks(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        horizon = len(edges)
+        if len(nodes) != horizon + 1:
+            raise ValueError(f"Expected {horizon + 1} nodes for {horizon} edges, got {len(nodes)}")
+        p_eff = min(self._num_chunks, max(1, horizon))
+        if p_eff == 1:
+            out_r = self._riccati.solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+            )
+            self._last_plan = self._riccati.last_plan
+            self._last_stage_levels = (horizon, 0, horizon)
+            return out_r
+        if p_eff >= horizon:
+            out_b = self._bce.solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+            )
+            self._last_plan = self._bce.last_plan
+            b_lvls = self._bce.last_plan.num_levels if self._bce.last_plan is not None else 0
+            self._last_stage_levels = (1, b_lvls, 1)
+            return out_b
+
+        wrap: Any = type(nodes[0].Q) if hasattr(nodes[0].Q, "unwrap") else (lambda t: t)
+        q0 = unwrap(nodes[0].Q)
+        batch, nx = int(q0.shape[0]), int(q0.shape[1])
+        nu = int(unwrap(nodes[0].R).shape[1])
+        dev = q0.device
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+        eye_u = unwrap(bk.eye(nu, dtype="float64", device=dev)).unsqueeze(0)
+        has_init = nodes[0].has_init_anchor
+        has_term = nodes[horizon].has_term_anchor
+
+        # Partition [0, horizon) into p_eff equal-length (B * P, L_chunk, ...) chunks.
+        # Non-divisible tail slots are padded with exact pass-through identity stages
+        # (A=I, B=0, d=0, Q=0, R=I, M=0, q=0, r=0) so Stage 1 & 3 execute zero branches.
+        l_chunk = math.ceil(horizon / p_eff)
+        t_pad = p_eff * l_chunk
+        bp = batch * p_eff
+        bt = batch * horizon
+        bt_pad = batch * t_pad
+
+        # Pack all T stage nodes & edges in 1 cat per field
+        q_raw = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.Q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        r_raw = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.R).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        m_raw = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.M).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        qv_raw = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        rv_raw = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.r).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        jsrc_raw = unwrap(bk.cat(tuple(wrap(unwrap(e.J_src).unsqueeze(1)) for e in edges), dim=1))
+        ju_raw = unwrap(bk.cat(tuple(wrap(unwrap(e.J_u).unsqueeze(1)) for e in edges), dim=1))
+        jdst_raw = unwrap(bk.cat(tuple(wrap(unwrap(e.J_dst).unsqueeze(1)) for e in edges), dim=1))
+        res_raw = unwrap(bk.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1))
+
+        # 1 single batched solve to normalize explicit/implicit edges: dx' = A dx + B du + d
+        rhs_e_all = unwrap(
+            bk.cat(
+                (
+                    wrap(-jsrc_raw.reshape(bt, nx, nx)),
+                    wrap(-ju_raw.reshape(bt, nx, nu)),
+                    wrap(-res_raw.reshape(bt, nx, 1)),
+                ),
+                dim=-1,
+            )
+        )
+        sol_e_all = unwrap(bk.solve(wrap(jdst_raw.reshape(bt, nx, nx)), wrap(rhs_e_all)))
+        a_raw = sol_e_all[:, :, :nx].reshape(batch, horizon, nx, nx)
+        b_raw = sol_e_all[:, :, nx : nx + nu].reshape(batch, horizon, nx, nu)
+        d_raw = sol_e_all[:, :, nx + nu].reshape(batch, horizon, nx)
+
+        if t_pad == horizon:
+            q_p = q_raw
+            r_p = r_raw
+            m_p = m_raw
+            qv_p = qv_raw
+            rv_p = rv_raw
+            a_p = a_raw
+            b_p = b_raw
+            d_p = d_raw
+            jdst_p = jdst_raw
+        else:
+            pad_n = t_pad - horizon
+            q_p = q0.new_zeros((batch, t_pad, nx, nx))
+            r_p = eye_u.unsqueeze(1).expand(batch, t_pad, nu, nu).clone()
+            m_p = q0.new_zeros((batch, t_pad, nx, nu))
+            qv_p = q0.new_zeros((batch, t_pad, nx))
+            rv_p = q0.new_zeros((batch, t_pad, nu))
+            a_p = eye_x.unsqueeze(1).expand(batch, t_pad, nx, nx).clone()
+            b_p = q0.new_zeros((batch, t_pad, nx, nu))
+            d_p = q0.new_zeros((batch, t_pad, nx))
+            jdst_p = eye_x.unsqueeze(1).expand(batch, t_pad, nx, nx).clone()
+            q_p[:, :horizon] = q_raw
+            r_p[:, :horizon] = r_raw
+            m_p[:, :horizon] = m_raw
+            qv_p[:, :horizon] = qv_raw
+            rv_p[:, :horizon] = rv_raw
+            a_p[:, :horizon] = a_raw
+            b_p[:, :horizon] = b_raw
+            d_p[:, :horizon] = d_raw
+            jdst_p[:, :horizon] = jdst_raw
+            _ = pad_n
+
+        # Add primal regularization once across all (B, P, L_chunk, ...)
+        q_bp = (q_p + primal_reg * eye_x.unsqueeze(1)).reshape(bp, l_chunk, nx, nx)
+        r_bp = (r_p + primal_reg * eye_u.unsqueeze(1)).reshape(bp, l_chunk, nu, nu)
+        m_bp = m_p.reshape(bp, l_chunk, nx, nu)
+        qv_bp = qv_p.reshape(bp, l_chunk, nx)
+        rv_bp = rv_p.reshape(bp, l_chunk, nu)
+        a_bp = a_p.reshape(bp, l_chunk, nx, nx)
+        b_bp = b_p.reshape(bp, l_chunk, nx, nu)
+        d_bp = d_p.reshape(bp, l_chunk, nx)
+
+        # Stage 1: ONE parallel batched backward loop of length L_chunk over ALL (B * P) chunks!
+        p_init = q0.new_zeros((batch, p_eff, nx, nx))
+        pv_init = q0.new_zeros((batch, p_eff, nx))
+        s_init = eye_x.unsqueeze(1).expand(batch, p_eff, nx, nx).clone()
+        wv_init = q0.new_zeros((batch, p_eff, nx))
+        qt_raw = unwrap(nodes[horizon].Q)
+        p_init[:, p_eff - 1] = 0.5 * (qt_raw + qt_raw.transpose(-1, -2)) + primal_reg * eye_x
+        pv_init[:, p_eff - 1] = unwrap(nodes[horizon].q)
+        if not has_term:
+            s_init[:, p_eff - 1] = q0.new_zeros((batch, nx, nx))
+        else:
+            wv_init[:, p_eff - 1] = unwrap(nodes[horizon].r_term)
+
+        p_next = p_init.reshape(bp, nx, nx)
+        pv_next = pv_init.reshape(bp, nx)
+        s_next = s_init.reshape(bp, nx, nx)
+        w_cur = q0.new_zeros((bp, nx, nx))
+        wv_cur = wv_init.reshape(bp, nx)
+
+        p_store: list[Any] = [None] * (l_chunk + 1)
+        pv_store: list[Any] = [None] * (l_chunk + 1)
+        s_store: list[Any] = [None] * (l_chunk + 1)
+        k_store: list[Any] = [None] * l_chunk
+        klam_store: list[Any] = [None] * l_chunk
+        kv_store: list[Any] = [None] * l_chunk
+        p_store[l_chunk] = p_next
+        pv_store[l_chunk] = pv_next
+        s_store[l_chunk] = s_next
+
+        for k in range(l_chunk - 1, -1, -1):
+            at = a_bp[:, k]
+            bt_k = b_bp[:, k]
+            dt = d_bp[:, k]
+            at_t = at.transpose(-1, -2)
+            bt_t = bt_k.transpose(-1, -2)
+
+            pa = unwrap(bk.bmm(wrap(p_next), wrap(at)))
+            pb = unwrap(bk.bmm(wrap(p_next), wrap(bt_k)))
+            v = unwrap(bk.bmm(wrap(p_next), wrap(dt.unsqueeze(-1)))).squeeze(-1) + pv_next
+
+            q_xx = q_bp[:, k] + unwrap(bk.bmm(wrap(at_t), wrap(pa)))
+            q_uu = r_bp[:, k] + unwrap(bk.bmm(wrap(bt_t), wrap(pb)))
+            q_uu = 0.5 * (q_uu + q_uu.transpose(-1, -2))
+            q_ux = m_bp[:, k].transpose(-1, -2) + unwrap(bk.bmm(wrap(bt_t), wrap(pa)))
+            q_xv = qv_bp[:, k] + unwrap(bk.bmm(wrap(at_t), wrap(v.unsqueeze(-1)))).squeeze(-1)
+            q_uv = rv_bp[:, k] + unwrap(bk.bmm(wrap(bt_t), wrap(v.unsqueeze(-1)))).squeeze(-1)
+
+            q_u_lam = unwrap(bk.bmm(wrap(bt_t), wrap(s_next)))
+            q_x_lam = unwrap(bk.bmm(wrap(at_t), wrap(s_next)))
+            rhs_g = unwrap(bk.cat((wrap(-q_ux), wrap(-q_u_lam), wrap(-q_uv.unsqueeze(-1))), dim=-1))
+            sol_g = unwrap(bk.solve(wrap(q_uu), wrap(rhs_g)))
+            kt = sol_g[:, :, :nx]
+            klam_t = sol_g[:, :, nx : 2 * nx]
+            kvt = sol_g[:, :, 2 * nx]
+
+            q_ux_t = q_ux.transpose(-1, -2)
+            q_ul_t = q_u_lam.transpose(-1, -2)
+            s_cur = q_x_lam + unwrap(bk.bmm(wrap(q_ux_t), wrap(klam_t)))
+            w_cur = w_cur + unwrap(bk.bmm(wrap(q_ul_t), wrap(klam_t)))
+            wv_cur = (
+                wv_cur
+                + unwrap(bk.bmm(wrap(q_ul_t), wrap(kvt.unsqueeze(-1)))).squeeze(-1)
+                + unwrap(bk.bmm(wrap(s_next.transpose(-1, -2)), wrap(dt.unsqueeze(-1)))).squeeze(-1)
+            )
+            p_cur = q_xx + unwrap(bk.bmm(wrap(q_ux_t), wrap(kt)))
+            p_cur = 0.5 * (p_cur + p_cur.transpose(-1, -2))
+            pv_cur = q_xv + unwrap(bk.bmm(wrap(q_ux_t), wrap(kvt.unsqueeze(-1)))).squeeze(-1)
+
+            k_store[k] = kt
+            klam_store[k] = klam_t
+            kv_store[k] = kvt
+            p_store[k] = p_cur
+            pv_store[k] = pv_cur
+            s_store[k] = s_cur
+            p_next, pv_next, s_next = p_cur, pv_cur, s_cur
+
+        p_chunk_t = p_next.reshape(batch, p_eff, nx, nx)
+        pv_chunk_t = pv_next.reshape(batch, p_eff, nx)
+        s_chunk_t = s_next.reshape(batch, p_eff, nx, nx)
+        w_chunk_t = w_cur.reshape(batch, p_eff, nx, nx).clone()
+        wv_chunk_t = wv_cur.reshape(batch, p_eff, nx).clone()
+
+        # Stage 2: Tiny interface multiplier-sensitivity block-tridiagonal solve via BCE
+        # Unknowns ordered [lam_0, x_{e_0}, lam_1, x_{e_1}, ..., lam_{P-2}, x_{e_{P-2}}
+        # (, lam_{P-1} if has_term)] so ALL odd pivots are strictly SPD P_{c+1} > 0!
+        p0_inv_s0: Any = None
+        if has_init:
+            x0_val = -unwrap(nodes[0].r_init)
+        else:
+            p0 = p_chunk_t[:, 0]
+            s0 = s_chunk_t[:, 0]
+            pv0 = pv_chunk_t[:, 0]
+            p0_inv = unwrap(
+                bk.solve(
+                    wrap(p0), wrap(unwrap(bk.cat((wrap(s0), wrap(pv0.unsqueeze(-1))), dim=-1)))
+                )
+            )
+            p0_inv_s0 = p0_inv[:, :, :nx]
+            p0_inv_p0 = p0_inv[:, :, nx]
+            x0_val = -p0_inv_p0
+            w_chunk_t[:, 0] = w_chunk_t[:, 0] - unwrap(
+                bk.bmm(wrap(s0.transpose(-1, -2)), wrap(p0_inv_s0))
+            )
+            wv_chunk_t[:, 0] = wv_chunk_t[:, 0] - unwrap(
+                bk.bmm(wrap(s0.transpose(-1, -2)), wrap(p0_inv_p0.unsqueeze(-1)))
+            ).squeeze(-1)
+
+        n_iface = 2 * (p_eff - 1) + (1 if has_term else 0)
+        z_m = q0.new_zeros((batch, nx, nx))
+        neg_eye = -eye_x.expand(batch, nx, nx)
+        d_iface: list[Any] = []
+        l_iface: list[Any] = []
+        u_iface: list[Any] = []
+        r_iface: list[Any] = []
+
+        for c in range(p_eff - 1):
+            d_iface.append(w_chunk_t[:, c] - dual_reg * eye_x)
+            l_iface.append(s_chunk_t[:, c].transpose(-1, -2) if c > 0 else z_m)
+            u_iface.append(neg_eye)
+            rc = -wv_chunk_t[:, c]
+            if c == 0:
+                rc = rc - unwrap(
+                    bk.bmm(wrap(s_chunk_t[:, 0].transpose(-1, -2)), wrap(x0_val.unsqueeze(-1)))
+                ).squeeze(-1)
+            r_iface.append(rc)
+
+            d_iface.append(p_chunk_t[:, c + 1])
+            l_iface.append(neg_eye)
+            u_iface.append(s_chunk_t[:, c + 1] if (c + 1 < p_eff - 1 or has_term) else z_m)
+            r_iface.append(-pv_chunk_t[:, c + 1])
+
+        if has_term:
+            d_iface.append(w_chunk_t[:, p_eff - 1] - dual_reg * eye_x)
+            l_iface.append(s_chunk_t[:, p_eff - 1].transpose(-1, -2))
+            u_iface.append(z_m)
+            r_iface.append(-wv_chunk_t[:, p_eff - 1])
+
+        d_t = unwrap(bk.cat(tuple(wrap(m.unsqueeze(1)) for m in d_iface), dim=1))
+        l_t = unwrap(bk.cat(tuple(wrap(m.unsqueeze(1)) for m in l_iface), dim=1))
+        u_t = unwrap(bk.cat(tuple(wrap(m.unsqueeze(1)) for m in u_iface), dim=1))
+        rhs_t = unwrap(bk.cat(tuple(wrap(v.unsqueeze(1)) for v in r_iface), dim=1))
+        sol_iface = self._bce.reduce_batched(d_t, l_t, u_t, rhs_t, wrap)
+
+        lam_c_t = q0.new_zeros((batch, p_eff, nx))
+        lam_c_t[:, : p_eff - 1] = sol_iface[:, 0 : 2 * (p_eff - 1) : 2]
+        if has_term:
+            lam_c_t[:, p_eff - 1] = sol_iface[:, 2 * (p_eff - 1)]
+
+        x_start_t = q0.new_zeros((batch, p_eff, nx))
+        x_start_t[:, 0] = (
+            x0_val
+            if has_init
+            else x0_val
+            - unwrap(bk.bmm(wrap(p0_inv_s0), wrap(lam_c_t[:, 0].unsqueeze(-1)))).squeeze(-1)
+        )
+        x_start_t[:, 1:] = sol_iface[:, 1 : 2 * (p_eff - 1) : 2]
+
+        # Stage 3: ONE parallel batched forward loop of length L_chunk over ALL (B * P) chunks!
+        dx_cur = x_start_t.reshape(bp, nx)
+        lam_c = lam_c_t.reshape(bp, nx)
+        dx_store: list[Any] = [None] * (l_chunk + 1)
+        du_store: list[Any] = [None] * l_chunk
+        grad_next_store: list[Any] = [None] * l_chunk
+        dx_store[0] = dx_cur
+        for k in range(l_chunk):
+            du_k = (
+                unwrap(bk.bmm(wrap(k_store[k]), wrap(dx_cur.unsqueeze(-1)))).squeeze(-1)
+                + unwrap(bk.bmm(wrap(klam_store[k]), wrap(lam_c.unsqueeze(-1)))).squeeze(-1)
+                + kv_store[k]
+            )
+            du_store[k] = du_k
+            dx_next = (
+                unwrap(bk.bmm(wrap(a_bp[:, k]), wrap(dx_cur.unsqueeze(-1)))).squeeze(-1)
+                + unwrap(bk.bmm(wrap(b_bp[:, k]), wrap(du_k.unsqueeze(-1)))).squeeze(-1)
+                + d_bp[:, k]
+            )
+            grad_next = (
+                unwrap(bk.bmm(wrap(p_store[k + 1]), wrap(dx_next.unsqueeze(-1)))).squeeze(-1)
+                + unwrap(bk.bmm(wrap(s_store[k + 1]), wrap(lam_c.unsqueeze(-1)))).squeeze(-1)
+                + pv_store[k + 1]
+            )
+            grad_next_store[k] = grad_next
+            dx_store[k + 1] = dx_next
+            dx_cur = dx_next
+
+        # 1 single batched solve for ALL T edge multipliers dlam_e = J_dst^{-T} (-grad_next)
+        dx_full = unwrap(
+            bk.cat(tuple(wrap(t.unsqueeze(1)) for t in dx_store[:l_chunk]), dim=1)
+        ).reshape(batch, t_pad, nx)
+        du_full = unwrap(bk.cat(tuple(wrap(t.unsqueeze(1)) for t in du_store), dim=1)).reshape(
+            batch, t_pad, nu
+        )
+        grad_full = unwrap(
+            bk.cat(tuple(wrap(t.unsqueeze(1)) for t in grad_next_store), dim=1)
+        ).reshape(bt_pad, nx, 1)
+        dlam_full = unwrap(
+            bk.solve(wrap(jdst_p.reshape(bt_pad, nx, nx).transpose(-1, -2)), wrap(-grad_full))
+        ).reshape(batch, t_pad, nx)
+        dx_term = dx_store[l_chunk].reshape(batch, p_eff, nx)[:, p_eff - 1]
+
+        node_steps: list[tuple[Any, Any]] = [(dx_full[:, t], du_full[:, t]) for t in range(horizon)]
+        node_steps.append((dx_term, None))
+        edge_dlams: list[Any] = [dlam_full[:, t] for t in range(horizon)]
+
+        dlam_init = None
+        if has_init:
+            grad0 = (
+                unwrap(bk.bmm(wrap(p_chunk_t[:, 0]), wrap(x_start_t[:, 0].unsqueeze(-1)))).squeeze(
+                    -1
+                )
+                + unwrap(bk.bmm(wrap(s_chunk_t[:, 0]), wrap(lam_c_t[:, 0].unsqueeze(-1)))).squeeze(
+                    -1
+                )
+                + pv_chunk_t[:, 0]
+            )
+            dlam_init = -grad0
+        dlam_term = lam_c_t[:, p_eff - 1] if has_term else None
+
+        s2_levels = max(1, math.ceil(math.log2(max(n_iface, 2))))
+        self._last_stage_levels = (l_chunk, s2_levels, l_chunk)
+        tasks: list[BlockTask] = []
+        c_ids = [f"s1_chunk_{c}" for c in range(p_eff)]
+        for cid in c_ids:
+            tasks.append(BlockTask(task_id=cid, op="solve", depends_on=(), group_key="stage1"))
+        s2_ids: list[str] = []
+        for lv in range(s2_levels):
+            tid = f"s2_iface_L{lv}"
+            tasks.append(
+                BlockTask(
+                    task_id=tid,
+                    op="solve",
+                    depends_on=tuple(c_ids) if lv == 0 else (s2_ids[-1],),
+                    group_key=f"stage2_L{lv}",
+                )
+            )
+            s2_ids.append(tid)
+        for c in range(p_eff):
+            tasks.append(
+                BlockTask(
+                    task_id=f"s3_chunk_{c}",
+                    op="solve",
+                    depends_on=(s2_ids[-1],),
+                    group_key="stage3",
+                )
+            )
+        self._last_plan = SparseBlockScheduler.schedule_dag(f"hybrid3_p{p_eff}", tasks)
+        return node_steps, edge_dlams, dlam_init, dlam_term
+
+
 __all__ = [
     "BlockCyclicElimination",
+    "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",
 ]

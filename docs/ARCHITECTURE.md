@@ -18,7 +18,8 @@ flowchart TD
         INEQ["[GPU / CUDA Graph] Inequality: ExplicitIpm | ImplicitIpm | PmmInequality<br/>(shared BarrierUpdate & FractionToBoundary)"]
         SCHED{"[HOST once] ExecutionPlan<br/>(auto parallel / serial DAG)"}
         RIC["[GPU / CUDA Graph] RiccatiBackwardPass<br/>Serial T levels: local (nu,nu) & (nx,nx) solves"]
-        BCE["[GPU / CUDA Graph] BlockCyclicElimination<br/>O(log T) levels: 1 batched parallel solve/level"]
+        BCE["[GPU / CUDA Graph] BlockCyclicElimination<br/>O(log T) levels: vectorized (B*T) + reduce_batched"]
+        HYB["[GPU / CUDA Graph] HybridRiccatiBceBackwardPass<br/>3-stage (B*P) batched: Riccati → BCE interface → Recovery"]
         ROLL["[GPU / CUDA Graph] ForwardRollout / Recovery<br/>(Simultaneous | Plain | NullSpace Projection | Nonlinear OL/CL)"]
         GPU["[GPU CuTe DSL] SqpIpmKernel (RTX 4090)<br/>masked in-place update: y, lam, s > 0, z > 0, mu"]
         STATE["[GPU / CUDA Graph] Branchless Outer State Machine<br/>status_flag (0=run, 1=conv, 2=resto, 3=infeas)<br/>filter / restoration / convergence via torch.where"]
@@ -28,8 +29,10 @@ flowchart TD
         INEQ --> SCHED
         SCHED -->|"Riccati"| RIC
         SCHED -->|"BlockCyclic"| BCE
+        SCHED -->|"Hybrid (P chunks)"| HYB
         RIC --> ROLL
         BCE --> ROLL
+        HYB --> ROLL
         ROLL --> GPU
         GPU --> STATE
         STATE -->|"graph.replay() (0 sync; freezes when flag in {1,3})"| ASM
@@ -65,7 +68,8 @@ flowchart TD
 | `moto_cutedsl.workspace` | `[]` | `OptimizationWorkspace` (`WORLD` / `SOLVER` / `CAPTURE`), `binding_change` |
 | `moto_cutedsl.optimizers.results` | `[]` | `OptimizationResult`, `NodeResult`, `BatchItemResult`, `ConvergenceMetrics`, `OCPGraphResult`, `OCPGraphEdgeResult` |
 | `moto_cutedsl.optimizers.sqp` | `[]` | Sealed CuTe DSL operator (`SqpIpmSpec`, `SqpIpmWorkspace`, `IpmBarrierComponent`, `SqpIpmKernel`) |
-| `moto_cutedsl.backward_pass` | `["moto_cutedsl.model"]` | Node/edge `RiccatiBackwardPass` (serial `T` levels) & `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`) |
+| `moto_cutedsl.optimizers.fused` | `["moto_cutedsl.model"]` | Unified fused/persistent CuTe DSL kernels (`NodeParallelFusedKernel`, `PersistentBcrFactorSolveKernel`, `PanelLuTrsmKernel`, `PanelDiagLuKernel`, `MultiCtaPanelTrsmKernel`, `MultiCtaTrailingGemmKernel`, `TriSolveKernel`, `TailStateMachineFusedKernel`), joint cost-model `ScheduleOptimizer` (`bm`, `fuse_fwd_into_lu`, `lookahead`, `mma_precision`, `use_multi_cta`, `plan_chunks`, `plan_block_op`, `est_total_ms`/`est_hbm_bytes`/`est_sync_count`), `FusedSolveAdapter`, `StructuredBlockOps`, CrossHair `TileLayoutModel` |
+| `moto_cutedsl.backward_pass` | `["moto_cutedsl.model"]` | Node/edge `RiccatiBackwardPass` (serial `T` levels), vectorized `BlockCyclicElimination` (`(B*T)` Schur assembly + `reduce_batched`, `O(log T)` levels), & 3-stage `(B*P)` batched `HybridRiccatiBceBackwardPass` (`last_stage_levels`) |
 | `moto_cutedsl.rollout` | `[]` | `NullSpaceProjector` + 5 `ForwardRollout` strategies (linear rollouts under unified `SparseLinearAlgebraBackend`; nonlinear keep `DynamicsFunc` callbacks) |
 | `moto_cutedsl.constraint_handling` | `["moto_cutedsl.rollout"]` | Orthogonal `ConstraintHandlingSpec` (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), `FractionToBoundary`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality` |
 | `moto_cutedsl.lqoc` | `["moto_cutedsl.backward_pass", "moto_cutedsl.constraint_handling", "moto_cutedsl.model", "moto_cutedsl.optimizers.results", "moto_cutedsl.optimizers.sqp", "moto_cutedsl.rollout"]` | Single generic `SubBlockSolver`, `CompositeSubBlockSolver`, `LqocBaseState`, `StateMigrator` |
@@ -108,7 +112,7 @@ Linear rollouts (`SimultaneousStepRollout`, `PlainLinearRollout`, `ProjectedLine
 | `NonlinearOpenLoopRollout` | OK | OK | **Error (`ViolationError`)** | **Error (`ViolationError`)** |
 | `NonlinearClosedLoopRollout` (iLQR/DDP) | OK | **Error (`ViolationError`)** | **Error (`ViolationError`)** | **Error (`ViolationError`)** |
 
-## 6. RTX 4090 GPU Acceptance Suite (13 GPU Test Files)
+## 6. RTX 4090 GPU Acceptance Suite (15 GPU Test Files)
 
 | Test File | Scope & Verified Properties |
 |---|---|
@@ -125,6 +129,8 @@ Linear rollouts (`SimultaneousStepRollout`, `PlainLinearRollout`, `ProjectedLine
 | `tests/test_iterative_refinement_gpu.py` | Mixed-precision FP32 solve + FP64 residual `IterativeRefinement` (`cond=1e5`), FP64 refinement (`cond=1e9`), branchless fixed-iter CUDA Graph capture |
 | `tests/test_nullspace_reduced_gpu.py` | True Range-Space + Null-Space reduced solve (`res_p ~ 1e-16`, `res_zw ~ 1e-16`, `dy_err ~ 1e-14`, `dlam_err ~ 1e-13`) and end-to-end `LqOptimizer` (`reduced_calls == iters`) |
 | `tests/test_piqp_gpu.py` | `PiqpParamUpdate` coupled `(rho, delta, mu)` schedule + `LqOptimizer` with `ConstraintHandlingSpec.piqp(implicit=False/True)` converging on RTX 4090 |
+| `tests/test_fused_persistent_gpu.py` | Joint cost-model `ScheduleOptimizer` + fused/persistent CuTe DSL kernels (`nx = 4..1000`, `lu_err_ir3 ~ 1e-16`), `fuse_fwd_into_lu`, `batch=1, nx=256` multi-CTA switch, `BlockStructure.DIAGONAL` fast path, `LqOptimizer + FusedSolveAdapter` |
+| `tests/test_hybrid_backward_gpu.py` | Vectorized `(B*T)` `BlockCyclicElimination` + `(B*P)` batched 3-stage `HybridRiccatiBceBackwardPass` (`CudaGraphRunner` replay: `T = 64, 128, 256`; up to **`35.81×`** vs `Riccati`, `117` ops at `T=256`) |
 
 ## 7. Verification Gates
 
@@ -132,7 +138,7 @@ Linear rollouts (`SimultaneousStepRollout`, `PlainLinearRollout`, `ProjectedLine
 # Full sealed-module verification gate (ruff + basedpyright --strict + AST/ownership lint + pytest + audit + tach check):
 uv run --no-sync kcutedsl check --strict-ci
 
-# All 13 live RTX 4090 GPU acceptance test files:
+# All 15 live RTX 4090 GPU acceptance test files:
 uv run --no-sync pytest -s -v \
   tests/test_hippo_moto_gpu.py \
   tests/test_implicit_dynamics_gpu.py \
@@ -147,7 +153,8 @@ uv run --no-sync pytest -s -v \
   tests/test_iterative_refinement_gpu.py \
   tests/test_nullspace_reduced_gpu.py \
   tests/test_piqp_gpu.py \
-  tests/test_fused_persistent_gpu.py
+  tests/test_fused_persistent_gpu.py \
+  tests/test_hybrid_backward_gpu.py
 ```
 
 <details>

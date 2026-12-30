@@ -20,7 +20,7 @@ uv sync
    - `ConstraintHandlingSpec.pmm()` — `PmmEquality` + `PmmInequality` (with Aligator tolerance-gated `PmmParamUpdate`)
    - `ConstraintHandlingSpec.piqp()` — `PmmEquality` + proximal IPM (with coupled `PiqpParamUpdate`)
 3. **Choose backward pass & globalization**:
-   - Backward pass (`moto_cutedsl.backward_pass`): `RiccatiBackwardPass` (serial `T` levels) or `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`).
+   - Backward pass (`moto_cutedsl.backward_pass`): `RiccatiBackwardPass` (serial `T` levels), `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`, plus vectorized `reduce_batched`), or 3-stage `HybridRiccatiBceBackwardPass(backend, num_chunks=P)` (parallel intra-chunk Riccati → `BCE` interface solve → parallel intra-chunk recovery).
    - Globalization (`moto_cutedsl.globalization`): `MeritBacktrackGlobalization`, `FilterLineSearchGlobalization` (with PMM-backed IPOPT Sec. 3.3 `FeasibilityRestorationPhase`), or `TrustRegionGlobalization`.
 4. **Solve & inspect results**:
    ```python
@@ -43,9 +43,10 @@ uv sync
 
 The sealed `moto_cutedsl.optimizers.fused` package provides:
 
-- **`ScheduleOptimizer.plan(HardwareSpec(), batch_size=..., horizon=..., nx=...)`** — derives the unified tile `(BM, BN, BK, num_warps, stages)` and latency-modeled `use_multi_cta` decision (no hardcoded `if nx >= ...:` thresholds).
+- **`ScheduleOptimizer.plan(HardwareSpec(), batch_size=..., horizon=..., nx=...)`** — joint end-to-end cost-model search over panel width `bm ∈ {16, 32, 64}`, `fuse_fwd_into_lu`, `lookahead`, `mma_precision ∈ {"fp32", "tf32"}`, and latency-modeled `use_multi_cta` (reporting `est_total_ms`, `est_hbm_bytes`, `est_sync_count`; no hardcoded `if nx >= ...:` thresholds).
+- **`ScheduleOptimizer.plan_chunks(HardwareSpec(), batch_size=..., horizon=..., nx=...)`** — selects the optimal `P*` chunk count for `HybridRiccatiBceBackwardPass`.
 - **`ScheduleOptimizer.plan_block_op(BlockStructure.*)`** — lowers `ZERO` / `IDENTITY` / `DIAGONAL` / `GENERAL` blocks via `StructuredBlockOps`.
-- **Unified fused kernels** (`NodeParallelFusedKernel`, `PersistentBcrFactorSolveKernel`, `PanelLuTrsmKernel`, `MultiCtaTrailingGemmKernel`, `TriSolveKernel`, `TailStateMachineFusedKernel`) chained inside `kCuteDSL.aot.CudaGraphRunner` with zero host sync in the replay loop.
+- **Unified fused kernels** (`NodeParallelFusedKernel`, `PersistentBcrFactorSolveKernel`, `PanelLuTrsmKernel`, `PanelDiagLuKernel`, `MultiCtaPanelTrsmKernel`, `MultiCtaTrailingGemmKernel`, `TriSolveKernel`, `TailStateMachineFusedKernel`) chained inside `kCuteDSL.aot.CudaGraphRunner` with zero host sync in the replay loop.
 - **`FusedSolveAdapter`** — implements `BlockLinalgBackend` so `LqOptimizer` can route solves directly through the compiled fused kernels while keeping `src/moto_cutedsl` free of `torch` imports.
 
 ## 4. Verification Commands

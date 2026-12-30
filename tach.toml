@@ -186,6 +186,7 @@ from = ["moto_cutedsl.rollout"]
 [[interfaces]]
 expose = [
     "BlockCyclicElimination",
+    "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",
 ]
 from = ["moto_cutedsl.backward_pass"]

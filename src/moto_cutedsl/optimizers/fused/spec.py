@@ -67,6 +67,7 @@ class TileSchedulePlan(ContractBase):
     est_total_ms: float = 0.0
     est_hbm_bytes: float = 0.0
     est_sync_count: int = 0
+    num_chunks: int = 1
 
 
 @invariant(lambda self: self.batch_size > 0, "batch_size must be positive")
@@ -270,6 +271,40 @@ class ScheduleOptimizer(ContractBase):
         if structure == BlockStructure.DIAGONAL:
             return "diag_scale"
         return "tiled_gemm"
+
+    @staticmethod
+    def plan_chunks(
+        hw: HardwareSpec,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+    ) -> int:
+        """Select optimal ``P*`` chunk count balancing ``T/P`` span vs ``log2(P)`` BCE."""
+        candidates = [1]
+        p = 2
+        while p < horizon:
+            candidates.append(p)
+            p *= 2
+        if horizon > 1:
+            candidates.append(horizon)
+        best_p = 1
+        best_cost = float("inf")
+        n3 = float(nx**3)
+        for cand in candidates:
+            active_sms = float(max(1, min(batch_size * cand, hw.sms)))
+            intra_span = float(horizon) / float(cand)
+            iface_levels = math.ceil(math.log2(max(cand, 2))) if cand > 1 else 0
+            # Serial depth + parallel interface reduction + per-level launch overhead
+            cost = (
+                intra_span * (n3 / active_sms)
+                + float(iface_levels) * (n3 / float(max(1, min(batch_size * cand // 2, hw.sms))))
+                + float(iface_levels) * 20.0
+            )
+            if cost < best_cost:
+                best_cost = cost
+                best_p = cand
+        return best_p
 
 
 class FusedSolveAdapter(ContractBase):
