@@ -162,10 +162,9 @@ def test_bcr_and_riccati_auto_schedule_rtx4090() -> None:
     assert bcr_plan.num_levels == expected_bcr_levels
     assert bcr_plan.parallel_levels >= 1
     assert bcr_plan.total_solve_calls == bcr_plan.num_levels
-    # Total backend.solve calls = 2 vectorized node inversions (stage batch + terminal)
-    # + num_levels batched BCR solves!
-    expected_total_calls = 2 + bcr_plan.num_levels
-    assert bcr_solve_calls == expected_total_calls
+    # All symmetric solves inside BlockCyclicElimination now route through
+    # SymmetricLdltSolver (0 backend LU solve calls!).
+    assert bcr_solve_calls == 0
 
     dy_bc = torch.cat(
         [torch.cat([dx for dx, _ in ns_b], dim=-1), torch.cat([du for _, du in ns_b[:-1]], dim=-1)],

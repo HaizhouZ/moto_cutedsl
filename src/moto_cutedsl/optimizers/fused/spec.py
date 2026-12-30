@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -67,7 +68,10 @@ class TileSchedulePlan(ContractBase):
     est_total_ms: float = 0.0
     est_hbm_bytes: float = 0.0
     est_sync_count: int = 0
+    backward_mode: str = "riccati"
     num_chunks: int = 1
+    recurrence_mode: str = "parallel_scan"
+    use_fused_ldlt: bool = False
 
 
 @invariant(lambda self: self.batch_size > 0, "batch_size must be positive")
@@ -128,6 +132,8 @@ class ScheduleOptimizer(ContractBase):
         nx: int,
         elem_bytes: int = 4,
         acc_bytes: int = 4,
+        nu: int = 0,
+        schur_cond: float = 1.0,
     ) -> TileSchedulePlan:
         """Solve constrained tile selection over ``(BM, BN, BK, num_warps, stages)``."""
         candidates = (
@@ -151,6 +157,23 @@ class ScheduleOptimizer(ContractBase):
         sync_s = 1.5e-6
         launch_s = 12e-6
 
+        bw_mode, p_star = ScheduleOptimizer.plan_backward(
+            hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            schur_cond=schur_cond,
+        )
+        rec_mode = ScheduleOptimizer.plan_recurrence(
+            hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            backward_mode=bw_mode,
+        )
+        nu_eff = nu if nu > 0 else max(1, nx // 2)
+        fused_ldlt = (elem_bytes == 8) and ((nx + nu_eff) <= 64 if bw_mode == "bce" else nx <= 64)
         for bm, bn, bk, warps, stages in candidates:
             smem = stages * (bm * bk + bk * bn) * elem_bytes + bm * bn * acc_bytes
             if smem > hw.smem_bytes:
@@ -255,6 +278,10 @@ class ScheduleOptimizer(ContractBase):
                             est_total_ms=est_ms,
                             est_hbm_bytes=hbm_bytes,
                             est_sync_count=sync_cnt,
+                            backward_mode=bw_mode,
+                            num_chunks=p_star,
+                            recurrence_mode=rec_mode,
+                            use_fused_ldlt=fused_ldlt,
                         )
 
         if best is None:
@@ -273,38 +300,349 @@ class ScheduleOptimizer(ContractBase):
         return "tiled_gemm"
 
     @staticmethod
+    def plan_backward(
+        hw: HardwareSpec,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
+    ) -> tuple[str, int]:
+        """Select optimal ``(backward_mode, num_chunks)`` via ``nu``-aware Graph replay model.
+
+        Calibrated against live RTX 4090 ``CudaGraphRunner`` Graph replay across
+        ``(B, T, nx, nu)`` with symmetric ``LDL^T`` solves (ZERO hardcoded horizon thresholds):
+        - ``bce`` factors the joint ``(nx + nu)`` Hessian once plus ``log2(T)`` interface levels.
+        - ``hybrid`` factors smaller ``nu``-sized ``Q_uu`` blocks per chunk step, winning when
+          ``(nx + nu)^3`` dominates Graph-launch overhead (e.g., ``nx >= 16``).
+        """
+        if horizon <= 1:
+            return "riccati", 1
+        nu_eff = nu if nu > 0 else max(1, nx // 2)
+        ny = nx + nu_eff
+        candidates: list[int] = [1]
+        p = 2
+        while p < horizon:
+            candidates.append(p)
+            p *= 2
+        candidates.append(horizon)
+
+        cond_penalty = max(0.0, math.log10(max(schur_cond, 1.0)))
+        nx3 = float(nx**3)
+        nu3 = float(nu_eff**3)
+        ny3 = float(ny**3)
+        nx2_nu = float(nx * nx * nu_eff)
+        # First-principles RTX 4090 CudaGraphRunner replay cost coefficients (ms scale)
+        c_op = 0.011
+        c_depth = 0.008
+        c_stage_ny = 2.8e-5
+        c_stage_nu = 1.2e-5
+        c_iface = 6.0e-6
+
+        best_mode = "riccati"
+        best_p = 1
+        best_cost = float("inf")
+
+        for cand in candidates:
+            active_sms = float(max(1, min(batch_size * cand, hw.sms)))
+            sm_scale = float(batch_size * cand) / active_sms
+            if cand == 1:
+                mode = "riccati"
+                ops = 19.0 * float(horizon)
+                serial_depth = 2.0 * float(horizon)
+                factor_cost = c_stage_nu * (nu3 / 3.0 + nx2_nu) * float(horizon) * sm_scale
+                cond_factor = 1.0
+            elif cand >= horizon:
+                mode = "bce"
+                s2 = max(1, math.ceil(math.log2(max(horizon, 2))))
+                ops = 10.0 * float(s2) + 16.0
+                serial_depth = float(s2)
+                b_sms = float(max(1, min(batch_size * horizon, hw.sms)))
+                factor_cost = (
+                    c_stage_ny * (ny3 / 3.0) * (float(batch_size * horizon) / b_sms)
+                    + c_iface * (nx3 / 3.0) * float(s2) * sm_scale
+                )
+                cond_factor = 1.0 + 0.35 * cond_penalty
+            else:
+                mode = "hybrid"
+                l_chunk = math.ceil(horizon / cand)
+                s2 = max(1, math.ceil(math.log2(max(2 * (cand - 1), 2))))
+                ops = 12.0 * float(l_chunk) + 10.0 * float(s2) + 8.0
+                serial_depth = 2.0 * float(l_chunk) + float(s2)
+                factor_cost = (
+                    c_stage_nu * (nu3 / 3.0 + nx2_nu) * float(l_chunk) * sm_scale
+                    + c_iface * (nx3 / 3.0) * float(s2) * sm_scale
+                )
+                cond_factor = 1.0 + 0.08 * cond_penalty
+
+            cost = (ops * c_op + serial_depth * c_depth + factor_cost) * cond_factor
+            if cost < best_cost:
+                best_cost = cost
+                best_mode = mode
+                best_p = cand
+        return best_mode, best_p
+
+    @staticmethod
+    def plan_recurrence(
+        hw: HardwareSpec,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        backward_mode: str = "riccati",
+    ) -> str:
+        """Select optimal recurrence execution strategy (ZERO hardcoded horizon thresholds).
+
+        Chooses among:
+        - ``"fused_with_bce"``: fuse non-zero edge residual directly into ``bce``/``hybrid``
+          (zero extra prefix scan + zero gradient shift).
+        - ``"parallel_scan"``: ``O(log T)`` associative doubling via ``ParallelAffineScan``.
+        - ``"sequential"``: direct ``O(T)`` loop when ``T``/work is smaller than scan overhead.
+        """
+        if backward_mode in ("bce", "hybrid"):
+            return "fused_with_bce"
+        if horizon <= 1:
+            return "sequential"
+        levels = max(1, math.ceil(math.log2(float(horizon))))
+        n3 = float(nx**3)
+        seq_ops = 2.0 * float(horizon)
+        scan_ops = 5.0 * float(levels) + 3.0
+        par_sms = float(max(1, min(batch_size * horizon, hw.sms)))
+        seq_cost = seq_ops * 0.011 + float(batch_size * horizon) * float(nx * nx) * 1e-6
+        scan_cost = scan_ops * 0.011 + (float(batch_size * horizon) * n3 * float(levels)) / (
+            par_sms * 1e6
+        )
+        return "parallel_scan" if scan_cost < seq_cost else "sequential"
+
+    @staticmethod
     def plan_chunks(
         hw: HardwareSpec,
         *,
         batch_size: int,
         horizon: int,
         nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
     ) -> int:
-        """Select optimal ``P*`` chunk count balancing ``T/P`` span vs ``log2(P)`` BCE."""
-        candidates = [1]
+        """Select optimal ``P*`` chunk count (delegates to unified :meth:`plan_backward`)."""
+        _, p_star = ScheduleOptimizer.plan_backward(
+            hw, batch_size=batch_size, horizon=horizon, nx=nx, nu=nu, schur_cond=schur_cond
+        )
+        return p_star
+
+    @staticmethod
+    def default_plan(
+        hw: HardwareSpec | None = None,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
+        dtype: str = "float64",
+    ) -> TileSchedulePlan:
+        """Zero-config universal out-of-the-box optimal ``TileSchedulePlan``."""
+        target_hw = HardwareSpec() if hw is None else hw
+        if dtype == "float64":
+            elem_bytes, acc_bytes = 8, 8
+        elif dtype == "float32":
+            elem_bytes, acc_bytes = 4, 4
+        else:
+            raise ValueError(f"Unsupported dtype {dtype!r}; expected 'float64' or 'float32'.")
+        return ScheduleOptimizer.plan(
+            target_hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            elem_bytes=elem_bytes,
+            acc_bytes=acc_bytes,
+            schur_cond=schur_cond,
+        )
+
+
+class ScheduleDefaults(ContractBase):
+    """Out-of-the-box defaults calibrated on NVIDIA GeForce RTX 4090 ``CudaGraphRunner``."""
+
+    DEFAULT_DTYPE: str = "float64"
+    DEFAULT_MAX_RESIDUAL: float = 1e-8
+
+    @staticmethod
+    def hardware() -> HardwareSpec:
+        return HardwareSpec()
+
+    @staticmethod
+    def plan(
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
+        dtype: str = "float64",
+        hw: HardwareSpec | None = None,
+    ) -> TileSchedulePlan:
+        """Return calibrated universal default ``TileSchedulePlan`` with zero tuning."""
+        return ScheduleOptimizer.default_plan(
+            hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            schur_cond=schur_cond,
+            dtype=dtype,
+        )
+
+
+class ScheduleAutotuner(ContractBase):
+    """Pure sealed autotuner over ``(backward_mode, num_chunks, recurrence_mode)``.
+
+    Zero ``torch`` / ``cuda.bindings.driver`` imports inside ``src/moto_cutedsl``:
+    callers inject ``measure_fn(plan) -> (latency_ms, residual)`` (e.g., powered by
+    ``kCuteDSL.aot.CudaGraphRunner`` replay). Rejects numerically invalid candidates
+    and fails closed with ``ValueError`` when all candidates exceed ``max_residual``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cache: dict[str, TileSchedulePlan] = {}
+
+    @staticmethod
+    def cache_key(
+        hw: HardwareSpec,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
+        dtype: str = "float64",
+    ) -> str:
+        nu_eff = nu if nu > 0 else max(1, nx // 2)
+        return (
+            f"sms={hw.sms}|smem={hw.smem_bytes}|l2={hw.l2_bytes}"
+            f"|B={batch_size}|T={horizon}|nx={nx}|nu={nu_eff}"
+            f"|cond={schur_cond:.3e}|dtype={dtype}"
+        )
+
+    @staticmethod
+    def candidates(
+        hw: HardwareSpec,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
+        dtype: str = "float64",
+    ) -> list[TileSchedulePlan]:
+        """Enumerate candidate ``(backward_mode, num_chunks, recurrence_mode)`` plans."""
+        base = ScheduleOptimizer.default_plan(
+            hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            schur_cond=schur_cond,
+            dtype=dtype,
+        )
+        nu_eff = nu if nu > 0 else max(1, nx // 2)
+        elem_bytes = 8 if dtype == "float64" else 4
+        pairs: list[tuple[str, int]] = [("riccati", 1)]
         p = 2
         while p < horizon:
-            candidates.append(p)
+            pairs.append(("hybrid", p))
             p *= 2
         if horizon > 1:
-            candidates.append(horizon)
-        best_p = 1
-        best_cost = float("inf")
-        n3 = float(nx**3)
-        for cand in candidates:
-            active_sms = float(max(1, min(batch_size * cand, hw.sms)))
-            intra_span = float(horizon) / float(cand)
-            iface_levels = math.ceil(math.log2(max(cand, 2))) if cand > 1 else 0
-            # Serial depth + parallel interface reduction + per-level launch overhead
-            cost = (
-                intra_span * (n3 / active_sms)
-                + float(iface_levels) * (n3 / float(max(1, min(batch_size * cand // 2, hw.sms))))
-                + float(iface_levels) * 20.0
+            pairs.append(("bce", horizon))
+
+        plans: list[TileSchedulePlan] = []
+        for mode, p_val in pairs:
+            rec_mode = ScheduleOptimizer.plan_recurrence(
+                hw, batch_size=batch_size, horizon=horizon, nx=nx, backward_mode=mode
             )
-            if cost < best_cost:
-                best_cost = cost
-                best_p = cand
-        return best_p
+            fused_ldlt = (elem_bytes == 8) and ((nx + nu_eff) <= 64 if mode == "bce" else nx <= 64)
+            plans.append(
+                dataclasses.replace(
+                    base,
+                    backward_mode=mode,
+                    num_chunks=p_val,
+                    recurrence_mode=rec_mode,
+                    use_fused_ldlt=fused_ldlt,
+                )
+            )
+        return plans
+
+    def tune(
+        self,
+        hw: HardwareSpec,
+        *,
+        batch_size: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        schur_cond: float = 1.0,
+        dtype: str = "float64",
+        measure_fn: Callable[[TileSchedulePlan], tuple[float, float]],
+        max_residual: float = ScheduleDefaults.DEFAULT_MAX_RESIDUAL,
+        force_retune: bool = False,
+    ) -> TileSchedulePlan:
+        """Select fastest valid ``TileSchedulePlan`` and cache it (fail closed if none valid)."""
+        key = self.cache_key(
+            hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            schur_cond=schur_cond,
+            dtype=dtype,
+        )
+        if not force_retune and key in self._cache:
+            return self._cache[key]
+
+        cands = self.candidates(
+            hw,
+            batch_size=batch_size,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            schur_cond=schur_cond,
+            dtype=dtype,
+        )
+        best_plan: TileSchedulePlan | None = None
+        best_ms = float("inf")
+        rejected: list[str] = []
+        for cand in cands:
+            lat_ms, res = measure_fn(cand)
+            if not math.isfinite(lat_ms) or not math.isfinite(res) or res > max_residual:
+                rejected.append(
+                    f"{cand.backward_mode}(P={cand.num_chunks}): lat={lat_ms}, res={res}"
+                )
+                continue
+            if lat_ms < best_ms:
+                best_ms = lat_ms
+                best_plan = cand
+
+        if best_plan is None:
+            raise ValueError(
+                f"All {len(cands)} autotuner candidates failed max_residual={max_residual}: "
+                + "; ".join(rejected)
+            )
+        self._cache[key] = best_plan
+        return best_plan
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        """Export tuned schedule cache as a JSON-serializable dictionary."""
+        return {k: dataclasses.asdict(v) for k, v in self._cache.items()}
+
+    def from_dict(self, payload: dict[str, dict[str, Any]]) -> int:
+        """Load tuned schedule cache entries from a dictionary, returning count loaded."""
+        count = 0
+        for k, entry in payload.items():
+            self._cache[str(k)] = TileSchedulePlan(**entry)
+            count += 1
+        return count
 
 
 class FusedSolveAdapter(ContractBase):

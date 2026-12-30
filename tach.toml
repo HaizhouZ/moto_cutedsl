@@ -76,7 +76,9 @@ depends_on = [
 
 [[modules]]
 path = "moto_cutedsl.rollout"
-depends_on = []
+depends_on = [
+    "moto_cutedsl.model",
+]
 
 [[modules]]
 path = "moto_cutedsl.lqoc"
@@ -92,6 +94,7 @@ depends_on = [
 [[modules]]
 path = "moto_cutedsl.constraint_handling"
 depends_on = [
+    "moto_cutedsl.model",
     "moto_cutedsl.rollout",
 ]
 
@@ -119,6 +122,8 @@ depends_on = [
 expose = [
     "VariableSpec",
     "BackwardPassBlockElimination",
+    "CompiledPipelineGuard",
+    "CompiledStageFunc",
     "ProblemEdge",
     "ProblemNode",
     "ProblemFormulation",
@@ -138,6 +143,7 @@ expose = [
     "IterativeRefinement",
     "IterativeRefinementStats",
     "SparseBlockScheduler",
+    "SymmetricLdltSolver",
     "BlockTask",
     "ScheduledLevel",
     "ExecutionPlan",
@@ -153,6 +159,7 @@ expose = [
     "OCPGraph",
     "OCPGraphEdge",
     "Optimizer",
+    "ParallelAffineScan",
     "ViolationError",
 ]
 from = ["moto_cutedsl.model"]
@@ -185,6 +192,7 @@ from = ["moto_cutedsl.rollout"]
 
 [[interfaces]]
 expose = [
+    "BackwardPassFactory",
     "BlockCyclicElimination",
     "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",

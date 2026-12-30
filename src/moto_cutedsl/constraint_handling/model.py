@@ -15,6 +15,7 @@ from typing import Any
 
 from kCuteDSL.contracts import ContractBase
 
+from moto_cutedsl.model import ParallelAffineScan, SymmetricLdltSolver
 from moto_cutedsl.rollout import NullSpaceProjector
 
 
@@ -250,6 +251,7 @@ class EqualityHandling(ContractBase):
         primal_reg: float = 0.0,
         dual_reg: float = 0.0,
         backward_pass: Any = None,
+        record_residuals: bool = True,
     ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
         """Solve equality-constrained node/edge block KKT system polymorphically."""
 
@@ -331,8 +333,50 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         wrap: Any,
         nx: int,
     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
-        """Normalize explicit/implicit edges locally into ``x_{t+1} = A_t x_t + B_t u_t + d_t``."""
+        """Normalize explicit/implicit edges locally into ``x_{t+1} = A_t x_t + B_t u_t + d_t``.
+
+        Batches homogeneous edges into a single ``backend.solve`` call (avoiding ``T``
+        separate sequential LU factorizations).
+        """
         unwrap = _TensorOps.unwrap
+        horizon = len(edges)
+        if horizon == 0:
+            return [], [], [], []
+        nu0 = int(unwrap(edges[0].J_u).shape[2])
+        homog = all(
+            int(unwrap(e.J_src).shape[1]) == nx
+            and int(unwrap(e.J_dst).shape[1]) == nx
+            and int(unwrap(e.J_u).shape[2]) == nu0
+            for e in edges
+        )
+        if homog:
+            jsrc_0 = unwrap(edges[0].J_src)
+            batch = int(jsrc_0.shape[0])
+            bt = batch * horizon
+            jsrc_all = unwrap(
+                backend.cat(tuple(wrap(unwrap(e.J_src).unsqueeze(1)) for e in edges), dim=1)
+            ).reshape(bt, nx, nx)
+            ju_all = unwrap(
+                backend.cat(tuple(wrap(unwrap(e.J_u).unsqueeze(1)) for e in edges), dim=1)
+            ).reshape(bt, nx, nu0)
+            jdst_all = unwrap(
+                backend.cat(tuple(wrap(unwrap(e.J_dst).unsqueeze(1)) for e in edges), dim=1)
+            ).reshape(bt, nx, nx)
+            res_all = unwrap(
+                backend.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1)
+            ).reshape(bt, nx, 1)
+            rhs_all = unwrap(backend.cat((wrap(-jsrc_all), wrap(-ju_all), wrap(-res_all)), dim=-1))
+            sol_all = unwrap(backend.solve(wrap(jdst_all), wrap(rhs_all)))
+            a_t = sol_all[:, :, :nx].reshape(batch, horizon, nx, nx)
+            b_t = sol_all[:, :, nx : nx + nu0].reshape(batch, horizon, nx, nu0)
+            d_t = sol_all[:, :, nx + nu0].reshape(batch, horizon, nx)
+            jdst_t = jdst_all.reshape(batch, horizon, nx, nx)
+            return (
+                [a_t[:, t] for t in range(horizon)],
+                [b_t[:, t] for t in range(horizon)],
+                [d_t[:, t] for t in range(horizon)],
+                [jdst_t[:, t] for t in range(horizon)],
+            )
         a_list: list[Any] = []
         b_list: list[Any] = []
         d_list: list[Any] = []
@@ -352,6 +396,24 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         return a_list, b_list, d_list, jdst_list
 
     @staticmethod
+    def _parallel_affine_scan(
+        backend: Any,
+        a_list: list[Any],
+        b_list: list[Any],
+        x0: Any,
+        wrap: Any,
+    ) -> list[Any]:
+        """Delegate to shared :class:`ParallelAffineScan` (single source of truth)."""
+        unwrap = _TensorOps.unwrap
+        horizon = len(a_list)
+        if horizon == 0:
+            return [x0]
+        a_seq = unwrap(backend.cat(tuple(wrap(a.unsqueeze(1)) for a in a_list), dim=1))
+        b_seq = unwrap(backend.cat(tuple(wrap(b.unsqueeze(1)) for b in b_list), dim=1))
+        x_traj = ParallelAffineScan.scan_tensors(a_seq, b_seq, x0)
+        return [x_traj[:, t] for t in range(horizon + 1)]
+
+    @staticmethod
     def range_space_particular(
         backend: Any,
         nodes: list[Any],
@@ -359,18 +421,12 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         d_list: list[Any],
         wrap: Any,
     ) -> list[Any]:
-        """Compute range-space particular state trajectory ``dx_p`` with ``du_p = 0``."""
+        """Compute range-space particular trajectory ``dx_p`` via ``O(log T)`` prefix scan."""
         unwrap = _TensorOps.unwrap
         q0 = unwrap(nodes[0].Q)
         batch, nx = int(q0.shape[0]), int(q0.shape[1])
         dx_p0 = -unwrap(nodes[0].r_init) if nodes[0].has_init_anchor else q0.new_zeros((batch, nx))
-        dx_p: list[Any] = [dx_p0]
-        cur = dx_p0
-        for at, dt in zip(a_list, d_list, strict=True):
-            nxt = unwrap(backend.bmm(wrap(at), wrap(cur.unsqueeze(-1)))).squeeze(-1) + dt
-            dx_p.append(nxt)
-            cur = nxt
-        return dx_p
+        return NullSpaceProjection._parallel_affine_scan(backend, a_list, d_list, dx_p0, wrap)
 
     @staticmethod
     def apply_null_space_basis(
@@ -380,18 +436,25 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         w_list: list[Any],
         wrap: Any,
     ) -> list[Any]:
-        """Apply null-space basis ``Z w``: ``dx_0 = 0, dx_{t+1} = A_t dx_t + B_t w_t``."""
+        """Apply null-space basis ``Z w`` via ``O(log T)`` parallel associative prefix scan."""
         unwrap = _TensorOps.unwrap
+        horizon = len(a_list)
         batch, nx = int(a_list[0].shape[0]), int(a_list[0].shape[1])
-        cur = a_list[0].new_zeros((batch, nx))
-        dx_z: list[Any] = [cur]
-        for at, bt, wt in zip(a_list, b_list, w_list, strict=True):
-            nxt = unwrap(backend.bmm(wrap(at), wrap(cur.unsqueeze(-1)))).squeeze(-1) + unwrap(
-                backend.bmm(wrap(bt), wrap(wt.unsqueeze(-1)))
-            ).squeeze(-1)
-            dx_z.append(nxt)
-            cur = nxt
-        return dx_z
+        bt = batch * horizon
+        nu = int(b_list[0].shape[2])
+        b_all = unwrap(backend.cat(tuple(wrap(b.unsqueeze(1)) for b in b_list), dim=1)).reshape(
+            bt, nx, nu
+        )
+        w_all = unwrap(backend.cat(tuple(wrap(w.unsqueeze(1)) for w in w_list), dim=1)).reshape(
+            bt, nu, 1
+        )
+        bw_all = (
+            unwrap(backend.bmm(wrap(b_all), wrap(w_all))).squeeze(-1).reshape(batch, horizon, nx)
+        )
+        x0 = a_list[0].new_zeros((batch, nx))
+        return NullSpaceProjection._parallel_affine_scan(
+            backend, a_list, [bw_all[:, t] for t in range(horizon)], x0, wrap
+        )
 
     def solve_reduced_nullspace(
         self,
@@ -402,6 +465,7 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         primal_reg: float = 0.0,
         dual_reg: float = 0.0,
         backward_pass: Any = None,
+        record_residuals: bool = True,
     ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
         """Exact Range-Space + Null-Space reduced solve over ``NodeBlock``/``EdgeBlock``."""
         unwrap = _TensorOps.unwrap
@@ -414,53 +478,133 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         dev = q0.device
         eye_x = unwrap(backend.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
 
+        # Polymorphic fast path: if backward_pass natively handles non-zero edge residuals
+        # (e.g., BlockCyclicElimination / HybridRiccatiBceBackwardPass), fuse the range-space
+        # solve directly into backward_pass.solve_blocks(...) with zero separate prefix scan
+        # and zero gradient shift.
+        handles_fn = getattr(backward_pass, "handles_nonzero_residuals", None)
+        if backward_pass is not None and callable(handles_fn) and handles_fn():
+            node_steps_f, edge_dlams_f, dlam_init_f, dlam_term_f = backward_pass.solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg
+            )
+            self._last_particular_res = 0.0
+            self._last_nullspace_res = 0.0
+            self._reduced_nullspace_calls += 1
+            return node_steps_f, edge_dlams_f, dlam_init_f, dlam_term_f
+
         a_list, b_list, d_list, jdst_list = NullSpaceProjection.normalize_edges(
             backend, edges, wrap, nx
         )
 
         # 1. Range-space particular solution dy_p = (dx_p, 0) satisfying A dy_p + r = 0
         dx_p = NullSpaceProjection.range_space_particular(backend, nodes, a_list, d_list, wrap)
-        max_p_res = 0.0
-        for t, e in enumerate(edges):
-            res_t = (
-                unwrap(backend.bmm(wrap(unwrap(e.J_src)), wrap(dx_p[t].unsqueeze(-1)))).squeeze(-1)
-                + unwrap(
-                    backend.bmm(wrap(unwrap(e.J_dst)), wrap(dx_p[t + 1].unsqueeze(-1)))
-                ).squeeze(-1)
-                + unwrap(e.res)
+        bt_e = batch * horizon
+        jsrc_e = unwrap(
+            backend.cat(tuple(wrap(unwrap(e.J_src).unsqueeze(1)) for e in edges), dim=1)
+        ).reshape(bt_e, nx, nx)
+        jdst_e = unwrap(
+            backend.cat(tuple(wrap(unwrap(e.J_dst).unsqueeze(1)) for e in edges), dim=1)
+        ).reshape(bt_e, nx, nx)
+        res_e = unwrap(
+            backend.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1)
+        ).reshape(bt_e, nx)
+        dx_p_all = unwrap(backend.cat(tuple(wrap(x.unsqueeze(1)) for x in dx_p), dim=1))
+        res_p_all = (
+            unwrap(
+                backend.bmm(wrap(jsrc_e), wrap(dx_p_all[:, :horizon].reshape(bt_e, nx, 1)))
+            ).squeeze(-1)
+            + unwrap(backend.bmm(wrap(jdst_e), wrap(dx_p_all[:, 1:].reshape(bt_e, nx, 1)))).squeeze(
+                -1
             )
-            max_p_res = max(max_p_res, float(res_t.abs().max().item()))
-        self._last_particular_res = max_p_res
+            + res_e
+        )
+        if record_residuals:
+            self._last_particular_res = float(res_p_all.abs().max().item())
 
         # If a block backward_pass (e.g., BlockCyclicElimination or RiccatiBackwardPass) is
         # supplied, solve the shifted zero-residual tangent/null-space subproblem with it:
         #   H dy_z + (H dy_p + g) + A^T dlam = 0,   A dy_z = 0
         # so dy = dy_p + dy_z and exact multipliers dlam satisfy the original KKT system.
         if backward_pass is not None:
+            nu0 = int(unwrap(nodes[0].R).shape[1]) if nodes[0].R is not None else 0
+            homog_s = nu0 > 0 and all(
+                nd.R is not None
+                and int(unwrap(nd.Q).shape[1]) == nx
+                and int(unwrap(nd.R).shape[1]) == nu0
+                for nd in nodes[:horizon]
+            )
             shifted_nodes: list[Any] = []
-            for t in range(horizon):
-                nd = nodes[t]
-                qt_m = unwrap(nd.Q) + primal_reg * eye_x
-                mt_m = unwrap(nd.M)
-                q_shift = unwrap(nd.q) + unwrap(
-                    backend.bmm(wrap(qt_m), wrap(dx_p[t].unsqueeze(-1)))
-                ).squeeze(-1)
-                r_shift = unwrap(nd.r) + unwrap(
-                    backend.bmm(wrap(mt_m.transpose(-1, -2)), wrap(dx_p[t].unsqueeze(-1)))
-                ).squeeze(-1)
-                r_init_shift = (
-                    unwrap(nd.r_init).new_zeros(unwrap(nd.r_init).shape)
-                    if nd.has_init_anchor and nd.r_init is not None
-                    else nd.r_init
+            if homog_s:
+                q_s = (
+                    unwrap(
+                        backend.cat(
+                            tuple(wrap(unwrap(n.Q).unsqueeze(1)) for n in nodes[:horizon]), dim=1
+                        )
+                    ).reshape(bt_e, nx, nx)
+                    + primal_reg * eye_x
                 )
-                shifted_nodes.append(
-                    replace(
-                        nd,
-                        q=wrap(q_shift),
-                        r=wrap(r_shift),
-                        r_init=wrap(r_init_shift) if r_init_shift is not None else None,
+                m_s = unwrap(
+                    backend.cat(
+                        tuple(wrap(unwrap(n.M).unsqueeze(1)) for n in nodes[:horizon]), dim=1
                     )
-                )
+                ).reshape(bt_e, nx, nu0)
+                qv_s = unwrap(
+                    backend.cat(
+                        tuple(wrap(unwrap(n.q).unsqueeze(1)) for n in nodes[:horizon]), dim=1
+                    )
+                ).reshape(bt_e, nx)
+                rv_s = unwrap(
+                    backend.cat(
+                        tuple(wrap(unwrap(n.r).unsqueeze(1)) for n in nodes[:horizon]), dim=1
+                    )
+                ).reshape(bt_e, nu0)
+                dx_cur_s = dx_p_all[:, :horizon].reshape(bt_e, nx, 1)
+                q_shift_all = (
+                    qv_s + unwrap(backend.bmm(wrap(q_s), wrap(dx_cur_s))).squeeze(-1)
+                ).reshape(batch, horizon, nx)
+                r_shift_all = (
+                    rv_s
+                    + unwrap(backend.bmm(wrap(m_s.transpose(-1, -2)), wrap(dx_cur_s))).squeeze(-1)
+                ).reshape(batch, horizon, nu0)
+                for t in range(horizon):
+                    nd = nodes[t]
+                    r_init_shift = (
+                        unwrap(nd.r_init).new_zeros(unwrap(nd.r_init).shape)
+                        if nd.has_init_anchor and nd.r_init is not None
+                        else nd.r_init
+                    )
+                    shifted_nodes.append(
+                        replace(
+                            nd,
+                            q=wrap(q_shift_all[:, t]),
+                            r=wrap(r_shift_all[:, t]),
+                            r_init=wrap(r_init_shift) if r_init_shift is not None else None,
+                        )
+                    )
+            else:
+                for t in range(horizon):
+                    nd = nodes[t]
+                    qt_m = unwrap(nd.Q) + primal_reg * eye_x
+                    mt_m = unwrap(nd.M)
+                    q_shift = unwrap(nd.q) + unwrap(
+                        backend.bmm(wrap(qt_m), wrap(dx_p[t].unsqueeze(-1)))
+                    ).squeeze(-1)
+                    r_shift = unwrap(nd.r) + unwrap(
+                        backend.bmm(wrap(mt_m.transpose(-1, -2)), wrap(dx_p[t].unsqueeze(-1)))
+                    ).squeeze(-1)
+                    r_init_shift = (
+                        unwrap(nd.r_init).new_zeros(unwrap(nd.r_init).shape)
+                        if nd.has_init_anchor and nd.r_init is not None
+                        else nd.r_init
+                    )
+                    shifted_nodes.append(
+                        replace(
+                            nd,
+                            q=wrap(q_shift),
+                            r=wrap(r_shift),
+                            r_init=wrap(r_init_shift) if r_init_shift is not None else None,
+                        )
+                    )
             nd_t = nodes[horizon]
             qt_raw = unwrap(nd_t.Q)
             q_term = 0.5 * (qt_raw + qt_raw.transpose(-1, -2)) + primal_reg * eye_x
@@ -486,22 +630,50 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
             z_node_steps, edge_dlams, dlam_init, dlam_term = backward_pass.solve_blocks(
                 shifted_nodes, shifted_edges, primal_reg=primal_reg, dual_reg=dual_reg
             )
-            max_z_res = 0.0
-            for t, e in enumerate(edges):
-                dx_zt, du_zt = z_node_steps[t]
-                dx_znext, _ = z_node_steps[t + 1]
-                rz_t = (
+            if homog_s:
+                ju_e = unwrap(
+                    backend.cat(tuple(wrap(unwrap(e.J_u).unsqueeze(1)) for e in edges), dim=1)
+                ).reshape(bt_e, nx, nu0)
+                dx_z_all = unwrap(
+                    backend.cat(
+                        tuple(wrap(unwrap(dx_z).unsqueeze(1)) for dx_z, _ in z_node_steps), dim=1
+                    )
+                )
+                du_z_all = unwrap(
+                    backend.cat(
+                        tuple(
+                            wrap(unwrap(du_z).unsqueeze(1)) for _, du_z in z_node_steps[:horizon]
+                        ),
+                        dim=1,
+                    )
+                ).reshape(bt_e, nu0, 1)
+                rz_all = (
                     unwrap(
-                        backend.bmm(wrap(unwrap(e.J_src)), wrap(unwrap(dx_zt).unsqueeze(-1)))
+                        backend.bmm(wrap(jsrc_e), wrap(dx_z_all[:, :horizon].reshape(bt_e, nx, 1)))
                     ).squeeze(-1)
+                    + unwrap(backend.bmm(wrap(ju_e), wrap(du_z_all))).squeeze(-1)
                     + unwrap(
-                        backend.bmm(wrap(unwrap(e.J_u)), wrap(unwrap(du_zt).unsqueeze(-1)))
-                    ).squeeze(-1)
-                    + unwrap(
-                        backend.bmm(wrap(unwrap(e.J_dst)), wrap(unwrap(dx_znext).unsqueeze(-1)))
+                        backend.bmm(wrap(jdst_e), wrap(dx_z_all[:, 1:].reshape(bt_e, nx, 1)))
                     ).squeeze(-1)
                 )
-                max_z_res = max(max_z_res, float(rz_t.abs().max().item()))
+                max_z_res = float(rz_all.abs().max().item()) if record_residuals else 0.0
+            else:
+                max_z_res = 0.0
+                for t, e in enumerate(edges):
+                    dx_zt, du_zt = z_node_steps[t]
+                    dx_znext, _ = z_node_steps[t + 1]
+                    rz_t = (
+                        unwrap(
+                            backend.bmm(wrap(unwrap(e.J_src)), wrap(unwrap(dx_zt).unsqueeze(-1)))
+                        ).squeeze(-1)
+                        + unwrap(
+                            backend.bmm(wrap(unwrap(e.J_u)), wrap(unwrap(du_zt).unsqueeze(-1)))
+                        ).squeeze(-1)
+                        + unwrap(
+                            backend.bmm(wrap(unwrap(e.J_dst)), wrap(unwrap(dx_znext).unsqueeze(-1)))
+                        ).squeeze(-1)
+                    )
+                    max_z_res = max(max_z_res, float(rz_t.abs().max().item()))
             self._last_nullspace_res = max_z_res
             node_steps_bp: list[tuple[Any, Any]] = [
                 (dx_p[t] + unwrap(dx_z), unwrap(du_z) if du_z is not None else None)
@@ -579,7 +751,7 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
                 rhs_g = unwrap(
                     backend.cat((wrap(-q_ux), wrap(-q_u_lam), wrap(-q_uv.unsqueeze(-1))), dim=-1)
                 )
-                sol_g = unwrap(backend.solve(wrap(q_uu), wrap(rhs_g)))
+                sol_g = SymmetricLdltSolver.solve(q_uu, rhs_g)
                 kt = sol_g[:, :, :nx]
                 klam_t = sol_g[:, :, nx : 2 * nx]
                 kvt = sol_g[:, :, 2 * nx]
@@ -590,7 +762,7 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
                 ).squeeze(-1)
             else:
                 rhs_g = unwrap(backend.cat((wrap(-q_ux), wrap(-q_uv.unsqueeze(-1))), dim=-1))
-                sol_g = unwrap(backend.solve(wrap(q_uu), wrap(rhs_g)))
+                sol_g = SymmetricLdltSolver.solve(q_uu, rhs_g)
                 kt = sol_g[:, :, :nx]
                 klam_t = q0.new_zeros((batch, int(bt.shape[2]), nx))
                 kvt = sol_g[:, :, nx]
@@ -609,7 +781,7 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
 
         dlam_term: Any = None
         if has_term:
-            dlam_term = unwrap(backend.solve(wrap(w_cur - dual_reg * eye_x), wrap(-wv_cur)))
+            dlam_term = SymmetricLdltSolver.solve(w_cur - dual_reg * eye_x, -wv_cur)
 
         # Forward tangent sweep for optimal control w = du and dx_z
         dz_cur = q0.new_zeros((batch, nx))
@@ -644,9 +816,20 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         if has_term and dlam_term is not None:
             g_adj = g_adj + dlam_term
 
+        # Pre-invert J_dst^T for ALL T edges in 1 single batched solve (avoids T sequential LUs)
+        bt_adj = batch * horizon
+        jdst_t_all = unwrap(
+            backend.cat(tuple(wrap(j.transpose(-1, -2).unsqueeze(1)) for j in jdst_list), dim=1)
+        ).reshape(bt_adj, nx, nx)
+        eye_adj = eye_x.expand(bt_adj, nx, nx)
+        jdst_t_inv = unwrap(backend.solve(wrap(jdst_t_all), wrap(eye_adj))).reshape(
+            batch, horizon, nx, nx
+        )
         edge_dlams: list[Any] = [None] * horizon
         for t in range(horizon - 1, -1, -1):
-            dlam_e = unwrap(backend.solve(wrap(jdst_list[t].transpose(-1, -2)), wrap(-g_adj)))
+            dlam_e = unwrap(
+                backend.bmm(wrap(jdst_t_inv[:, t]), wrap(-g_adj.unsqueeze(-1)))
+            ).squeeze(-1)
             edge_dlams[t] = dlam_e
             nd = nodes[t]
             g_adj = (
@@ -675,6 +858,7 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
         primal_reg: float = 0.0,
         dual_reg: float = 0.0,
         backward_pass: Any = None,
+        record_residuals: bool = True,
     ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
         """Polymorphic ``EqualityHandling.solve_step`` always via Range+Null-Space reduction."""
         return self.solve_reduced_nullspace(
@@ -813,6 +997,7 @@ class PmmEquality(EqualityHandling, ContractBase):
         primal_reg: float = 0.0,
         dual_reg: float = 0.0,
         backward_pass: Any = None,
+        record_residuals: bool = True,
     ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
         """Polymorphic ``EqualityHandling.solve_step`` via PMM proximal dual regularization."""
         _ = backend

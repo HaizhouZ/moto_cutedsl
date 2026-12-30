@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from moto_cutedsl.backward_pass.model import (
+    BackwardPassFactory,
     BlockCyclicElimination,
     HybridRiccatiBceBackwardPass,
     RiccatiBackwardPass,
 )
 
 __all__ = [
+    "BackwardPassFactory",
     "BlockCyclicElimination",
     "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",

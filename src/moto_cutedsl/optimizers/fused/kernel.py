@@ -12,7 +12,7 @@ from __future__ import annotations
 from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel
 from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, LaunchConfig
 from kCuteDSL.dsl import cute, cutlass
-from kCuteDSL.types import F32, I32, CuteStreamLike, CuteTensorLike, IndexLike
+from kCuteDSL.types import F32, F64, I32, CuteStreamLike, CuteTensorLike, IndexLike
 
 from moto_cutedsl.optimizers.fused.components import FusedMathComponent
 from moto_cutedsl.optimizers.fused.spec import FusedPipelineSpec
@@ -1265,6 +1265,160 @@ class MultiCtaPanelTrsmKernel(CuteKernel[FusedPipelineSpec]):
                     rhs_sol.store(b_row, vec_base + row)
 
 
+@aot_kernel("symmetric_ldlt_solve_f64")
+class SymmetricLdltKernel(CuteKernel[FusedPipelineSpec]):
+    """Fused single-launch batched symmetric indefinite ``LDL^T`` + multi-RHS solver (FP64).
+
+    One CTA per batch item loads symmetric ``A (n x n)`` into SMEM (``n <= 64``), factors
+    ``A = L diag(d) L^T`` cooperatively in SMEM (supporting positive and negative pivots),
+    and solves all ``num_rhs`` columns of ``rhs_sol (B, n, num_rhs)`` in parallel across
+    threads — emitting **1 single CUDA Graph node** instead of ``O(n)`` Python slice ops.
+    """
+
+    @classmethod
+    def default_spec(cls) -> FusedPipelineSpec:
+        return FusedPipelineSpec()
+
+    def aot_signature(self) -> AotSpec:
+        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
+        rhs_dim = SymDim("B_N_K", divisibility=1, min_value=1)
+        return AotSpec(
+            name="symmetric_ldlt_solve_f64",
+            tensors=(
+                SymbolicTensorSpec("sym_mat", "float64", (mat_dim,), access="read"),
+                SymbolicTensorSpec("rhs_sol", "float64", (rhs_dim,), access="readwrite"),
+            ),
+        )
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        if n <= 0:
+            raise ValueError("n must be positive")
+        if n > 64:
+            raise ValueError(f"SymmetricLdltKernel requires n <= 64 (SMEM limit), got {n}")
+        return LaunchConfig(grid=(n, 1, 1), block=(64, 1, 1), smem_bytes=(4096 + 128) * 8)
+
+    @cute.jit
+    def launch(
+        self,
+        sym_mat: CuteTensorLike,
+        rhs_sol: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        num_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_mat: GMemRead[F64] = GMemRead(sym_mat, alignment_bytes=16)
+        g_rhs: GMemReadWrite[F64] = GMemReadWrite(rhs_sol, alignment_bytes=16)
+        self.kernel(g_mat, g_rhs, n, num_rhs).launch(
+            grid=(batch_size, 1, 1),
+            block=(64, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        sym_mat: GMemRead[F64],
+        rhs_sol: GMemReadWrite[F64],
+        n: IndexLike,
+        num_rhs: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+
+        # Static SMEM allocations outside all loops: (64*64 + 2*64)*8B = 33 KB (fits 100 KB).
+        smem = cutlass.utils.SmemAllocator()
+        s_mat = smem.allocate_tensor(cutlass.Float64, cute.make_layout((4096,)), 16)
+        s_d = smem.allocate_tensor(cutlass.Float64, cute.make_layout((64,)), 16)
+        s_col = smem.allocate_tensor(cutlass.Float64, cute.make_layout((64,)), 16)
+
+        mat_base = bidx * n * n
+        rhs_base = bidx * n * num_rhs
+        half = cutlass.Float64(0.5)
+
+        # 1. Load & symmetrize A into SMEM s_mat (coalesced across threads)
+        total_mat = n * n
+        idx = tidx
+        while idx < total_mat:
+            r = idx // n
+            c = idx - r * n
+            v_rc = cutlass.Float64(sym_mat.load(mat_base + r * n + c))
+            v_cr = cutlass.Float64(sym_mat.load(mat_base + c * n + r))
+            s_mat[idx] = half * (v_rc + v_cr)
+            idx = idx + bdim
+        cute.arch.sync_threads()
+
+        # 2. Cooperative SMEM A = L diag(d) L^T factorization (handles negative pivots)
+        k = n - n
+        while k < n:
+            dk = s_mat[k * n + k]
+            if tidx == 0:
+                s_d[k] = dk
+            rem = n - (k + 1)
+            if rem > 0:
+                r_off = tidx
+                while r_off < rem:
+                    r = k + 1 + r_off
+                    raw_col = s_mat[r * n + k]
+                    s_col[r] = raw_col
+                    s_mat[r * n + k] = raw_col / dk
+                    r_off = r_off + bdim
+                cute.arch.sync_threads()
+
+                trail_elems = rem * rem
+                t_idx = tidx
+                while t_idx < trail_elems:
+                    r_o = t_idx // rem
+                    c_o = t_idx - r_o * rem
+                    if c_o <= r_o:
+                        rr = k + 1 + r_o
+                        cc = k + 1 + c_o
+                        l_rk = s_mat[rr * n + k]
+                        s_mat[rr * n + cc] = s_mat[rr * n + cc] - l_rk * s_col[cc]
+                    t_idx = t_idx + bdim
+                cute.arch.sync_threads()
+            k = k + 1
+        cute.arch.sync_threads()
+
+        # 3. Parallel multi-RHS triangular solves reusing hot SMEM L & d factors
+        col = cutlass.Int32(tidx)
+        while col < num_rhs:
+            # Forward substitution: L y = b (unit lower triangular)
+            i = cutlass.Int32(1)
+            while i < n:
+                acc = cutlass.Float64(rhs_sol.load(rhs_base + i * num_rhs + col))
+                j = n - n
+                while j < i:
+                    acc = acc - s_mat[i * n + j] * cutlass.Float64(
+                        rhs_sol.load(rhs_base + j * num_rhs + col)
+                    )
+                    j = j + 1
+                rhs_sol.store(acc, rhs_base + i * num_rhs + col)
+                i = i + 1
+
+            # Diagonal scaling: D z = y
+            i_d = n - n
+            while i_d < n:
+                yv = cutlass.Float64(rhs_sol.load(rhs_base + i_d * num_rhs + col))
+                rhs_sol.store(yv / s_d[i_d], rhs_base + i_d * num_rhs + col)
+                i_d = i_d + 1
+
+            # Back substitution: L^T x = z (unit upper triangular)
+            i_b = n - 2
+            while i_b >= 0:
+                acc_b = cutlass.Float64(rhs_sol.load(rhs_base + i_b * num_rhs + col))
+                j_b = i_b + 1
+                while j_b < n:
+                    acc_b = acc_b - s_mat[j_b * n + i_b] * cutlass.Float64(
+                        rhs_sol.load(rhs_base + j_b * num_rhs + col)
+                    )
+                    j_b = j_b + 1
+                rhs_sol.store(acc_b, rhs_base + i_b * num_rhs + col)
+                i_b = i_b - 1
+            col = col + bdim
+
+
 __all__ = [
     "MultiCtaPanelTrsmKernel",
     "MultiCtaTrailingGemmKernel",
@@ -1272,6 +1426,7 @@ __all__ = [
     "PanelDiagLuKernel",
     "PanelLuTrsmKernel",
     "PersistentBcrFactorSolveKernel",
+    "SymmetricLdltKernel",
     "TailStateMachineFusedKernel",
     "TriSolveKernel",
 ]

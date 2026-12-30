@@ -22,6 +22,7 @@ from moto_cutedsl.model import (
     ExecutionPlan,
     NodeBlock,
     SparseBlockScheduler,
+    SymmetricLdltSolver,
 )
 
 
@@ -152,7 +153,7 @@ class RiccatiBackwardPass(BackwardPassBlockElimination, ContractBase):
                 rhs_gain = unwrap(
                     bk.cat((wrap(-Q_ux), wrap(-Q_u_lam), wrap(-q_u.unsqueeze(-1))), dim=-1)
                 )
-                sol_gain = unwrap(bk.solve(wrap(Q_uu), wrap(rhs_gain)))
+                sol_gain = SymmetricLdltSolver.solve(Q_uu, rhs_gain)
                 Kt = sol_gain[:, :, :nx]
                 Klam_t = sol_gain[:, :, nx : 2 * nx]
                 kt = sol_gain[:, :, 2 * nx]
@@ -170,7 +171,7 @@ class RiccatiBackwardPass(BackwardPassBlockElimination, ContractBase):
                 )
             else:
                 rhs_gain = unwrap(bk.cat((wrap(-Q_ux), wrap(-q_u.unsqueeze(-1))), dim=-1))
-                sol_gain = unwrap(bk.solve(wrap(Q_uu), wrap(rhs_gain)))
+                sol_gain = SymmetricLdltSolver.solve(Q_uu, rhs_gain)
                 Kt = sol_gain[:, :, :nx]
                 Klam_t = qt.new_zeros((batch, nu, nx))
                 kt = sol_gain[:, :, nx]
@@ -196,7 +197,7 @@ class RiccatiBackwardPass(BackwardPassBlockElimination, ContractBase):
         if has_init:
             dx_cur = -unwrap(nodes[0].r_init)
         else:
-            dx_cur = -unwrap(bk.solve(wrap(P_list[0]), wrap(p_list[0])))
+            dx_cur = -SymmetricLdltSolver.solve(P_list[0], p_list[0])
 
         # Solve tiny (B, nx, nx) terminal-multiplier Schur complement if terminal anchor exists
         dlam_term: Any = None
@@ -208,7 +209,7 @@ class RiccatiBackwardPass(BackwardPassBlockElimination, ContractBase):
                 + w_cur
             )
             W_reg = W_cur - dual_reg * eye_x
-            dlam_term = unwrap(bk.solve(wrap(W_reg), wrap(rhs_lam_t)))
+            dlam_term = SymmetricLdltSolver.solve(W_reg, rhs_lam_t)
 
         # Forward rollout pass to recover (dx_t, du_t, dlam_e)
         node_steps: list[tuple[Any, Any]] = []
@@ -271,6 +272,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     def last_plan(self) -> ExecutionPlan | None:
         return self._last_plan
 
+    def handles_nonzero_residuals(self) -> bool:
+        return True
+
     def _build_bcr_plan(self, n_blocks: int) -> ExecutionPlan:
         """Build the DAG of O(log T) parallel odd-block elimination levels."""
         tasks: list[BlockTask] = []
@@ -323,7 +327,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         n = int(D_t.shape[1])
         nr = int(D_t.shape[2])
         if n == 1:
-            return unwrap(bk.solve(wrap(D_t[:, 0]), wrap(rhs_t[:, 0]))).unsqueeze(1)
+            return SymmetricLdltSolver.solve(D_t[:, 0], rhs_t[:, 0]).unsqueeze(1)
 
         n_o = n // 2
         n_e = (n + 1) // 2
@@ -332,9 +336,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         U_o = U_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
         r_o = rhs_t[:, 1::2].reshape(b_sz * n_o, nr, 1)
 
-        # 1 single batched solve for ALL odd blocks at this level
+        # 1 single batched symmetric LDL^T solve for ALL odd blocks at this level
         rhs_cat = unwrap(bk.cat((wrap(r_o), wrap(L_o), wrap(U_o)), dim=-1))
-        sol_o = unwrap(bk.solve(wrap(D_o), wrap(rhs_cat)))
+        sol_o = SymmetricLdltSolver.solve(D_o, rhs_cat)
         inv_r = sol_o[:, :, 0].reshape(b_sz, n_o, nr)
         inv_l = sol_o[:, :, 1 : 1 + nr].reshape(b_sz, n_o, nr, nr)
         inv_u = sol_o[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_o, nr, nr)
@@ -416,7 +420,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         unwrap = _BpOps.unwrap
         n = len(D)
         if n == 1:
-            return [unwrap(bk.solve(wrap(D[0]), wrap(rhs[0])))]
+            return [SymmetricLdltSolver.solve(D[0], rhs[0])]
 
         # Fast vectorized path when all blocks share uniform shape (B, nr, nr)
         b_sz, nr = int(D[0].shape[0]), int(D[0].shape[1])
@@ -618,7 +622,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 dim=-1,
             )
         )
-        sol_s = unwrap(bk.solve(wrap(h_s), wrap(rhs_s)))
+        sol_s = SymmetricLdltSolver.solve(h_s, rhs_s)
         ny = nx + nu
         hinv_g_s = sol_s[:, :, 0]
         hinv_in_s = sol_s[:, :, 1 : 1 + nx]
@@ -631,7 +635,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         rhs_t_parts: list[Any] = [wrap(g_term.unsqueeze(-1)), wrap(e_in_term.transpose(-1, -2))]
         if has_term:
             rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
-        sol_term = unwrap(bk.solve(wrap(q_term), wrap(unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)))))
+        sol_term = SymmetricLdltSolver.solve(q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)))
         hinv_g_term = sol_term[:, :, 0]
         hinv_in_term = sol_term[:, :, 1 : 1 + nx]
         hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
@@ -842,7 +846,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 w_out = int(e_out_m.shape[1])
                 rhs_parts.append(wrap(e_out_m.transpose(-1, -2)))
 
-            sol_i = unwrap(bk.solve(wrap(Hi), wrap(unwrap(bk.cat(tuple(rhs_parts), dim=-1)))))
+            sol_i = SymmetricLdltSolver.solve(Hi, unwrap(bk.cat(tuple(rhs_parts), dim=-1)))
             hinv_g.append(sol_i[:, :, 0])
             col = 1
             if e_in_m is not None:
@@ -967,6 +971,9 @@ class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
         return f"hybrid_riccati_bce_p{self._num_chunks}"
 
     def requires_feedback_gains(self) -> bool:
+        return True
+
+    def handles_nonzero_residuals(self) -> bool:
         return True
 
     def solve_blocks(
@@ -1148,7 +1155,7 @@ class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
             q_u_lam = unwrap(bk.bmm(wrap(bt_t), wrap(s_next)))
             q_x_lam = unwrap(bk.bmm(wrap(at_t), wrap(s_next)))
             rhs_g = unwrap(bk.cat((wrap(-q_ux), wrap(-q_u_lam), wrap(-q_uv.unsqueeze(-1))), dim=-1))
-            sol_g = unwrap(bk.solve(wrap(q_uu), wrap(rhs_g)))
+            sol_g = SymmetricLdltSolver.solve(q_uu, rhs_g)
             kt = sol_g[:, :, :nx]
             klam_t = sol_g[:, :, nx : 2 * nx]
             kvt = sol_g[:, :, 2 * nx]
@@ -1190,10 +1197,8 @@ class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
             p0 = p_chunk_t[:, 0]
             s0 = s_chunk_t[:, 0]
             pv0 = pv_chunk_t[:, 0]
-            p0_inv = unwrap(
-                bk.solve(
-                    wrap(p0), wrap(unwrap(bk.cat((wrap(s0), wrap(pv0.unsqueeze(-1))), dim=-1)))
-                )
+            p0_inv = SymmetricLdltSolver.solve(
+                p0, unwrap(bk.cat((wrap(s0), wrap(pv0.unsqueeze(-1))), dim=-1))
             )
             p0_inv_s0 = p0_inv[:, :, :nx]
             p0_inv_p0 = p0_inv[:, :, nx]
@@ -1347,7 +1352,30 @@ class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
         return node_steps, edge_dlams, dlam_init, dlam_term
 
 
+class BackwardPassFactory(ContractBase):
+    """Factory building backward-pass solvers from ``ScheduleOptimizer.plan(...)``."""
+
+    @staticmethod
+    def build(
+        backend: BlockLinalgBackend,
+        plan: Any,
+    ) -> BackwardPassBlockElimination:
+        """Build the backward-pass solver selected by ``plan.backward_mode`` / ``num_chunks``."""
+        mode = getattr(plan, "backward_mode", None)
+        num_chunks = int(getattr(plan, "num_chunks", 1))
+        if mode == "riccati":
+            return RiccatiBackwardPass(backend)
+        if mode == "bce":
+            return BlockCyclicElimination(backend)
+        if mode == "hybrid":
+            return HybridRiccatiBceBackwardPass(backend, num_chunks=num_chunks)
+        raise ValueError(
+            f"Unsupported backward_mode {mode!r}; expected one of ('riccati', 'hybrid', 'bce')."
+        )
+
+
 __all__ = [
+    "BackwardPassFactory",
     "BlockCyclicElimination",
     "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",

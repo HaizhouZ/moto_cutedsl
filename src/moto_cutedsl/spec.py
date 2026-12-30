@@ -971,6 +971,10 @@ class LqocEval(ContractBase):
 class BackwardPassBlockElimination(ContractBase):
     """Abstract backward block-elimination + forward-substitution solver over node/edge blocks."""
 
+    def handles_nonzero_residuals(self) -> bool:
+        """Return True if this solver natively handles non-zero edge residuals in parallel."""
+        return False
+
     @abstractmethod
     def solve_blocks(
         self,
@@ -1076,12 +1080,185 @@ class Optimizer(ContractBase):
     def num_steps(self) -> int: ...
 
 
+class CompiledStageFunc(ContractBase):
+    """Contract for pre-compiled / ``@cute.jit`` / ``AotArtifact`` batched stage functions.
+
+    Hot-path and CUDA-Graph-captured entrypoints MUST reject bare per-node Python callbacks
+    via :meth:`CompiledPipelineGuard.require_compiled_func` (fail closed with ``ViolationError``).
+    """
+
+    @abstractmethod
+    def is_compiled(self) -> bool: ...
+
+    @abstractmethod
+    def batched_eval(
+        self,
+        inputs: CuteTensorLike,
+        out: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None: ...
+
+
+class CompiledPipelineGuard(ContractBase):
+    """Validates that hot-path funcs and ``ProblemFormulation.funcs`` are compiled."""
+
+    @staticmethod
+    def require_compiled_func(func: object, *, name: str = "stage_func") -> CompiledStageFunc:
+        """Fail closed unless ``func`` is a compiled batched :class:`CompiledStageFunc`."""
+        if not isinstance(func, CompiledStageFunc) or not func.is_compiled():
+            raise ViolationError(
+                f"{name} must be a pre-compiled/@cute.jit CompiledStageFunc "
+                f"with is_compiled() == True; bare Python per-node callbacks are forbidden "
+                f"in the hot path (got {type(func).__name__})."
+            )
+        return func
+
+    @staticmethod
+    def validate_funcs(funcs: Mapping[str, object]) -> None:
+        for key, fn in funcs.items():
+            CompiledPipelineGuard.require_compiled_func(fn, name=f"funcs[{key!r}]")
+
+
+class SymmetricLdltSolver(ContractBase):
+    """Capture-safe batched symmetric indefinite ``LDL^T`` solver (zero LU fallback).
+
+    When a compiled CuTe DSL ``SymmetricLdltKernel`` launcher is registered via
+    :meth:`set_fused_solver`, :meth:`solve` emits **1 single GPU kernel launch**
+    (1 CUDA Graph node per solve) with zero Python column-loop ops.
+    """
+
+    _fused_solver: Callable[[Any, Any], Any] | None = None
+
+    @classmethod
+    def set_fused_solver(cls, fn: Callable[[Any, Any], Any] | None) -> None:
+        """Register or clear the compiled CuTe DSL fused ``LDL^T`` launcher."""
+        cls._fused_solver = fn
+
+    @classmethod
+    def using_fused_solver(cls) -> bool:
+        return cls._fused_solver is not None
+
+    @staticmethod
+    def factor(a: Any) -> tuple[Any, Any]:
+        """Factor symmetric ``A = L diag(d) L^T`` returning ``(ld_work, d_vec)``.
+
+        Stores unit lower-triangular ``L`` in the strict lower triangle of ``ld_work``
+        (eliminating redundant copy loops) and diagonal pivots in ``d_vec`` of shape ``(B, n)``.
+        """
+        n = int(a.shape[-1])
+        work = (0.5 * (a + a.transpose(-1, -2))).clone()
+        d_cols: list[Any] = []
+        for k in range(n):
+            dk = work[:, k, k].clone()
+            d_cols.append(dk.unsqueeze(-1))
+            if k + 1 < n:
+                col = work[:, k + 1 :, k].clone()
+                lk = col / dk.unsqueeze(-1)
+                work[:, k + 1 :, k] = lk
+                work[:, k + 1 :, k + 1 :] = work[:, k + 1 :, k + 1 :] - (
+                    lk.unsqueeze(-1) * col.unsqueeze(-2)
+                )
+        d_vec = work.new_zeros((int(a.shape[0]), n))
+        for k in range(n):
+            d_vec[:, k] = d_cols[k].squeeze(-1)
+        return work, d_vec
+
+    @staticmethod
+    def solve_with_factors(ld_work: Any, d_vec: Any, b: Any) -> Any:
+        """Solve ``L diag(d) L^T x = b`` using packed ``(ld_work, d_vec)`` factors."""
+        n = int(ld_work.shape[-1])
+        b_vec = len(b.shape) == 2
+        y = (b.unsqueeze(-1) if b_vec else b).clone()
+        # Forward substitution: L y = b (unit lower triangular, SAXPY order — fewer reductions)
+        for k in range(n - 1):
+            y[:, k + 1 :, :] = y[:, k + 1 :, :] - (
+                ld_work[:, k + 1 :, k].unsqueeze(-1) * y[:, k : k + 1, :]
+            )
+        # Diagonal scaling: D z = y
+        z = y / d_vec.unsqueeze(-1)
+        # Back substitution: L^T x = z (unit upper triangular)
+        for k in range(n - 2, -1, -1):
+            z[:, k, :] = z[:, k, :] - (ld_work[:, k + 1 :, k].unsqueeze(-1) * z[:, k + 1 :, :]).sum(
+                dim=1
+            )
+        return z.squeeze(-1) if b_vec else z
+
+    @staticmethod
+    def solve(a: Any, b: Any) -> Any:
+        """Factor symmetric ``A`` via ``LDL^T`` and solve ``A x = b`` (no LU fallback)."""
+        fn = SymmetricLdltSolver._fused_solver
+        if fn is not None:
+            return fn(a, b)
+        l_mat, d_vec = SymmetricLdltSolver.factor(a)
+        return SymmetricLdltSolver.solve_with_factors(l_mat, d_vec, b)
+
+
+class ParallelAffineScan(ContractBase):
+    """Shared ``O(log T)`` parallel associative affine prefix scan (single source of truth).
+
+    Solves ``x_{t+1} = A_t x_t + b_t`` for ``t = 0..T-1`` over contiguous ``(B, T, nx, nx)``
+    and ``(B, T, nx)`` tensors via ``(A_2, b_2) o (A_1, b_1) = (A_2 A_1, A_2 b_1 + b_2)``.
+    Each doubling step executes **1 single batched matrix multiply** across ``T - stride`` stages.
+    """
+
+    @staticmethod
+    def scan_tensors(a_seq: Any, b_seq: Any, x0: Any, *, mode: str = "parallel_scan") -> Any:
+        """Return full trajectory ``x`` of shape ``(B, T + 1, nx)``.
+
+        Supports ``mode="parallel_scan"`` (``O(log T)`` associative doubling) and
+        ``mode="sequential"`` (``O(T)`` direct recurrence, chosen by ``ScheduleOptimizer``
+        when ``T`` or ``(B, nx)`` is small). Fails closed on unknown ``mode``.
+        """
+        batch, horizon, nx = int(a_seq.shape[0]), int(a_seq.shape[1]), int(a_seq.shape[2])
+        out = x0.new_zeros((batch, horizon + 1, nx))
+        out[:, 0] = x0
+        if horizon == 0:
+            return out
+        if mode == "sequential":
+            cur = x0
+            for t in range(horizon):
+                nxt = (a_seq[:, t] @ cur.unsqueeze(-1)).squeeze(-1) + b_seq[:, t]
+                out[:, t + 1] = nxt
+                cur = nxt
+            return out
+        if mode != "parallel_scan":
+            raise ValueError(
+                f"Unsupported ParallelAffineScan mode {mode!r}; "
+                "expected 'parallel_scan' or 'sequential'."
+            )
+        a_scan = a_seq.clone()
+        b_scan = b_seq.clone()
+        stride = 1
+        while stride < horizon:
+            cnt = horizon - stride
+            a_hi = a_scan[:, stride:].reshape(batch * cnt, nx, nx)
+            a_lo = a_scan[:, :cnt].reshape(batch * cnt, nx, nx)
+            b_lo = b_scan[:, :cnt].reshape(batch * cnt, nx, 1)
+            a_new = (a_hi @ a_lo).reshape(batch, cnt, nx, nx)
+            b_new = (a_hi @ b_lo).squeeze(-1).reshape(batch, cnt, nx) + b_scan[:, stride:]
+            a_next = a_scan.clone()
+            b_next = b_scan.clone()
+            a_next[:, stride:] = a_new
+            b_next[:, stride:] = b_new
+            a_scan = a_next
+            b_scan = b_next
+            stride *= 2
+        x0_exp = x0.unsqueeze(1).expand(batch, horizon, nx).reshape(batch * horizon, nx, 1)
+        out[:, 1:] = (a_scan.reshape(batch * horizon, nx, nx) @ x0_exp).squeeze(-1).reshape(
+            batch, horizon, nx
+        ) + b_scan
+        return out
+
+
 __all__ = [
     "BackwardPassBlockElimination",
     "BlockLinalgBackend",
     "BlockStructure",
     "BlockTask",
     "BoundaryFunc",
+    "CompiledPipelineGuard",
+    "CompiledStageFunc",
     "ConstraintFunc",
     "CostFunc",
     "DynamicsFunc",
@@ -1102,6 +1279,7 @@ __all__ = [
     "OCPGraph",
     "OCPGraphEdge",
     "Optimizer",
+    "ParallelAffineScan",
     "ProblemEdge",
     "ProblemFormulation",
     "ProblemNode",
@@ -1110,6 +1288,7 @@ __all__ = [
     "SecondOrderFunctions",
     "SparseBlockScheduler",
     "SparseLinearAlgebraBackend",
+    "SymmetricLdltSolver",
     "TerminalCostFunc",
     "VariableSpec",
     "ViolationError",

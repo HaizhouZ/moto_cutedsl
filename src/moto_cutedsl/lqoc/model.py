@@ -550,11 +550,107 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         lam_init: Any,
         lam_term: Any,
     ) -> list[tuple[Any, Any]]:
-        """Compute local stationarity residuals ``(r_x_i, r_u_i)`` per node in parallel."""
+        """Compute local stationarity residuals ``(r_x_i, r_u_i)`` (batched when homogeneous)."""
         bk = self._backend
         unwrap = _BackendOps.unwrap
         wrap: Any = type(self._y_f32)
         horizon = len(edges)
+        if horizon > 0:
+            nx0 = int(nodes[0].q.shape[1])
+            nu0 = int(nodes[0].r.shape[1]) if nodes[0].r is not None else 0
+            nc0 = int(nodes[0].z.shape[1])
+            homog = (
+                nu0 > 0
+                and all(
+                    nd.r is not None
+                    and int(nd.q.shape[1]) == nx0
+                    and int(nd.r.shape[1]) == nu0
+                    and int(nd.z.shape[1]) == nc0
+                    for nd in nodes[:horizon]
+                )
+                and int(nodes[horizon].q.shape[1]) == nx0
+                and all(int(e.lam.shape[1]) == nx0 for e in edges)
+            )
+            if homog:
+                batch = int(nodes[0].q.shape[0])
+                bt = batch * horizon
+                rx_s = unwrap(
+                    bk.cat(tuple(wrap(n.q.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).clone()
+                ru_s = unwrap(
+                    bk.cat(tuple(wrap(n.r.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).clone()
+                if nodes[0].has_init_anchor and lam_init is not None:
+                    rx_s[:, 0] = rx_s[:, 0] + lam_init
+                lam_all = unwrap(
+                    bk.cat(tuple(wrap(e.lam.unsqueeze(1)) for e in edges), dim=1)
+                ).reshape(bt, nx0, 1)
+                jsrc_t = (
+                    unwrap(bk.cat(tuple(wrap(e.J_src.unsqueeze(1)) for e in edges), dim=1))
+                    .reshape(bt, nx0, nx0)
+                    .transpose(-1, -2)
+                )
+                ju_t = (
+                    unwrap(bk.cat(tuple(wrap(e.J_u.unsqueeze(1)) for e in edges), dim=1))
+                    .reshape(bt, nx0, nu0)
+                    .transpose(-1, -2)
+                )
+                rx_s = rx_s + unwrap(bk.bmm(wrap(jsrc_t), wrap(lam_all))).squeeze(-1).reshape(
+                    batch, horizon, nx0
+                )
+                ru_s = ru_s + unwrap(bk.bmm(wrap(ju_t), wrap(lam_all))).squeeze(-1).reshape(
+                    batch, horizon, nu0
+                )
+                jdst_t = (
+                    unwrap(bk.cat(tuple(wrap(e.J_dst.unsqueeze(1)) for e in edges), dim=1))
+                    .reshape(bt, nx0, nx0)
+                    .transpose(-1, -2)
+                )
+                in_contrib = (
+                    unwrap(bk.bmm(wrap(jdst_t), wrap(lam_all)))
+                    .squeeze(-1)
+                    .reshape(batch, horizon, nx0)
+                )
+                if horizon > 1:
+                    rx_s[:, 1:] = rx_s[:, 1:] + in_contrib[:, : horizon - 1]
+                if nc0 > 0:
+                    z_s = unwrap(
+                        bk.cat(tuple(wrap(n.z.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                    ).reshape(bt, nc0, 1)
+                    cx_t = (
+                        unwrap(
+                            bk.cat(tuple(wrap(n.C_x.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                        )
+                        .reshape(bt, nc0, nx0)
+                        .transpose(-1, -2)
+                    )
+                    cu_t = (
+                        unwrap(
+                            bk.cat(tuple(wrap(n.C_u.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                        )
+                        .reshape(bt, nc0, nu0)
+                        .transpose(-1, -2)
+                    )
+                    rx_s = rx_s + unwrap(bk.bmm(wrap(cx_t), wrap(z_s))).squeeze(-1).reshape(
+                        batch, horizon, nx0
+                    )
+                    ru_s = ru_s + unwrap(bk.bmm(wrap(cu_t), wrap(z_s))).squeeze(-1).reshape(
+                        batch, horizon, nu0
+                    )
+                nd_last = nodes[horizon]
+                rx_last = nd_last.q.clone() + in_contrib[:, horizon - 1]
+                if nd_last.has_term_anchor and lam_term is not None:
+                    rx_last = rx_last + lam_term
+                if int(nd_last.z.shape[1]) > 0:
+                    rx_last = rx_last + unwrap(
+                        bk.bmm(wrap(nd_last.C_x.transpose(-1, -2)), wrap(nd_last.z.unsqueeze(-1)))
+                    ).squeeze(-1)
+                    out_h = [(rx_s[:, t], ru_s[:, t]) for t in range(horizon)]
+                    out_h.append((rx_last, None))
+                    return out_h
+                out_h = [(rx_s[:, t], ru_s[:, t]) for t in range(horizon)]
+                out_h.append((rx_last, None))
+                return out_h
         out: list[tuple[Any, Any]] = []
         for i, node in enumerate(nodes):
             rx = node.q.clone()
@@ -692,10 +788,138 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         stat_list: list[tuple[Any, Any]],
         r_c_list: list[Any],
     ) -> list[NodeBlock]:
-        """Condense inequality slacks/duals locally per node (parallel across nodes)."""
+        """Condense inequality slacks/duals locally (batched ``(B*T)`` when homogeneous)."""
         bk = self._backend
         unwrap = _BackendOps.unwrap
         wrap: Any = type(self._y_f32)
+        horizon = len(nodes) - 1
+        if horizon > 0:
+            nx0 = int(nodes[0].Q.shape[1])
+            nu0 = int(nodes[0].R.shape[1]) if nodes[0].R is not None else 0
+            nc0 = int(nodes[0].s.shape[1])
+            homog = (
+                nu0 > 0
+                and nc0 > 0
+                and all(
+                    n.R is not None
+                    and n.M is not None
+                    and stat_list[i][1] is not None
+                    and int(n.Q.shape[1]) == nx0
+                    and int(n.R.shape[1]) == nu0
+                    and int(n.s.shape[1]) == nc0
+                    for i, n in enumerate(nodes[:horizon])
+                )
+            )
+            if homog:
+                batch = int(nodes[0].Q.shape[0])
+                bt = batch * horizon
+                q_s = unwrap(
+                    bk.cat(tuple(wrap(n.Q.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nx0, nx0)
+                r_s = unwrap(
+                    bk.cat(tuple(wrap(n.R.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nu0, nu0)
+                m_s = unwrap(
+                    bk.cat(tuple(wrap(n.M.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nx0, nu0)
+                rx_s = unwrap(
+                    bk.cat(tuple(wrap(stat_list[i][0].unsqueeze(1)) for i in range(horizon)), dim=1)
+                ).reshape(bt, nx0)
+                ru_s = unwrap(
+                    bk.cat(tuple(wrap(stat_list[i][1].unsqueeze(1)) for i in range(horizon)), dim=1)
+                ).reshape(bt, nu0)
+                s_s = unwrap(
+                    bk.cat(tuple(wrap(n.s.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0)
+                z_s = unwrap(
+                    bk.cat(tuple(wrap(n.z.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0)
+                c_s = unwrap(
+                    bk.cat(tuple(wrap(n.c_ineq.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0)
+                rc_s = unwrap(
+                    bk.cat(tuple(wrap(r_c_list[i].unsqueeze(1)) for i in range(horizon)), dim=1)
+                ).reshape(bt, nc0)
+                cx_s = unwrap(
+                    bk.cat(tuple(wrap(n.C_x.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0, nx0)
+                cu_s = unwrap(
+                    bk.cat(tuple(wrap(n.C_u.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0, nu0)
+                sigma = (z_s / s_s).unsqueeze(1)
+                rhs_in = ((z_s * (c_s + s_s) - rc_s) / s_s).unsqueeze(-1)
+                cx_t = cx_s.transpose(-1, -2)
+                cu_t = cu_s.transpose(-1, -2)
+                q_eff = (q_s + unwrap(bk.bmm(wrap(cx_t * sigma), wrap(cx_s)))).reshape(
+                    batch, horizon, nx0, nx0
+                )
+                r_eff = (r_s + unwrap(bk.bmm(wrap(cu_t * sigma), wrap(cu_s)))).reshape(
+                    batch, horizon, nu0, nu0
+                )
+                m_eff = (m_s + unwrap(bk.bmm(wrap(cx_t * sigma), wrap(cu_s)))).reshape(
+                    batch, horizon, nx0, nu0
+                )
+                qv_eff = (rx_s + unwrap(bk.bmm(wrap(cx_t), wrap(rhs_in))).squeeze(-1)).reshape(
+                    batch, horizon, nx0
+                )
+                rv_eff = (ru_s + unwrap(bk.bmm(wrap(cu_t), wrap(rhs_in))).squeeze(-1)).reshape(
+                    batch, horizon, nu0
+                )
+                condensed_b: list[NodeBlock] = [
+                    NodeBlock(
+                        node_name=nodes[i].node_name,
+                        x=nodes[i].x,
+                        u=nodes[i].u,
+                        s=nodes[i].s,
+                        z=nodes[i].z,
+                        Q=q_eff[:, i],
+                        R=r_eff[:, i],
+                        M=m_eff[:, i],
+                        q=qv_eff[:, i],
+                        r=rv_eff[:, i],
+                        c_ineq=nodes[i].c_ineq,
+                        C_x=nodes[i].C_x,
+                        C_u=nodes[i].C_u,
+                        cost=nodes[i].cost,
+                        has_init_anchor=nodes[i].has_init_anchor,
+                        r_init=nodes[i].r_init,
+                        has_term_anchor=nodes[i].has_term_anchor,
+                        r_term=nodes[i].r_term,
+                    )
+                    for i in range(horizon)
+                ]
+                # Terminal node (1 block)
+                nt = nodes[horizon]
+                qt_e, qvt_e = nt.Q, stat_list[horizon][0]
+                if int(nt.s.shape[1]) > 0:
+                    sig_t = (nt.z / nt.s).unsqueeze(1)
+                    rh_t = ((nt.z * (nt.c_ineq + nt.s) - r_c_list[horizon]) / nt.s).unsqueeze(-1)
+                    cxt_t = nt.C_x.transpose(-1, -2)
+                    qt_e = qt_e + unwrap(bk.bmm(wrap(cxt_t * sig_t), wrap(nt.C_x)))
+                    qvt_e = qvt_e + unwrap(bk.bmm(wrap(cxt_t), wrap(rh_t))).squeeze(-1)
+                condensed_b.append(
+                    NodeBlock(
+                        node_name=nt.node_name,
+                        x=nt.x,
+                        u=nt.u,
+                        s=nt.s,
+                        z=nt.z,
+                        Q=qt_e,
+                        R=nt.R,
+                        M=nt.M,
+                        q=qvt_e,
+                        r=stat_list[horizon][1],
+                        c_ineq=nt.c_ineq,
+                        C_x=nt.C_x,
+                        C_u=nt.C_u,
+                        cost=nt.cost,
+                        has_init_anchor=nt.has_init_anchor,
+                        r_init=nt.r_init,
+                        has_term_anchor=nt.has_term_anchor,
+                        r_term=nt.r_term,
+                    )
+                )
+                return condensed_b
         condensed: list[NodeBlock] = []
         for node, (rx, ru), r_c in zip(nodes, stat_list, r_c_list, strict=True):
             Q_eff = node.Q
@@ -747,10 +971,76 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         node_steps: list[tuple[Any, Any]],
         r_c_list: list[Any],
     ) -> tuple[list[Any], list[Any]]:
-        """Recover ``(ds_i, dz_i)`` locally per node (parallel across nodes)."""
+        """Recover ``(ds_i, dz_i)`` locally (batched ``(B*T)`` when homogeneous)."""
         bk = self._backend
         unwrap = _BackendOps.unwrap
         wrap: Any = type(self._y_f32)
+        horizon = len(nodes) - 1
+        if horizon > 0:
+            nx0 = int(nodes[0].x.shape[1])
+            nc0 = int(nodes[0].s.shape[1])
+            nu0 = int(node_steps[0][1].shape[1]) if node_steps[0][1] is not None else 0
+            homog = (
+                nc0 > 0
+                and nu0 > 0
+                and all(
+                    node_steps[i][1] is not None
+                    and int(n.s.shape[1]) == nc0
+                    and int(n.x.shape[1]) == nx0
+                    and int(node_steps[i][1].shape[1]) == nu0
+                    for i, n in enumerate(nodes[:horizon])
+                )
+            )
+            if homog:
+                batch = int(nodes[0].x.shape[0])
+                bt = batch * horizon
+                s_s = unwrap(
+                    bk.cat(tuple(wrap(n.s.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0)
+                z_s = unwrap(
+                    bk.cat(tuple(wrap(n.z.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0)
+                c_s = unwrap(
+                    bk.cat(tuple(wrap(n.c_ineq.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0)
+                rc_s = unwrap(
+                    bk.cat(tuple(wrap(r_c_list[i].unsqueeze(1)) for i in range(horizon)), dim=1)
+                ).reshape(bt, nc0)
+                cx_s = unwrap(
+                    bk.cat(tuple(wrap(n.C_x.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0, nx0)
+                cu_s = unwrap(
+                    bk.cat(tuple(wrap(n.C_u.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+                ).reshape(bt, nc0, nu0)
+                dx_s = unwrap(
+                    bk.cat(
+                        tuple(wrap(node_steps[i][0].unsqueeze(1)) for i in range(horizon)), dim=1
+                    )
+                ).reshape(bt, nx0, 1)
+                du_s = unwrap(
+                    bk.cat(
+                        tuple(wrap(node_steps[i][1].unsqueeze(1)) for i in range(horizon)), dim=1
+                    )
+                ).reshape(bt, nu0, 1)
+                cdy = unwrap(bk.bmm(wrap(cx_s), wrap(dx_s))).squeeze(-1) + unwrap(
+                    bk.bmm(wrap(cu_s), wrap(du_s))
+                ).squeeze(-1)
+                ds_all = (-(c_s + s_s) - cdy).reshape(batch, horizon, nc0)
+                dz_all = ((-rc_s - z_s * ds_all.reshape(bt, nc0)) / s_s).reshape(
+                    batch, horizon, nc0
+                )
+                ds_out = [ds_all[:, i] for i in range(horizon)]
+                dz_out = [dz_all[:, i] for i in range(horizon)]
+                nt = nodes[horizon]
+                if int(nt.s.shape[1]) > 0:
+                    cdy_t = unwrap(
+                        bk.bmm(wrap(nt.C_x), wrap(node_steps[horizon][0].unsqueeze(-1)))
+                    ).squeeze(-1)
+                    ds_t = -(nt.c_ineq + nt.s) - cdy_t
+                    dz_t = (-r_c_list[horizon] - nt.z * ds_t) / nt.s
+                    ds_out.append(ds_t)
+                    dz_out.append(dz_t)
+                return ds_out, dz_out
         ds_list: list[Any] = []
         dz_list: list[Any] = []
         for node, (dx, du), r_c in zip(nodes, node_steps, r_c_list, strict=True):

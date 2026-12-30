@@ -20,6 +20,8 @@ from typing import Any
 
 from kCuteDSL.contracts import ContractBase, ViolationError
 
+from moto_cutedsl.model import ParallelAffineScan
+
 
 @dataclass(frozen=True)
 class RolloutCapabilities(ContractBase):
@@ -147,22 +149,29 @@ class PlainLinearRollout(ForwardRollout, ContractBase):
         _ = (u_bounds, x_bounds, dynamics_fn)
         if A is None or B is None:
             return x + alpha * dx, u + alpha * du
-        horizon = int(B.shape[1])
-        dx_out = dx.clone()
-        du_out = du.clone()
-        for t in range(horizon):
-            dxt = dx_out[:, t]
-            if gains_K is not None and gains_k is not None:
-                dut = (gains_K[:, t] @ dxt.unsqueeze(-1)).squeeze(-1) + gains_k[:, t]
-            else:
-                dut = du[:, t]
-            du_out[:, t] = dut
-            dt = d[:, t] if d is not None else 0.0
-            dx_out[:, t + 1] = (
-                (A[:, t] @ dxt.unsqueeze(-1)).squeeze(-1)
-                + (B[:, t] @ dut.unsqueeze(-1)).squeeze(-1)
-                + dt
+        batch, horizon, nx = int(B.shape[0]), int(B.shape[1]), int(B.shape[2])
+        bt = batch * horizon
+        nu = int(B.shape[3])
+        d_vec = d if d is not None else B.new_zeros((batch, horizon, nx))
+        if gains_K is not None and gains_k is not None:
+            # Closed-loop affine recurrence: dx_{t+1} = (A + B K) dx_t + (B k + d)
+            a_eff = A + (B.reshape(bt, nx, nu) @ gains_K.reshape(bt, nu, nx)).reshape(
+                batch, horizon, nx, nx
             )
+            b_eff = (B.reshape(bt, nx, nu) @ gains_k.reshape(bt, nu, 1)).squeeze(-1).reshape(
+                batch, horizon, nx
+            ) + d_vec
+            dx_out = ParallelAffineScan.scan_tensors(a_eff, b_eff, dx[:, 0])
+            du_out = (gains_K.reshape(bt, nu, nx) @ dx_out[:, :horizon].reshape(bt, nx, 1)).squeeze(
+                -1
+            ).reshape(batch, horizon, nu) + gains_k
+        else:
+            # Open-loop affine recurrence: dx_{t+1} = A dx_t + (B du + d)
+            b_eff = (B.reshape(bt, nx, nu) @ du.reshape(bt, nu, 1)).squeeze(-1).reshape(
+                batch, horizon, nx
+            ) + d_vec
+            dx_out = ParallelAffineScan.scan_tensors(A, b_eff, dx[:, 0])
+            du_out = du
         return x + alpha * dx_out, u + alpha * du_out
 
 

@@ -16,6 +16,7 @@ from moto_cutedsl.lqoc import SubBlockSolver
 from moto_cutedsl.model import (
     BackwardPassBlockElimination,
     BlockLinalgBackend,
+    CompiledPipelineGuard,
     EdgeBlock,
     Globalization,
     LQOCSubBlockSolver,
@@ -339,6 +340,30 @@ class LqOptimizer(Optimizer, ContractBase):
             if on_after_replay is not None:
                 elapsed_ms = float(on_after_replay())
         return replays, sync_calls, elapsed_ms
+
+    @staticmethod
+    def run_compiled(
+        stage_func: object,
+        cuda_stream: CudaStream,
+        capture_fn: Callable[[CudaStream], None],
+        *,
+        iters: int,
+        warmup_iters: int = 2,
+        on_before_replay: Callable[[], None] | None = None,
+        on_after_replay: Callable[[], float] | None = None,
+    ) -> tuple[int, int, float]:
+        """Fail-closed compiled hot-path entrypoint rejecting bare Python callbacks."""
+        CompiledPipelineGuard.require_compiled_func(
+            stage_func, name="LqOptimizer.run_compiled(stage_func)"
+        )
+        return LqOptimizer.run_captured(
+            cuda_stream,
+            capture_fn,
+            iters=iters,
+            warmup_iters=warmup_iters,
+            on_before_replay=on_before_replay,
+            on_after_replay=on_after_replay,
+        )
 
     @staticmethod
     def solve_coupled_blocks(

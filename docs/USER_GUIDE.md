@@ -10,46 +10,92 @@ uv sync
 
 `kCuteDSL` is pulled directly from `https://github.com/HaizhouZ/kcutedsl.git` as configured in `pyproject.toml`.
 
-## 2. Core Workflow
+## 2. Out-of-the-Box Defaults (Zero Config)
 
-1. **Formulate your problem** using `ProblemFormulation` (directed graph — cycles allowed — plus a single `funcs: Mapping[str, ContractBase]` container of small contracts: `DynamicsFunc`, `ImplicitDynamicsFunc`, `CostFunc`, `ConstraintFunc`, `BoundaryFunc`, `TerminalCostFunc`).
-   - For heterogeneous coupled sub-problems, wrap multiple distinct `ProblemFormulation` instances inside `OCPGraph` connected by `OCPGraphEdge`.
-2. **Choose orthogonal constraint handling** (`ConstraintHandlingSpec`):
-   - `ConstraintHandlingSpec.nullspace_ipm()` — `NullSpaceProjection` (Range-Space + Null-Space reduction) + `ExplicitIpm`
-   - `ConstraintHandlingSpec.implicit_pdipm()` — `NullSpaceProjection` + `ImplicitIpm` (Mehrotra predictor-corrector)
-   - `ConstraintHandlingSpec.pmm()` — `PmmEquality` + `PmmInequality` (with Aligator tolerance-gated `PmmParamUpdate`)
-   - `ConstraintHandlingSpec.piqp()` — `PmmEquality` + proximal IPM (with coupled `PiqpParamUpdate`)
-3. **Choose backward pass & globalization**:
-   - Backward pass (`moto_cutedsl.backward_pass`): `RiccatiBackwardPass` (serial `T` levels), `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`, plus vectorized `reduce_batched`), or 3-stage `HybridRiccatiBceBackwardPass(backend, num_chunks=P)` (parallel intra-chunk Riccati → `BCE` interface solve → parallel intra-chunk recovery).
-   - Globalization (`moto_cutedsl.globalization`): `MeritBacktrackGlobalization`, `FilterLineSearchGlobalization` (with PMM-backed IPOPT Sec. 3.3 `FeasibilityRestorationPhase`), or `TrustRegionGlobalization`.
-4. **Solve & inspect results**:
-   ```python
-   from moto_cutedsl.constraint_handling import ConstraintHandlingSpec
-   from moto_cutedsl.optimizers.sqp import SqpIpmSpec
-   from moto_cutedsl.solver import LqOptimizer
+Use `ScheduleDefaults.plan(...)` (or `ScheduleOptimizer.default_plan(...)`) to get the RTX 4090 `CudaGraphRunner`-calibrated combination of `(backward_mode, num_chunks, recurrence_mode, use_fused_ldlt)` with zero tuning:
 
-   opt = LqOptimizer(
-       spec,
-       formulation,
-       backend=backend,
-       constraint_handling=ConstraintHandlingSpec.piqp(),
-   )
-   result = opt.solve()  # OptimizationResult from moto_cutedsl.optimizers.results
-   assert result.is_converged()
-   ```
-   Access solutions strictly through `moto_cutedsl.optimizers.results` (`result.node(name)`, `result.batch_item(b)`, `result.metrics`).
+```python
+from moto_cutedsl.backward_pass import BackwardPassFactory
+from moto_cutedsl.optimizers.fused import ScheduleDefaults
 
-## 3. Fused / Persistent CuTe DSL Kernels & CUDA Graph
+# Calibrated universal default: picks 'bce' for small/moderate (nx, nu),
+# 'hybrid' for larger (nx, nu) or high Schur condition number, and
+# enables fused FP64 SymmetricLdltKernel when n <= 64.
+plan = ScheduleDefaults.plan(batch_size=4, horizon=256, nx=8, nu=4)
+backward_pass = BackwardPassFactory.build(backend, plan)
+```
 
-The sealed `moto_cutedsl.optimizers.fused` package provides:
+## 3. Automatic Autotuner (`ScheduleAutotuner`)
 
-- **`ScheduleOptimizer.plan(HardwareSpec(), batch_size=..., horizon=..., nx=...)`** — joint end-to-end cost-model search over panel width `bm ∈ {16, 32, 64}`, `fuse_fwd_into_lu`, `lookahead`, `mma_precision ∈ {"fp32", "tf32"}`, and latency-modeled `use_multi_cta` (reporting `est_total_ms`, `est_hbm_bytes`, `est_sync_count`; no hardcoded `if nx >= ...:` thresholds).
-- **`ScheduleOptimizer.plan_chunks(HardwareSpec(), batch_size=..., horizon=..., nx=...)`** — selects the optimal `P*` chunk count for `HybridRiccatiBceBackwardPass`.
-- **`ScheduleOptimizer.plan_block_op(BlockStructure.*)`** — lowers `ZERO` / `IDENTITY` / `DIAGONAL` / `GENERAL` blocks via `StructuredBlockOps`.
-- **Unified fused kernels** (`NodeParallelFusedKernel`, `PersistentBcrFactorSolveKernel`, `PanelLuTrsmKernel`, `PanelDiagLuKernel`, `MultiCtaPanelTrsmKernel`, `MultiCtaTrailingGemmKernel`, `TriSolveKernel`, `TailStateMachineFusedKernel`) chained inside `kCuteDSL.aot.CudaGraphRunner` with zero host sync in the replay loop.
-- **`FusedSolveAdapter`** — implements `BlockLinalgBackend` so `LqOptimizer` can route solves directly through the compiled fused kernels while keeping `src/moto_cutedsl` free of `torch` imports.
+When targeting a new GPU or problem shape, use `ScheduleAutotuner` with a real **`kCuteDSL.aot.CudaGraphRunner`** replay measurement callback. Candidates exceeding `max_residual` are rejected, and `tune(...)` fails closed with `ValueError` if no candidate is valid:
 
-## 4. Verification Commands
+```python
+from moto_cutedsl.optimizers.fused import HardwareSpec, ScheduleAutotuner
+
+tuner = ScheduleAutotuner()
+
+def measure_graph_replay(plan) -> tuple[float, float]:
+    # Capture & replay with CudaGraphRunner; return (latency_ms, max_residual)
+    ...
+
+best_plan = tuner.tune(
+    HardwareSpec(),
+    batch_size=4,
+    horizon=64,
+    nx=32,
+    nu=16,
+    measure_fn=measure_graph_replay,
+    max_residual=1e-8,
+)
+import json
+from pathlib import Path
+
+Path("schedules.json").write_text(json.dumps(tuner.to_dict(), indent=2), encoding="utf-8")
+tuner.from_dict(json.loads(Path("schedules.json").read_text(encoding="utf-8")))
+```
+
+## 4. Core Primitives & Hot-Path Rules
+
+- **Fused FP64 `SymmetricLdltKernel`** (`n <= 64`, fail closed otherwise): single-launch SMEM-resident `A = L D L^T` + parallel multi-RHS solve (supports SPD and negative-pivot symmetric indefinite matrices). Register via `SymmetricLdltSolver.set_fused_solver(...)`.
+- **`ParallelAffineScan`** (`O(log T)` associative doubling): shared single source of truth used by `PlainLinearRollout.recover` and `NullSpaceProjection` (`range_space_particular`, `apply_null_space_basis`). Controlled by `ScheduleOptimizer.plan_recurrence(...)` (`"sequential"`, `"parallel_scan"`, `"fused_with_bce"`).
+- **Polymorphic `BCE`/`Hybrid` Fusion**: `BlockCyclicElimination` and `HybridRiccatiBceBackwardPass` implement `handles_nonzero_residuals() -> True`; `NullSpaceProjection.solve_reduced_nullspace(..., record_residuals=False)` fuses directly with zero separate prefix scan, zero gradient shift, and **zero `.item()` sync** inside CUDA Graph capture (`syncs == 0`).
+- **Batched `NullSpaceProjection`**: `normalize_edges` and adjoint `J_dst^{-T}` are batched into **2** `backend.solve` calls total (instead of `2 * T`), while symmetric solves route through `SymmetricLdltSolver`.
+- **Compiled Hot-Path Guard**: `CompiledPipelineGuard.require_compiled_func(...)` and `LqOptimizer.run_compiled(...)` reject bare per-node Python callbacks with `ViolationError`.
+
+## 5. Core Optimization Workflow
+
+```python
+from moto_cutedsl.constraint_handling import ConstraintHandlingSpec
+from moto_cutedsl.solver import LqOptimizer
+
+opt = LqOptimizer(
+    spec,
+    formulation,
+    backend=backend,
+    constraint_handling=ConstraintHandlingSpec.piqp(),
+)
+result = opt.solve()  # OptimizationResult from moto_cutedsl.optimizers.results
+assert result.is_converged()
+```
+
+Access results strictly through `moto_cutedsl.optimizers.results` (`result.node(name)`, `result.batch_item(b)`, `result.metrics`).
+
+## 6. End-to-End RTX 4090 `CudaGraphRunner` Replay Benchmarks (`syncs == 0`)
+
+Full captured pipeline: `stationarity (B*T) → condense (B*T) → NullSpaceProjection + SymmetricLdltKernel (FP64) → backward pass → ineq (ds,dz) → PlainLinearRollout (ParallelAffineScan) → SqpIpmKernel`.
+
+| `B` | `T` | `nx` | `nu` | Best Mode | `e2e_ms` | vs `P=1` | `ops` | `eq_res` | `stat_res` |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| 4 | 64 | 8 | 4 | `BCE` | **0.854** | **6.43×** | 127 | `3.42e-12` | `1.35e-13` |
+| 4 | 128 | 8 | 4 | `BCE` | **1.073** | **9.20×** | 136 | `1.25e-11` | `3.27e-13` |
+| 4 | 256 | 8 | 4 | `BCE` | **1.569** | **11.87×** | 145 | `2.17e-11` | `9.95e-13` |
+| 4 | 64 | 16 | 8 | `BCE` | **1.151** | **4.59×** | 127 | `2.14e-12` | `7.82e-14` |
+| 4 | 64 | 32 | 16 | **`Hybrid (P=32)`** | **2.346** | **3.71×** | 158 | `1.36e-12` | `4.97e-13` |
+
+Per-stage breakdown (`B=4, T=256, nx=8, nu=4, BCE`):
+`stationarity 0.044 ms` · `condense 0.243 ms` · `solve (BCE+LDLT) 0.982 ms (62.5%)` · `ineq (ds,dz) 0.125 ms` · `linear rollout 0.176 ms` · `SqpIpmKernel 0.002 ms`.
+
+## 7. Verification Commands
 
 ```bash
 # Full sealed-module gate (ruff + basedpyright --strict + AST/ownership + CrossHair + pytest + audit + tach):
@@ -58,8 +104,24 @@ uv run --no-sync kcutedsl check --strict-ci
 # CPU-only tests (mirrors GPU-less GitHub Actions CI):
 uv run --no-sync pytest -m "not cuda" -q
 
-# Live RTX 4090 GPU acceptance tests:
+# Live RTX 4090 GPU tests:
 uv run --no-sync pytest -m cuda -q
 ```
+
+## 8. TODO / Roadmap
+
+- **Completed**
+  - [x] Fully sealed `src/moto_cutedsl` (`enforced_modules = ["src/moto_cutedsl"]`), zero `torch` imports
+  - [x] Orthogonal `ConstraintHandlingSpec` (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`) + `ParamUpdate` (`BarrierUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`)
+  - [x] Vectorized `(B*T)` `BlockCyclicElimination`, 3-stage `(B*P)` `HybridRiccatiBceBackwardPass`, & `BackwardPassFactory`
+  - [x] Fused FP64 `SymmetricLdltKernel` (`n <= 64`, negative pivots supported, fail closed)
+  - [x] Shared `O(log T)` `ParallelAffineScan` + polymorphic `handles_nonzero_residuals()` `BCE`/`Hybrid` fusion
+  - [x] `CompiledStageFunc` / `CompiledPipelineGuard` & `LqOptimizer.run_compiled(...)`
+  - [x] `ScheduleDefaults`, `nu`-aware `ScheduleOptimizer`, & `ScheduleAutotuner` with JSON cache
+- **Open (GitHub Issues `#1`–`#4`)**
+  - [ ] `#1` Zero-order 2×2 function taxonomy
+  - [ ] `#2` Native CasADi / CuSADi2 modeling integration
+  - [ ] `#3` JVP / Gauss-Newton HVP kernels
+  - [ ] `#4` Adaptive Hessian regularization strategy
 
 See [API.md](API.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [SCHEDULING_DESIGN.md](SCHEDULING_DESIGN.md) for full details.
