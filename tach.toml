@@ -226,6 +226,8 @@ from = ["cuteOpt.globalization"]
 
 [[interfaces]]
 expose = [
+    "BranchlessGpuStateMachine",
+    "GpuPipelineState",
     "LqOptimizer",
 ]
 from = ["cuteOpt.solver"]

@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from cuteOpt.solver.model import LqOptimizer
+from cuteOpt.solver.model import BranchlessGpuStateMachine, GpuPipelineState, LqOptimizer
 
-__all__ = ["LqOptimizer"]
+__all__ = ["BranchlessGpuStateMachine", "GpuPipelineState", "LqOptimizer"]

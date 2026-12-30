@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import torch
 from cutlass.cute.runtime import from_dlpack
-from kCuteDSL.aot import CudaGraphRunner, CudaStream
+from kCuteDSL.aot import CudaStream
 from kCuteDSL.dsl import cute
 from tests.test_hippo_moto_gpu import (
     build_batched_double_integrator_formulation,
@@ -30,6 +30,7 @@ from tests.test_hippo_moto_gpu import (
 from tests.torch_backend import TorchCudaBlockLinalgBackend
 
 from cuteOpt.optimizers.sqp import SqpIpmKernel, SqpIpmSpec
+from cuteOpt.solver import BranchlessGpuStateMachine, GpuPipelineState, LqOptimizer
 
 
 def _solve_capture_safe(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -174,6 +175,33 @@ class CudaGraphFullPipeline:
         )
         self._C_u_t = self._C_u.transpose(-1, -2).contiguous()
 
+        # Library-owned branchless device-resident outer state machine (ZERO .item() / ZERO if!)
+        self.state_machine = BranchlessGpuStateMachine(
+            GpuPipelineState(
+                status_flag=self.status_flag,
+                best_theta_dev=self.best_theta_dev,
+                best_phi_dev=self.best_phi_dev,
+                resto_theta_ref_dev=self.resto_theta_ref_dev,
+                resto_entries_dev=self.resto_entries_dev,
+                resto_stall_dev=self.resto_stall_dev,
+                conv_iters_dev=self.conv_iters_dev,
+                max_eq_dev=self.max_eq_dev,
+                max_ineq_dev=self.max_ineq_dev,
+                max_compl_dev=self.max_compl_dev,
+                max_stat_dev=self.max_stat_dev,
+                zero_i32=self._zero_i32,
+                one_i32=self._one_i32,
+                two_i32=self._two_i32,
+                three_i32=self._three_i32,
+            ),
+            eq_tol=self._eq_tol,
+            ineq_tol=self._ineq_tol,
+            compl_tol=self._compl_tol,
+            stat_tol=self._stat_tol,
+            kappa_resto=self._kappa_resto,
+            infeas_tol=self._infeas_tol,
+        )
+
     @property
     def graph_replays(self) -> int:
         return self._graph_replays
@@ -188,13 +216,7 @@ class CudaGraphFullPipeline:
         self.s_f32.fill_(1.0)
         self.z_f32.fill_(1.0)
         self.mu_f32.fill_(float(self._spec.mu_init))
-        self.status_flag.zero_()
-        self.best_theta_dev.fill_(float("inf"))
-        self.best_phi_dev.fill_(float("inf"))
-        self.resto_theta_ref_dev.fill_(float("inf"))
-        self.resto_entries_dev.zero_()
-        self.resto_stall_dev.zero_()
-        self.conv_iters_dev.zero_()
+        self.state_machine.reset()
 
     def _compile_kernel_if_needed(self, stream: torch.cuda.Stream) -> None:
         if self._compiled_kernel is not None:
@@ -426,7 +448,7 @@ class CudaGraphFullPipeline:
 
         # Pack step buffers for sealed CuTe DSL SqpIpmKernel
         # Freeze solution in place if status_flag is converged (1) or local_infeasibility (3)
-        is_active_f = (self.status_flag.eq(0) | self.status_flag.eq(2)).float()
+        is_active_f = self.state_machine.active_mask()
         dy_flat = torch.cat([dx_all.reshape(b, -1), du_all.reshape(b, -1)], dim=-1)
         dlam_flat = torch.cat([dlam_init, dlam_dyn_all.reshape(b, -1), dlam_term], dim=-1)
         self._dy_f32.copy_(dy_flat.reshape(-1).float() * is_active_f)
@@ -488,54 +510,15 @@ class CudaGraphFullPipeline:
             - (mu.view(b, 1, 1) * s_b.log()).sum()
         ) / float(b)
 
-        is_conv = (
-            eq_m.lt(self._eq_tol)
-            & ineq_m.le(self._ineq_tol)
-            & compl_m.lt(self._compl_tol)
-            & stat_m.lt(self._stat_tol)
-        )
-        st = self.status_flag
-        in_run = st.eq(0)
-        in_resto = st.eq(2)
-        not_done = in_run | in_resto
-
-        # Update filter best (branchless)
-        improved = theta.lt(self.best_theta_dev) | phi.lt(self.best_phi_dev)
-        self.best_theta_dev.copy_(
-            torch.where(
-                in_run & improved, torch.minimum(self.best_theta_dev, theta), self.best_theta_dev
-            )
-        )
-        self.best_phi_dev.copy_(
-            torch.where(in_run & improved, torch.minimum(self.best_phi_dev, phi), self.best_phi_dev)
-        )
-
-        # Restoration entry (when running, not converged, and blocked/forced)
-        blocked = theta.gt(self.best_theta_dev * 1.05) | self._force_resto_dev
-        enter_resto = in_run & (~is_conv) & blocked
-        self.resto_entries_dev.copy_(
-            self.resto_entries_dev + torch.where(enter_resto, self._one_i32, self._zero_i32)
-        )
-        self.resto_theta_ref_dev.copy_(torch.where(enter_resto, theta, self.resto_theta_ref_dev))
-
-        # Restoration exit vs stall -> local_infeasibility (IPOPT Sec. 3.3, branchless)
-        resto_ok = in_resto & theta.le(self._kappa_resto * self.resto_theta_ref_dev)
-        new_stall = torch.where(
-            in_resto & (~resto_ok),
-            self.resto_stall_dev + self._one_i32,
-            self._zero_i32,
-        )
-        self.resto_stall_dev.copy_(new_stall)
-        declare_infeas = in_resto & new_stall.ge(4) & theta.gt(self._infeas_tol)
-
-        # Branchless status_flag transition: 0=running, 1=converged, 2=restoration, 3=infeas
-        next_st = torch.where(enter_resto, self._two_i32, st)
-        next_st = torch.where(resto_ok, self._zero_i32, next_st)
-        next_st = torch.where(declare_infeas, self._three_i32, next_st)
-        next_st = torch.where(not_done & is_conv, self._one_i32, next_st)
-        self.status_flag.copy_(next_st)
-        self.conv_iters_dev.copy_(
-            self.conv_iters_dev + torch.where(not_done, self._one_i32, self._zero_i32)
+        # Advance sealed library-owned branchless outer state machine (ZERO .item() / ZERO if!)
+        self.state_machine.update(
+            theta=theta,
+            phi=phi,
+            eq_m=eq_m,
+            ineq_m=ineq_m,
+            compl_m=compl_m,
+            stat_m=stat_m,
+            force_resto_dev=self._force_resto_dev,
         )
 
     def run_eager(self, iters: int) -> float:
@@ -555,34 +538,40 @@ class CudaGraphFullPipeline:
         return float(ev0.elapsed_time(ev1))
 
     def capture_and_run_graph(self, iters: int) -> float:
-        """Capture one full iteration via ``kCuteDSL.aot.CudaGraphRunner`` and replay."""
+        """Capture one full iteration via sealed ``LqOptimizer.run_captured(...)``."""
         self.reset_state()
         self._compile_kernel_if_needed(self._capture_stream)
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
 
         def _launch(_st: CudaStream) -> None:
             with torch.cuda.stream(self._capture_stream):
                 self._one_iteration_gpu(self._capture_stream)
 
-        # Pure cuda.bindings.driver capture/instantiate/launch via CudaGraphRunner
-        with CudaGraphRunner(self._cuda_stream, warmup_iters=2) as runner:
-            runner.capture(_launch)
+        def _before() -> None:
             self.reset_state()
             self._capture_stream.synchronize()
-
-            # Replay loop: ZERO .item(), ZERO .cpu(), ZERO Python branches!
-            self._sync_calls_in_loop = 0
-            self._graph_replays = 0
             torch.cuda.synchronize(self._device)
-            ev0 = torch.cuda.Event(enable_timing=True)
-            ev1 = torch.cuda.Event(enable_timing=True)
             with torch.cuda.stream(self._capture_stream):
                 ev0.record(self._capture_stream)
-                for _ in range(iters):
-                    runner.replay(sync=False)
-                    self._graph_replays += 1
+
+        def _after() -> float:
+            with torch.cuda.stream(self._capture_stream):
                 ev1.record(self._capture_stream)
             self._capture_stream.synchronize()
             return float(ev0.elapsed_time(ev1))
+
+        replays, syncs, elapsed_ms = LqOptimizer.run_captured(
+            self._cuda_stream,
+            _launch,
+            iters=iters,
+            warmup_iters=2,
+            on_before_replay=_before,
+            on_after_replay=_after,
+        )
+        self._graph_replays = replays
+        self._sync_calls_in_loop = syncs
+        return elapsed_ms
 
 
 @pytest.mark.cuda
@@ -620,13 +609,14 @@ def test_full_gpu_cuda_graph_pipeline_rtx4090() -> None:
     graph_ms = pipe.capture_and_run_graph(iters)
     y_graph = pipe.y_f32.view(b, -1).double().clone()
 
-    # Single readback AFTER all replays
-    max_eq = float(pipe.max_eq_dev.item())
-    max_ineq = float(pipe.max_ineq_dev.item())
-    max_compl = float(pipe.max_compl_dev.item())
-    max_stat = float(pipe.max_stat_dev.item())
-    status_val = int(pipe.status_flag.item())
-    conv_iters = int(pipe.conv_iters_dev.item())
+    # Single readback AFTER all replays via sealed BranchlessGpuStateMachine.snapshot()
+    snap = pipe.state_machine.snapshot()
+    max_eq = float(snap["max_eq"])
+    max_ineq = float(snap["max_ineq"])
+    max_compl = float(snap["max_compl"])
+    max_stat = float(snap["max_stat"])
+    status_val = int(snap["status_flag"])
+    conv_iters = int(snap["conv_iters"])
     diff_eager_graph = float((y_eager - y_graph).abs().max().item())
 
     y_ref = independent_reference_ipm(prob)
