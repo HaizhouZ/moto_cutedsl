@@ -70,11 +70,5 @@ strict_ci = true
 lint_paths = ["src"]
 test_paths = ["tests"]
 enforced_modules = [
-    "src/cuteOpt/workspace.py",
-    "src/cuteOpt/functions",
-    "src/cuteOpt/backends/rollout",
-    "src/cuteOpt/backends/linalg",
-    "src/cuteOpt/optimizers/sampling",
-    "src/cuteOpt/optimizers/grad",
-    "src/cuteOpt/optimizers/sqp",
+    "src/cuteOpt",
 ]

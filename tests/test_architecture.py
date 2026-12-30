@@ -15,8 +15,9 @@ from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 
 from cuteOpt import (
     CaptureWorkspace,
+    ExplicitDynamics,
     FirstOrderFunctions,
-    LinearAlgebraBackend,
+    ImplicitDynamics,
     OptimizationWorkspace,
     OptimizationWorkspaceSpec,
     Optimizer,
@@ -26,6 +27,7 @@ from cuteOpt import (
     RolloutBackend,
     SecondOrderFunctions,
     SolverWorkspace,
+    SparseLinearAlgebraBackend,
     VariableSpec,
     WorkspaceLifetime,
     WorldWorkspace,
@@ -214,9 +216,99 @@ def test_contract_base_hierarchy() -> None:
     assert issubclass(ZeroOrderFunctions, ContractBase)
     assert issubclass(FirstOrderFunctions, ZeroOrderFunctions)
     assert issubclass(SecondOrderFunctions, FirstOrderFunctions)
+    assert issubclass(ExplicitDynamics, ContractBase)
+    assert issubclass(ImplicitDynamics, ContractBase)
     assert issubclass(RolloutBackend, ContractBase)
-    assert issubclass(LinearAlgebraBackend, ContractBase)
+    assert issubclass(SparseLinearAlgebraBackend, ContractBase)
     assert issubclass(Optimizer, ContractBase)
+
+
+def test_explicit_and_implicit_dynamics_contracts() -> None:
+    class _IncompleteExplicit(ExplicitDynamics):
+        def state_spec(self) -> VariableSpec:
+            return VariableSpec(name="x", shape=(4,))
+
+    class _IncompleteImplicit(ImplicitDynamics):
+        def state_spec(self) -> VariableSpec:
+            return VariableSpec(name="x", shape=(4,))
+
+        def input_spec(self) -> VariableSpec:
+            return VariableSpec(name="u", shape=(2,))
+
+    with pytest.raises(TypeError):
+        _IncompleteExplicit()  # type: ignore[abstract]
+
+    with pytest.raises(TypeError):
+        _IncompleteImplicit()  # type: ignore[abstract]
+
+    class _DummyExplicit(ExplicitDynamics):
+        def state_spec(self) -> VariableSpec:
+            return VariableSpec(name="x", shape=(4,), dtype=DType.FLOAT32)
+
+        def input_spec(self) -> VariableSpec:
+            return VariableSpec(name="u", shape=(2,), dtype=DType.FLOAT32)
+
+        def eval_explicit(
+            self,
+            state: CuteTensorLike,
+            control: CuteTensorLike,
+            params: CuteTensorLike,
+            out_next_state: CuteTensorLike,
+            *,
+            stream: CuteStreamLike,
+        ) -> None:
+            pass
+
+    class _DummyImplicit(ImplicitDynamics):
+        def state_spec(self) -> VariableSpec:
+            return VariableSpec(name="x", shape=(4,), dtype=DType.FLOAT32)
+
+        def input_spec(self) -> VariableSpec:
+            return VariableSpec(name="u", shape=(2,), dtype=DType.FLOAT32)
+
+        def residual_spec(self) -> VariableSpec:
+            return VariableSpec(name="r", shape=(4,), dtype=DType.FLOAT32)
+
+        def residual(
+            self,
+            state: CuteTensorLike,
+            control: CuteTensorLike,
+            next_state: CuteTensorLike,
+            params: CuteTensorLike,
+            out_residual: CuteTensorLike,
+            *,
+            stream: CuteStreamLike,
+        ) -> None:
+            pass
+
+    explicit = _DummyExplicit()
+    implicit = _DummyImplicit()
+    assert explicit.state_spec().batched_shape(8) == (8, 4)
+    assert explicit.input_spec().batched_shape(8) == (8, 2)
+    assert implicit.residual_spec().batched_shape(8) == (8, 4)
+
+    x = _DummyTensor((8, 4))
+    u = _DummyTensor((8, 2))
+    p = _DummyTensor((8, 3))
+    r = _DummyTensor((8, 4))
+    explicit.eval_explicit(x, u, p, r, stream=0)
+    implicit.residual(x, u, x, p, r, stream=0)
+
+    # Implicit/coupled cycle composes cleanly with ProblemFormulation.
+    coupled_node = ProblemNode(
+        name="implicit_step",
+        state=implicit.state_spec(),
+        input=implicit.input_spec(),
+        funcs=_StubZeroOrder(),
+    )
+    cyclic_form = ProblemFormulation(
+        name="implicit_dae_cycle",
+        nodes=(coupled_node,),
+        edges=(ProblemEdge(src="implicit_step", dst="implicit_step", label="residual_eq"),),
+        batch_size=8,
+    )
+    assert cyclic_form.has_cycle() is True
+    assert cyclic_form.get_node("implicit_step").state == implicit.state_spec()
 
 
 def test_workspace_lifetimes_and_binding_change_rollback() -> None:

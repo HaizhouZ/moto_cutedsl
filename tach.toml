@@ -5,20 +5,23 @@ forbid_circular_dependencies = true
 [[modules]]
 path = "cuteOpt"
 depends_on = [
-    "cuteOpt.contracts",
+    "cuteOpt.model",
+    "cuteOpt.optimizers.results",
     "cuteOpt.workspace",
 ]
 
 [[modules]]
-path = "cuteOpt.contracts"
-depends_on = []
-
-[[modules]]
-path = "cuteOpt.workspace"
+path = "cuteOpt.spec"
 depends_on = []
 
 [[modules]]
 path = "cuteOpt.model"
+depends_on = [
+    "cuteOpt.spec",
+]
+
+[[modules]]
+path = "cuteOpt.workspace"
 depends_on = []
 
 [[modules]]
@@ -39,6 +42,12 @@ depends_on = []
 
 [[modules]]
 path = "cuteOpt.optimizers"
+depends_on = [
+    "cuteOpt.optimizers.results",
+]
+
+[[modules]]
+path = "cuteOpt.optimizers.results"
 depends_on = []
 
 [[modules]]
@@ -53,21 +62,93 @@ depends_on = []
 path = "cuteOpt.optimizers.sqp"
 depends_on = []
 
+[[modules]]
+path = "cuteOpt.backward_pass"
+depends_on = [
+    "cuteOpt.model",
+]
+
+[[modules]]
+path = "cuteOpt.rollout"
+depends_on = []
+
+[[modules]]
+path = "cuteOpt.lqoc"
+depends_on = [
+    "cuteOpt.backward_pass",
+    "cuteOpt.constraint_handling",
+    "cuteOpt.model",
+    "cuteOpt.optimizers.results",
+    "cuteOpt.optimizers.sqp",
+    "cuteOpt.rollout",
+]
+
+[[modules]]
+path = "cuteOpt.constraint_handling"
+depends_on = [
+    "cuteOpt.rollout",
+]
+
+[[modules]]
+path = "cuteOpt.globalization"
+depends_on = [
+    "cuteOpt.backward_pass",
+    "cuteOpt.constraint_handling",
+    "cuteOpt.model",
+    "cuteOpt.optimizers.results",
+]
+
+[[modules]]
+path = "cuteOpt.solver"
+depends_on = [
+    "cuteOpt.constraint_handling",
+    "cuteOpt.globalization",
+    "cuteOpt.lqoc",
+    "cuteOpt.model",
+    "cuteOpt.optimizers.results",
+    "cuteOpt.optimizers.sqp",
+]
+
 [[interfaces]]
 expose = [
     "VariableSpec",
+    "BackwardPassBlockElimination",
     "ProblemEdge",
     "ProblemNode",
     "ProblemFormulation",
     "ZeroOrderFunctions",
     "FirstOrderFunctions",
     "SecondOrderFunctions",
+    "DynamicsFunc",
+    "CostFunc",
+    "ConstraintFunc",
+    "BoundaryFunc",
+    "TerminalCostFunc",
+    "ExplicitDynamics",
+    "ImplicitDynamics",
+    "ImplicitDynamicsFunc",
     "RolloutBackend",
-    "LinearAlgebraBackend",
+    "SparseLinearAlgebraBackend",
+    "IterativeRefinement",
+    "IterativeRefinementStats",
+    "SparseBlockScheduler",
+    "BlockTask",
+    "ScheduledLevel",
+    "ExecutionPlan",
+    "BlockLinalgBackend",
+    "NodeBlock",
+    "EdgeBlock",
+    "LQOCSolver",
+    "LQOCSubBlockSolver",
+    "Globalization",
+    "LqocStep",
+    "LqocEval",
+    "OCPGraph",
+    "OCPGraphEdge",
     "Optimizer",
     "ViolationError",
 ]
-from = ["cuteOpt.contracts"]
+from = ["cuteOpt.model"]
 
 [[interfaces]]
 expose = [
@@ -81,3 +162,82 @@ expose = [
     "require_lifetime",
 ]
 from = ["cuteOpt.workspace"]
+
+[[interfaces]]
+expose = [
+    "ForwardRollout",
+    "NonlinearClosedLoopRollout",
+    "NonlinearOpenLoopRollout",
+    "NullSpaceProjector",
+    "PlainLinearRollout",
+    "ProjectedLinearRollout",
+    "RolloutCapabilities",
+    "SimultaneousStepRollout",
+]
+from = ["cuteOpt.rollout"]
+
+[[interfaces]]
+expose = [
+    "BlockCyclicElimination",
+    "RiccatiBackwardPass",
+]
+from = ["cuteOpt.backward_pass"]
+
+[[interfaces]]
+expose = [
+    "CompositeSubBlockSolver",
+    "LqocBaseState",
+    "StateMigrator",
+    "SubBlockSolver",
+    "migrate_ipm_to_pmm",
+    "migrate_pmm_to_ipm",
+    "migrate_subblock_state",
+]
+from = ["cuteOpt.lqoc"]
+
+[[interfaces]]
+expose = [
+    "BarrierUpdate",
+    "ConstraintHandlingSpec",
+    "EqualityHandling",
+    "ExplicitIpm",
+    "FractionToBoundary",
+    "ImplicitIpm",
+    "InequalityHandling",
+    "NullSpaceProjection",
+    "ParamUpdate",
+    "PiqpParamUpdate",
+    "PmmEquality",
+    "PmmInequality",
+    "PmmParamUpdate",
+    "ProximalParamUpdate",
+]
+from = ["cuteOpt.constraint_handling"]
+
+[[interfaces]]
+expose = [
+    "FeasibilityRestorationPhase",
+    "FilterLineSearchGlobalization",
+    "MeritBacktrackGlobalization",
+    "RestorationResult",
+    "TrustRegionGlobalization",
+]
+from = ["cuteOpt.globalization"]
+
+[[interfaces]]
+expose = [
+    "LqOptimizer",
+]
+from = ["cuteOpt.solver"]
+
+[[interfaces]]
+expose = [
+    "BatchItemResult",
+    "ConvergenceMetrics",
+    "NodeLayoutEntry",
+    "NodeResult",
+    "OCPGraphEdgeResult",
+    "OCPGraphResult",
+    "OptimizationResult",
+]
+from = ["cuteOpt.optimizers.results"]

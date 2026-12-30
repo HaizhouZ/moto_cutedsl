@@ -1,0 +1,204 @@
+# `cuteOpt` Architecture
+
+`cuteOpt` is a fully sealed (`enforced_modules = ["src/cuteOpt"]`), strong-typed, Design-by-Contract batched trajectory optimization framework built on **`kCuteDSL`**.
+
+## 1. End-to-End Execution Workflow
+
+Every operation inside the graph except the forward pass and backward pass is a parallel operation over **`NodeBlock` / `EdgeBlock`** and `batch_size`. `SparseBlockScheduler` automatically batches independent same-level blocks into a single parallel GPU `solve` and steps dependent stages serially.
+
+```mermaid
+flowchart TD
+    ENTRY(["[HOST once] LqOptimizer.solve() / capture_and_run_graph()"])
+    IN["[HOST once] OCPGraph / ProblemFormulation<br/>upload static NodeBlock / EdgeBlock constants & compile kernels"]
+    ENTRY --> IN
+
+    subgraph HotPath["Hot-Path Loop [GPU / CUDA Graph — ZERO .item() / ZERO host sync]"]
+        ASM["[GPU / CUDA Graph] build_blocks(): dynamics, cost,<br/>constraints, Jacobians (J_src, J_u, J_dst), Hessians, anchors"]
+        EQ["[GPU / CUDA Graph] Equality: NullSpaceProjection (Range+Null-Space reduced)<br/>| PmmEquality"]
+        INEQ["[GPU / CUDA Graph] Inequality: ExplicitIpm | ImplicitIpm | PmmInequality<br/>(shared BarrierUpdate & FractionToBoundary)"]
+        SCHED{"[HOST once] ExecutionPlan<br/>(auto parallel / serial DAG)"}
+        RIC["[GPU / CUDA Graph] RiccatiBackwardPass<br/>Serial T levels: local (nu,nu) & (nx,nx) solves"]
+        BCE["[GPU / CUDA Graph] BlockCyclicElimination<br/>O(log T) levels: 1 batched parallel solve/level"]
+        ROLL["[GPU / CUDA Graph] ForwardRollout / Recovery<br/>(Simultaneous | Plain | NullSpace Projection | Nonlinear OL/CL)"]
+        GPU["[GPU CuTe DSL] SqpIpmKernel (RTX 4090)<br/>masked in-place update: y, lam, s > 0, z > 0, mu"]
+        STATE["[GPU / CUDA Graph] Branchless Outer State Machine<br/>status_flag (0=run, 1=conv, 2=resto, 3=infeas)<br/>filter / restoration / convergence via torch.where"]
+        ASM --> EQ
+        ASM --> INEQ
+        EQ --> SCHED
+        INEQ --> SCHED
+        SCHED -->|"Riccati"| RIC
+        SCHED -->|"BlockCyclic"| BCE
+        RIC --> ROLL
+        BCE --> ROLL
+        ROLL --> GPU
+        GPU --> STATE
+        STATE -->|"graph.replay() (0 sync; freezes when flag in {1,3})"| ASM
+    end
+
+    OUT(["[HOST once] Read back status_flag, residuals &<br/>OptimizationResult / OCPGraphResult (by node / edge / batch)"])
+
+    IN --> ASM
+    STATE -->|"after replay loop"| OUT
+```
+
+> **Execution legend:**
+> - **`[HOST once]`**: One-time setup before CUDA Graph capture (topology, DAG `ExecutionPlan`, kernel compilation, static buffer upload) and one-time result readback (`status_flag`, residuals, solution) after the replay loop.
+> - **`[GPU / CUDA Graph]`**: Captured hot-path GPU tensor ops **including** the branchless outer state machine (filter, restoration trigger/exit, convergence, `local_infeasibility`) replayed via **`kCuteDSL.aot.CudaGraphRunner`** (pure `cuda.bindings.driver`: `cuStreamBeginCapture` / `cuGraphInstantiate` / `cuGraphLaunch`, zero `import torch`) with **zero `.item()`, zero `.cpu()`, zero Python scalar branches**.
+> - **`[GPU CuTe DSL]`**: Compiled sealed CuTe DSL kernel (`SqpIpmKernel`) executing directly on the captured RTX 4090 CUDA stream.
+
+## 2. Core Principles & Layering (`enforced_modules = ["src/cuteOpt"]`)
+
+- **Zero** `import torch`, **zero** `import cuda.bindings.driver`, **zero** bare `cute.compile(...)` in `src/cuteOpt/`.
+- **Zero** global dense KKT assembly (strictly per-node **`NodeBlock`** and per-edge **`EdgeBlock`**).
+- **Strict unidirectional layering**: `spec/model` → `backward_pass, rollout` → `constraint_handling` (`BarrierUpdate`, `FractionToBoundary`, `ConstraintHandlingSpec`) → `lqoc` (`SubBlockSolver`, `CompositeSubBlockSolver`) → `globalization` → `solver` (`LqOptimizer`).
+- **Single polymorphic dispatch**: `SubBlockSolver` dispatches via `EqualityHandling.solve_step(...)` with **zero `.kind() ==` branches** in `src/cuteOpt/`. `NullSpaceProjection.solve_step(...)` always executes `solve_reduced_nullspace(...)`; `PmmEquality` and `PmmInequality` expose Aligator-gated `param_update: PmmParamUpdate`.
+- **Symmetric `ParamUpdate` hierarchy (`cuteOpt.constraint_handling`)**:
+  - `BarrierUpdate(ParamUpdate)` — IPM adaptive barrier `mu` shrink & Mehrotra centering
+  - `ProximalParamUpdate(ParamUpdate)` — simple floor-clamped proximal update
+  - `PmmParamUpdate(ParamUpdate)` — Aligator tolerance-gated PMM/AL update (`theta <= eta` holds `mu` & tightens `eta`; `theta > eta` shrinks `mu` / grows `rho = 1/mu`)
+  - `PiqpParamUpdate(ParamUpdate)` — Schwan et al. (2023) coupled `(rho, delta, mu)` update with strict positive floors
+- **No `selector` module**; presets (`ConstraintHandlingSpec.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`) drive the single generic `SubBlockSolver` and single unified `LqOptimizer`.
+
+| Module | `depends_on` | Role |
+|---|---|---|
+| `cuteOpt.spec` / `cuteOpt.model` | `[]` / `["cuteOpt.spec"]` | Core contracts (`ProblemFormulation`, `OCPGraph`, `NodeBlock`, `EdgeBlock`, `SparseLinearAlgebraBackend`, `BlockLinalgBackend`, `SparseBlockScheduler`, `IterativeRefinement`, `BlockTask`, `ScheduledLevel`, `ExecutionPlan`, `BackwardPassBlockElimination`, `LQOCSubBlockSolver`, `Globalization`, `Optimizer`) |
+| `cuteOpt.workspace` | `[]` | `OptimizationWorkspace` (`WORLD` / `SOLVER` / `CAPTURE`), `binding_change` |
+| `cuteOpt.optimizers.results` | `[]` | `OptimizationResult`, `NodeResult`, `BatchItemResult`, `ConvergenceMetrics`, `OCPGraphResult`, `OCPGraphEdgeResult` |
+| `cuteOpt.optimizers.sqp` | `[]` | Sealed CuTe DSL operator (`SqpIpmSpec`, `SqpIpmWorkspace`, `IpmBarrierComponent`, `SqpIpmKernel`) |
+| `cuteOpt.backward_pass` | `["cuteOpt.model"]` | Node/edge `RiccatiBackwardPass` (serial `T` levels) & `BlockCyclicElimination` (`O(log T)` batched parallel levels via `SparseBlockScheduler`) |
+| `cuteOpt.rollout` | `[]` | `NullSpaceProjector` + 5 `ForwardRollout` strategies (linear rollouts under unified `SparseLinearAlgebraBackend`; nonlinear keep `DynamicsFunc` callbacks) |
+| `cuteOpt.constraint_handling` | `["cuteOpt.rollout"]` | Orthogonal `ConstraintHandlingSpec` (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), `FractionToBoundary`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality` |
+| `cuteOpt.lqoc` | `["cuteOpt.backward_pass", "cuteOpt.constraint_handling", "cuteOpt.model", "cuteOpt.optimizers.results", "cuteOpt.optimizers.sqp", "cuteOpt.rollout"]` | Single generic `SubBlockSolver`, `CompositeSubBlockSolver`, `LqocBaseState`, `StateMigrator` |
+| `cuteOpt.globalization` | `["cuteOpt.backward_pass", "cuteOpt.constraint_handling", "cuteOpt.model", "cuteOpt.optimizers.results"]` | `MeritBacktrackGlobalization`, `FilterLineSearchGlobalization`, `TrustRegionGlobalization`, PMM-backed `FeasibilityRestorationPhase` |
+| `cuteOpt.solver` | `["cuteOpt.constraint_handling", "cuteOpt.globalization", "cuteOpt.lqoc", "cuteOpt.model", "cuteOpt.optimizers.results", "cuteOpt.optimizers.sqp"]` | Single unified top-level `LqOptimizer(Optimizer)` |
+| `cuteOpt.functions`, `cuteOpt.backends.{rollout,linalg}`, `cuteOpt.optimizers.{sampling,grad}` | `[]` | Sealed extension placeholders |
+
+## 3. Execution Boundary (Honest Accounting)
+
+| Responsibility | Execution Location | Implementation |
+|---|---|---|
+| Primal/dual/slack/barrier in-place update (`y, lam, s, z, mu`) with positivity guard & adaptive barrier shrink | **Sealed CuTe DSL GPU kernel** (`src/cuteOpt/optimizers/sqp/kernel.py`) | `SqpIpmKernel` compiled and launched on the live RTX 4090 CUDA stream every iteration |
+| Local **block-level** linear algebra (`bmm`, `solve` on `(nx,nx)`, `(nu,nu)`, `(nr,nr)` blocks ONLY), `CUstream` handle wrapping, and `from_dlpack` + `cute.compile` dispatch | **Injected `BlockLinalgBackend`** (`tests/torch_backend.py`, outside `src/cuteOpt`) | `TorchCudaBlockLinalgBackend` running `float64` `torch.bmm` / `torch.linalg.solve` on RTX 4090 (with `solve_calls` counter for scheduler verification) |
+| Graph topology, `NodeBlock`/`EdgeBlock` assembly, `ConstraintHandlingSpec`, `SparseBlockScheduler`, `SubBlockSolver`, `FeasibilityRestorationPhase`, `LqOptimizer`, `OptimizationResult` / `OCPGraphResult` | **Sealed pure-Python host layer** (`src/cuteOpt/`) | Zero `torch`, zero `cuda.bindings.driver`, zero bare `cute.compile` |
+
+## 4. State Migration Between Presets (`StateMigrator`)
+
+```mermaid
+flowchart LR
+    PMM["ConstraintHandlingSpec.pmm()<br/>(PmmEquality delta, PmmInequality rho)"]
+    NS["ConstraintHandlingSpec.nullspace_ipm()<br/>(NullSpaceProjection + ExplicitIpm)"]
+    IMPD["ConstraintHandlingSpec.implicit_pdipm()<br/>(NullSpaceProjection + ImplicitIpm / Mehrotra)"]
+
+    PMM -->|"migrate_pmm_to_ipm<br/>keep (y, lam), s=max(-g,eps), z=max(z,eps), mu=mean(s*z)"| NS
+    PMM -->|"migrate_pmm_to_ipm"| IMPD
+    NS -->|"migrate_ipm_to_pmm<br/>keep (y, lam), beta=clamp(1/sqrt(mu)), rho=delta=clamp(sqrt(mu))"| PMM
+    IMPD -->|"migrate_ipm_to_pmm"| PMM
+    NS <-->|"preserve (y, lam, s>0, z>0, mu>0)"| IMPD
+```
+
+## 5. `ForwardRollout` / Recovery Compatibility Matrix (`cuteOpt.rollout`)
+
+Linear rollouts (`SimultaneousStepRollout`, `PlainLinearRollout`, `ProjectedLinearRollout`) belong to the unified `SparseLinearAlgebraBackend` architecture; nonlinear rollouts keep `DynamicsFunc` callbacks. Every strategy enforces `validate_compatibility(...)` and **fails closed with `ViolationError`** on incompatible pairs.
+
+| Strategy | `RiccatiBackwardPass` + Explicit | `BlockCyclicElimination` + Explicit | `RiccatiBackwardPass` + Implicit | `BlockCyclicElimination` + Implicit |
+|---|---|---|---|---|
+| `SimultaneousStepRollout` | OK | OK | OK | OK |
+| `PlainLinearRollout` | OK | OK | OK | OK |
+| `ProjectedLinearRollout` (**null-space projection**: `P_N dy - A^T(AA^T)^{-1}r`, not box clipping) | OK | OK | OK | OK |
+| `NonlinearOpenLoopRollout` | OK | OK | **Error (`ViolationError`)** | **Error (`ViolationError`)** |
+| `NonlinearClosedLoopRollout` (iLQR/DDP) | OK | **Error (`ViolationError`)** | **Error (`ViolationError`)** | **Error (`ViolationError`)** |
+
+## 6. RTX 4090 GPU Acceptance Suite (13 GPU Test Files)
+
+| Test File | Scope & Verified Properties |
+|---|---|
+| `tests/test_hippo_moto_gpu.py` | Batched 2D double integrator via `LqOptimizer` (`nullspace_ipm` preset); asserts `null_space_projection_calls >= iters`, `last_proj_res < 1e-12`, KKT tolerances, active bounds, `float64` ref match |
+| `tests/test_implicit_dynamics_gpu.py` | Backward Euler damped system with implicit cross-node residuals & Jacobians |
+| `tests/test_layered_architecture_gpu.py` | `LqOptimizer` + `SubBlockSolver` + `CompositeSubBlockSolver` across `nullspace_ipm` / `pmm` / `implicit_pdipm` presets × `merit` / `filter` / `trust` globalizations |
+| `tests/test_ocp_graph_gpu.py` | Heterogeneous cyclic `OCPGraph` (`explicit_cart` + `implicit_damper`) with `OCPGraphResult` |
+| `tests/test_backward_pass_gpu.py` | Node/edge `RiccatiBackwardPass` & `BlockCyclicElimination` vs dense `float64` ref (`< 1e-13`) and end-to-end GPU solves |
+| `tests/test_rollout_strategies_gpu.py` | Fail-closed compatibility matrix + null-space projection (`~1e-15`) + nonlinear pendulum open-loop vs closed-loop |
+| `tests/test_lqoc_acceptance_gpu.py` | ACC-1..ACC-8: KKT & strong duality, stiff `Q/R=2000:1`, relaxed cross-solver consistency (`y < 1e-2, cost < 1e-3`), null-space algebra + migration round-trip, finite-diff Jacobian + gap drop `> 1e4x`, PMM L1 merit exactness, shared `BarrierUpdate` & `FractionToBoundary`, Aligator-gated `PmmParamUpdate` |
+| `tests/test_restoration_phase_gpu.py` | REST-1..REST-3: exact IPOPT Sec. 3.3 objective, restoration trigger on all presets + `CompositeSubBlockSolver`, fail-closed `local_infeasibility` reusing `PmmEquality` + `PmmInequality` |
+| `tests/test_sparse_scheduler_gpu.py` | DAG cycle/dangling rejection, `BlockCyclicElimination` `O(log T)` levels with 1 batched `solve`/level (`err < 1e-12`), `RiccatiBackwardPass` serial `T` levels (`err < 1e-12`) |
+| `tests/test_gpu_full_pipeline.py` | Full-GPU zero-sync CUDA Graph pipeline via `kCuteDSL.aot.CudaGraphRunner` with branchless `status_flag` state machine (`0=run, 1=conv, 2=resto, 3=infeas`), `syncs_in_loop == 0`, `eager_vs_graph == 0.0` |
+| `tests/test_iterative_refinement_gpu.py` | Mixed-precision FP32 solve + FP64 residual `IterativeRefinement` (`cond=1e5`), FP64 refinement (`cond=1e9`), branchless fixed-iter CUDA Graph capture |
+| `tests/test_nullspace_reduced_gpu.py` | True Range-Space + Null-Space reduced solve (`res_p ~ 1e-16`, `res_zw ~ 1e-16`, `dy_err ~ 1e-14`, `dlam_err ~ 1e-13`) and end-to-end `LqOptimizer` (`reduced_calls == iters`) |
+| `tests/test_piqp_gpu.py` | `PiqpParamUpdate` coupled `(rho, delta, mu)` schedule + `LqOptimizer` with `ConstraintHandlingSpec.piqp(implicit=False/True)` converging on RTX 4090 |
+
+## 7. Verification Gates
+
+```bash
+# Full sealed-module verification gate (ruff + basedpyright --strict + AST/ownership lint + pytest + audit + tach check):
+uv run --no-sync kcutedsl check --strict-ci
+
+# All 13 live RTX 4090 GPU acceptance test files:
+uv run --no-sync pytest -s -v \
+  tests/test_hippo_moto_gpu.py \
+  tests/test_implicit_dynamics_gpu.py \
+  tests/test_layered_architecture_gpu.py \
+  tests/test_ocp_graph_gpu.py \
+  tests/test_backward_pass_gpu.py \
+  tests/test_rollout_strategies_gpu.py \
+  tests/test_lqoc_acceptance_gpu.py \
+  tests/test_restoration_phase_gpu.py \
+  tests/test_sparse_scheduler_gpu.py \
+  tests/test_gpu_full_pipeline.py \
+  tests/test_iterative_refinement_gpu.py \
+  tests/test_nullspace_reduced_gpu.py \
+  tests/test_piqp_gpu.py
+```
+
+<details>
+<summary>Auto-generated module dependency graph (tach)</summary>
+
+Generated directly from `tach.toml` via `tach show --mermaid -o -` with dotted module names mechanically escaped to Mermaid-safe node IDs (since Mermaid parses `.foo` as a CSS class). **Do NOT hand-draw module dependency diagrams.**
+
+```bash
+uv run --no-sync tach show --mermaid -o - | python3 -c '
+import re, sys
+for line in sys.stdin:
+    if line.startswith("graph ") or " --> " in line or line.startswith("    cuteOpt"):
+        print(re.sub(r"\bcuteOpt(?:\.[A-Za-z0-9_]+)*\b", lambda m: f"{m.group(0).replace(\".\", \"_\")}[\"{m.group(0)}\"]", line), end="")
+'
+```
+
+```mermaid
+graph TD
+    cuteOpt["cuteOpt"] --> cuteOpt_model["cuteOpt.model"]
+    cuteOpt["cuteOpt"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
+    cuteOpt["cuteOpt"] --> cuteOpt_workspace["cuteOpt.workspace"]
+    cuteOpt_model["cuteOpt.model"] --> cuteOpt_spec["cuteOpt.spec"]
+    cuteOpt_optimizers["cuteOpt.optimizers"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
+    cuteOpt_backward_pass["cuteOpt.backward_pass"] --> cuteOpt_model["cuteOpt.model"]
+    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_backward_pass["cuteOpt.backward_pass"]
+    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_constraint_handling["cuteOpt.constraint_handling"]
+    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_model["cuteOpt.model"]
+    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
+    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_optimizers_sqp["cuteOpt.optimizers.sqp"]
+    cuteOpt_lqoc["cuteOpt.lqoc"] --> cuteOpt_rollout["cuteOpt.rollout"]
+    cuteOpt_constraint_handling["cuteOpt.constraint_handling"] --> cuteOpt_rollout["cuteOpt.rollout"]
+    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_backward_pass["cuteOpt.backward_pass"]
+    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_constraint_handling["cuteOpt.constraint_handling"]
+    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_model["cuteOpt.model"]
+    cuteOpt_globalization["cuteOpt.globalization"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
+    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_constraint_handling["cuteOpt.constraint_handling"]
+    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_globalization["cuteOpt.globalization"]
+    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_lqoc["cuteOpt.lqoc"]
+    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_model["cuteOpt.model"]
+    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
+    cuteOpt_solver["cuteOpt.solver"] --> cuteOpt_optimizers_sqp["cuteOpt.optimizers.sqp"]
+    cuteOpt_spec["cuteOpt.spec"]
+    cuteOpt_workspace["cuteOpt.workspace"]
+    cuteOpt_functions["cuteOpt.functions"]
+    cuteOpt_backends["cuteOpt.backends"]
+    cuteOpt_backends_rollout["cuteOpt.backends.rollout"]
+    cuteOpt_backends_linalg["cuteOpt.backends.linalg"]
+    cuteOpt_optimizers_results["cuteOpt.optimizers.results"]
+    cuteOpt_optimizers_sampling["cuteOpt.optimizers.sampling"]
+    cuteOpt_optimizers_grad["cuteOpt.optimizers.grad"]
+    cuteOpt_optimizers_sqp["cuteOpt.optimizers.sqp"]
+    cuteOpt_rollout["cuteOpt.rollout"]
+```
+
+</details>

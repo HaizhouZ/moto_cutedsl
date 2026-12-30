@@ -1,5 +1,21 @@
-"""Sealed package placeholder for SQP-family batched optimizers."""
+"""Sealed Hippo/Moto SQP + Interior-Point + Projection CuTe DSL operator package.
+
+Reference:
+    Haizhou Zhao, Ludovic Righetti, Majid Khadiv,
+    "Hippo: High-Performance Interior-Point and Projection-Based Solver for
+    Generic Constrained Trajectory Optimization", arXiv:2603.00871.
+"""
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from cuteOpt.optimizers.sqp.components import IpmBarrierComponent
+from cuteOpt.optimizers.sqp.kernel import SqpIpmKernel
+from cuteOpt.optimizers.sqp.spec import SqpIpmSpec
+from cuteOpt.optimizers.sqp.workspace import SqpIpmWorkspace
+
+__all__ = [
+    "IpmBarrierComponent",
+    "SqpIpmKernel",
+    "SqpIpmSpec",
+    "SqpIpmWorkspace",
+]
