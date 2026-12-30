@@ -108,3 +108,47 @@ def test_autotuner_fails_closed_when_all_candidates_invalid() -> None:
             measure_fn=lambda _p: (1.0, 1.0),
             max_residual=1e-8,
         )
+
+
+@pytest.mark.cuda
+def test_lq_optimizer_zero_config_default_and_autotune_rtx4090() -> None:
+    """True 1-flag UX: zero manual ``HardwareSpec``/``ScheduleAutotuner`` imports needed."""
+    import torch
+    from tests.test_hippo_moto_gpu import build_batched_double_integrator_formulation
+    from tests.torch_backend import TorchCudaBlockLinalgBackend
+
+    from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+    from moto_cutedsl.solver import LqOptimizer
+
+    assert torch.cuda.is_available()
+    formulation, _ = build_batched_double_integrator_formulation(
+        batch_size=4, horizon=10, dt=0.1, u_max=2.0
+    )
+    spec = SqpIpmSpec(
+        batch_size=4,
+        horizon=10,
+        state_dim=4,
+        input_dim=2,
+        eq_dim=44,
+        ineq_dim=40,
+        max_sqp_iters=40,
+        mu_init=1.0,
+        mu_min=1e-8,
+        mu_shrink=0.5,
+        barrier_factor=0.2,
+        eq_tol=1e-4,
+        ineq_tol=1e-5,
+        stat_tol=1e-3,
+    )
+
+    # 1. Default (autotune=False): auto-selects calibrated default plan transparently
+    opt_def = LqOptimizer(spec, formulation, backend=TorchCudaBlockLinalgBackend())
+    assert opt_def.selected_plan is not None
+    res_def = opt_def.solve()
+    assert res_def.is_converged()
+
+    # 2. 1-flag autotune=True: auto-tunes & caches internally with zero manual imports
+    opt_auto = LqOptimizer(spec, formulation, backend=TorchCudaBlockLinalgBackend(), autotune=True)
+    res_auto = opt_auto.solve()
+    assert res_auto.is_converged()
+    assert opt_auto.selected_plan is not None

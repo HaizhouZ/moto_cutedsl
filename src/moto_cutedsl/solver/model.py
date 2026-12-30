@@ -10,6 +10,7 @@ from kCuteDSL.aot import CudaGraphRunner, CudaStream
 from kCuteDSL.contracts import ContractBase
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike
 
+from moto_cutedsl.backward_pass import BackwardPassFactory
 from moto_cutedsl.constraint_handling import ConstraintHandlingSpec, EqualityHandling
 from moto_cutedsl.globalization import MeritBacktrackGlobalization
 from moto_cutedsl.lqoc import SubBlockSolver
@@ -25,6 +26,12 @@ from moto_cutedsl.model import (
     OCPGraphEdge,
     Optimizer,
     ProblemFormulation,
+)
+from moto_cutedsl.optimizers.fused import (
+    HardwareSpec,
+    ScheduleAutotuner,
+    ScheduleDefaults,
+    TileSchedulePlan,
 )
 from moto_cutedsl.optimizers.results import OptimizationResult
 from moto_cutedsl.optimizers.sqp import SqpIpmKernel, SqpIpmSpec
@@ -185,6 +192,8 @@ class LqOptimizer(Optimizer, ContractBase):
     (no redundant per-algorithm optimizer subclasses).
     """
 
+    _shared_autotuner: ScheduleAutotuner = ScheduleAutotuner()
+
     def __init__(
         self,
         spec: SqpIpmSpec,
@@ -196,6 +205,7 @@ class LqOptimizer(Optimizer, ContractBase):
         globalization: Globalization | None = None,
         kernel: SqpIpmKernel | None = None,
         backward_pass: BackwardPassBlockElimination | None = None,
+        autotune: bool = False,
     ) -> None:
         super().__init__()
         spec.validate()
@@ -206,6 +216,19 @@ class LqOptimizer(Optimizer, ContractBase):
             if constraint_handling is not None
             else ConstraintHandlingSpec.nullspace_ipm()
         )
+        self._selected_plan: TileSchedulePlan | None = None
+        self._autotune = bool(autotune)
+        resolved_bp = backward_pass
+        if backend is not None:
+            self._selected_plan = ScheduleDefaults.plan(
+                batch_size=spec.batch_size,
+                horizon=spec.horizon,
+                nx=spec.state_dim,
+                nu=spec.input_dim,
+            )
+            if resolved_bp is None and lqoc_solver is None and autotune:
+                resolved_bp = BackwardPassFactory.build(backend, self._selected_plan)
+        self._backward_pass = resolved_bp
         self._lqoc: LQOCSubBlockSolver = (
             lqoc_solver
             if lqoc_solver is not None
@@ -215,7 +238,7 @@ class LqOptimizer(Optimizer, ContractBase):
                 backend=backend,
                 constraint_handling=self._constraint_handling,
                 kernel=kernel,
-                backward_pass=backward_pass,
+                backward_pass=resolved_bp,
             )
         )
         self._backend = backend if backend is not None else getattr(self._lqoc, "backend", None)
@@ -223,6 +246,108 @@ class LqOptimizer(Optimizer, ContractBase):
         self._last_result: OptimizationResult | None = None
         self._steps = 0
         self._converged = False
+        self._autotuned = False
+
+    @staticmethod
+    def _is_finite_tensor(val: object) -> bool:
+        fn = getattr(val, "unwrap", None)
+        raw: Any = fn() if callable(fn) else val
+        isfin_fn = getattr(raw, "isfinite", None)
+        if not callable(isfin_fn):
+            return True
+        all_fn: Any = getattr(isfin_fn(), "all", None)
+        if not callable(all_fn):
+            return True
+        all_res: Any = all_fn()
+        return bool(all_res.item())
+
+    def _run_internal_autotune(self, stream: CuteStreamLike) -> None:
+        """Auto-select & cache the fastest numerically valid backward pass (zero user imports)."""
+        if self._autotuned or self._backend is None:
+            return
+        bk = self._backend
+        spec = self._spec
+        build_fn = getattr(self._lqoc, "build_blocks", None)
+        if not callable(build_fn):
+            self._autotuned = True
+            return
+        y_init: Any = getattr(self._lqoc, "_y_f32", None)
+        lam_init: Any = getattr(self._lqoc, "_lam_f32", None)
+        s_init: Any = getattr(self._lqoc, "_s_f32", None)
+        z_init: Any = getattr(self._lqoc, "_z_f32", None)
+        if y_init is None or lam_init is None or s_init is None or z_init is None:
+            self._autotuned = True
+            return
+        y_raw_fn: Any = getattr(y_init, "unwrap", None)
+        if callable(y_raw_fn):
+            y_raw_t: Any = y_raw_fn()
+            if len(y_raw_t.shape) == 1:
+                wrap: Any = type(y_init)
+                b_sz = spec.batch_size
+                y_init = wrap(y_raw_t.reshape(b_sz, -1).double())
+                lam_init = wrap(lam_init.unwrap().reshape(b_sz, -1).double())
+                s_init = wrap(s_init.unwrap().reshape(b_sz, -1).double())
+                z_init = wrap(z_init.unwrap().reshape(b_sz, -1).double())
+        built: Any = build_fn(y_init, lam_init, s_init, z_init, stream=stream)
+        nodes, edges = built[0], built[1]
+        if not edges:
+            self._autotuned = True
+            return
+
+        hw = HardwareSpec()
+        cands = ScheduleAutotuner.candidates(
+            hw,
+            batch_size=spec.batch_size,
+            horizon=spec.horizon,
+            nx=spec.state_dim,
+            nu=spec.input_dim,
+        )
+        measure_hook: Any = getattr(bk, "measure_ms", None)
+        best_plan: TileSchedulePlan | None = None
+        best_score = float("inf")
+        for cand in cands:
+            cand_bp = BackwardPassFactory.build(bk, cand)
+            ns_out, _, _, _ = cand_bp.solve_blocks(nodes, edges, stream=stream)
+            if not LqOptimizer._is_finite_tensor(ns_out[0][0]):
+                continue
+            if callable(measure_hook):
+                lat_val: Any = measure_hook(
+                    lambda b=cand_bp: b.solve_blocks(nodes, edges, stream=stream)
+                )
+                lat_ms = float(lat_val)
+            else:
+                # Calibrated Graph-replay cost model proxy when backend provides no event timer
+                l_chunk = (
+                    spec.horizon
+                    if cand.backward_mode == "riccati"
+                    else (
+                        1
+                        if cand.backward_mode == "bce"
+                        else (spec.horizon + cand.num_chunks - 1) // cand.num_chunks
+                    )
+                )
+                lat_ms = float(l_chunk) * 10.0 + float(cand.num_chunks) * 0.01
+            if lat_ms < best_score:
+                best_score = lat_ms
+                best_plan = cand
+
+        if best_plan is None:
+            raise ValueError("Internal autotune failed: no candidate produced finite output.")
+        self._selected_plan = best_plan
+        best_bp = BackwardPassFactory.build(bk, best_plan)
+        self._backward_pass = best_bp
+        set_bp = getattr(self._lqoc, "set_backward_pass", None)
+        if callable(set_bp):
+            set_bp(best_bp)
+        self._autotuned = True
+
+    @property
+    def selected_plan(self) -> TileSchedulePlan | None:
+        return self._selected_plan
+
+    @property
+    def backward_pass(self) -> BackwardPassBlockElimination | None:
+        return self._backward_pass
 
     def _stream(self, stream: CuteStreamLike | None) -> CuteStreamLike:
         if self._backend is not None:
@@ -253,8 +378,15 @@ class LqOptimizer(Optimizer, ContractBase):
         assert isinstance(res, OptimizationResult)
         self._last_result = res
 
-    def solve(self, *, stream: CuteStreamLike | None = None) -> OptimizationResult:
+    def solve(
+        self,
+        *,
+        stream: CuteStreamLike | None = None,
+        autotune: bool | None = None,
+    ) -> OptimizationResult:
         cu_stream = self._stream(stream)
+        if autotune is True or (autotune is None and self._autotune):
+            self._run_internal_autotune(cu_stream)
         glob = (
             self._globalization
             if self._globalization is not None

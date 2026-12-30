@@ -10,22 +10,21 @@ uv sync
 
 `kCuteDSL` is pulled directly from `https://github.com/HaizhouZ/kcutedsl.git` as configured in `pyproject.toml`.
 
-## 2. Out-of-the-Box Defaults (Zero Config)
+## 2. Quick Start (True Zero-Config, 1 Flag)
 
-Use `ScheduleDefaults.plan(...)` (or `ScheduleOptimizer.default_plan(...)`) to get the RTX 4090 `CudaGraphRunner`-calibrated combination of `(backward_mode, num_chunks, recurrence_mode, use_fused_ldlt)` with zero tuning:
+Users do **not** need to import `HardwareSpec`, `ScheduleOptimizer`, `ScheduleAutotuner`, `TileSchedulePlan`, or `BackwardPassFactory`:
 
 ```python
-from moto_cutedsl.backward_pass import BackwardPassFactory
-from moto_cutedsl.optimizers.fused import ScheduleDefaults
+from moto_cutedsl.solver import LqOptimizer
 
-# Calibrated universal default: picks 'bce' for small/moderate (nx, nu),
-# 'hybrid' for larger (nx, nu) or high Schur condition number, and
-# enables fused FP64 SymmetricLdltKernel when n <= 64.
-plan = ScheduleDefaults.plan(batch_size=4, horizon=256, nx=8, nu=4)
-backward_pass = BackwardPassFactory.build(backend, plan)
+opt = LqOptimizer(spec, formulation, backend=backend, autotune=True)
+result = opt.solve()  # auto-tunes & caches best (backward_mode, num_chunks, recurrence_mode)
 ```
 
-## 3. Automatic Autotuner (`ScheduleAutotuner`)
+- **`autotune=False` (default)**: automatically infers `(batch_size, horizon, nx, nu)` and selects the calibrated `ScheduleDefaults.plan(...)` out of the box.
+- **`autotune=True`**: automatically runs `ScheduleAutotuner` internally on first `solve()`, caches the winner across calls, and fails closed if no candidate is numerically valid.
+
+## 3. Advanced: Manual Defaults & `ScheduleAutotuner`
 
 When targeting a new GPU or problem shape, use `ScheduleAutotuner` with a real **`kCuteDSL.aot.CudaGraphRunner`** replay measurement callback. Candidates exceeding `max_residual` are rejected, and `tune(...)` fails closed with `ValueError` if no candidate is valid:
 

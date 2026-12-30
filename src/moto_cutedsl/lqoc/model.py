@@ -1300,6 +1300,10 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
     def constraint_handling(self) -> Any:
         return self._constraint_handling
 
+    def set_backward_pass(self, backward_pass: BackwardPassBlockElimination) -> None:
+        """Replace the active backward-pass elimination solver (used by ``LqOptimizer``)."""
+        self._backward_pass = backward_pass
+
     @property
     def reduced_nullspace_calls(self) -> int:
         eq_h = (
