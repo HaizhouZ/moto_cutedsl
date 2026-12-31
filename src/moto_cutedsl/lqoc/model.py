@@ -182,6 +182,7 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         self._barrier = (
             barrier_update if barrier_update is not None else BarrierUpdate.from_spec(spec)
         )
+        self._last_barrier_kkt_err: Any = None
         self._ftb = (
             fraction_to_boundary
             if fraction_to_boundary is not None
@@ -1107,6 +1108,32 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             directional_deriv=float(d_dir.mean().item()),
         )
 
+    def _compute_barrier_kkt_err(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        stat_list: list[tuple[Any, Any]],
+        mu: Any,
+    ) -> Any:
+        """Compute per-batch barrier KKT error ``E_mu`` on GPU without host syncs."""
+        err = mu.new_zeros((self._batch_size,))
+        for n, (gx, gu) in zip(nodes, stat_list, strict=True):
+            err = err.maximum(gx.abs().amax(dim=1))
+            if gu is not None:
+                err = err.maximum(gu.abs().amax(dim=1))
+            if n.r_init is not None:
+                err = err.maximum(n.r_init.abs().amax(dim=1))
+            if n.r_term is not None:
+                err = err.maximum(n.r_term.abs().amax(dim=1))
+            if int(n.c_ineq.shape[1]) > 0:
+                ineq_res = (n.c_ineq + n.s).abs().amax(dim=1)
+                compl_res = (n.s * n.z - mu.unsqueeze(-1)).abs().amax(dim=1)
+                err = err.maximum(ineq_res).maximum(compl_res)
+        for e in edges:
+            if int(e.res.shape[1]) > 0:
+                err = err.maximum(e.res.abs().amax(dim=1))
+        return err
+
     def _solve_block_step(
         self,
         *,
@@ -1129,6 +1156,8 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             wrap(y), wrap(lam), wrap(s), wrap(z), stream=cu_stream
         )
         stat_list = self._stationarity_per_node(nodes, edges, lam_init, lam_term)
+        if self._barrier.strategy == "monotone":
+            self._last_barrier_kkt_err = self._compute_barrier_kkt_err(nodes, edges, stat_list, mu)
 
         if mehrotra:
             rc_aff = [n.s * n.z for n in nodes]
@@ -1178,6 +1207,9 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         stream: CuteStreamLike,
     ) -> None:
         cu_stream = self._backend.current_stream(stream)
+        mu_prev = (
+            self._mu_f32.unwrap().double().clone() if self._barrier.strategy == "monotone" else None
+        )
         self._dy_f32.unwrap().copy_(_BackendOps.unwrap(step.dy).reshape(-1).float())
         self._dlam_f32.unwrap().copy_(_BackendOps.unwrap(step.dlam).reshape(-1).float())
         self._ds_f32.unwrap().copy_(_BackendOps.unwrap(step.ds).reshape(-1).float())
@@ -1207,6 +1239,18 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             self._ni,
             cu_stream,
         )
+        if mu_prev is not None:
+            if self._last_barrier_kkt_err is None:
+                raise ValueError(
+                    "BarrierUpdate(strategy='monotone') requires compute_step() "
+                    "to populate barrier_kkt_err before apply_step()"
+                )
+            mu_next = self._barrier.next_mu(
+                mu_prev,
+                self._gap_f32.unwrap().double(),
+                barrier_kkt_err=self._last_barrier_kkt_err,
+            )
+            self._mu_f32.unwrap().copy_(mu_next.float())
         self._gpu_launches += 1
 
     def is_converged(self, metrics: LqocEval) -> bool:
@@ -1286,6 +1330,12 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
         barrier_update: BarrierUpdate | None = None,
         fraction_to_boundary: FractionToBoundary | None = None,
     ) -> None:
+        resolved_bu = barrier_update
+        if resolved_bu is None and constraint_handling is not None:
+            in_h = getattr(constraint_handling, "inequality", None)
+            in_bu = getattr(in_h, "barrier_update", None)
+            if isinstance(in_bu, BarrierUpdate):
+                resolved_bu = in_bu
         super().__init__(
             spec,
             formulation,
@@ -1293,7 +1343,7 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
             require_implicit=require_implicit,
             kernel=kernel,
             backward_pass=backward_pass,
-            barrier_update=barrier_update,
+            barrier_update=resolved_bu,
             fraction_to_boundary=fraction_to_boundary,
         )
         self._constraint_handling = constraint_handling
@@ -1398,6 +1448,8 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
             wrap(y), wrap(lam), wrap(s), wrap(z), stream=cu_stream
         )
         stat_list = self._stationarity_per_node(nodes, edges, lam_init, lam_term)
+        if self._barrier.strategy == "monotone":
+            self._last_barrier_kkt_err = self._compute_barrier_kkt_err(nodes, edges, stat_list, mu)
 
         if mehrotra:
             rc_aff = [n.s * n.z for n in nodes]

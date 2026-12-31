@@ -65,6 +65,9 @@ cfg = SolverConfig(
   - `hessian="gauss_newton"`: omits second-order constraint curvature `λ^T ∇²c`.
   - `hessian="exact"`: includes exact Lagrangian curvature `λ^T ∇²c`.
 - Passing `hessian=None` inherits `config.default_hessian`. Invalid strings or negative tolerances/regularizations fail closed with `ValueError`.
+- **Orthogonal IPM options** on `ConstraintHandlingSpec`:
+  - `mehrotra=True | False` works orthogonally on **every** IPM preset (`nullspace_ipm(mehrotra=True)`, `implicit_pdipm(mehrotra=False)`, `piqp(mehrotra=True)`, `pmm(mehrotra=True)`). When enabled, Mehrotra predictor-corrector reuses the predictor factorization with **`0` corrector refactorizations**.
+  - `barrier_strategy="adaptive" | "monotone"` selects between the default adaptive shrink (`max(mu_min, min(mu_shrink * mu, barrier_factor * comp_gap))`) and the classic IPOPT / Fiacco–McCormick **monotone** barrier update (hold `mu` while `E_mu > kappa_eps * mu`, otherwise shrink via `max(mu_min, min(kappa_mu * mu, mu ** theta_mu))`, evaluated branchlessly on GPU).
 
 ## 4. Direct CasADi Compatibility (Zero `.sx()`!)
 

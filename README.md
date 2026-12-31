@@ -54,6 +54,7 @@ For lower-level optimal control graph construction, `OCPBuilder` remains fully s
 ## Documentation
 
 - User Manual: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- Benchmarks & Reproduction CLI: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 - API Reference: [docs/API.md](docs/API.md)
 - Architecture & Auto-Generated Module Graph: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Scheduling, Cross-Hardware Dispatch & Autotuning: [docs/SCHEDULING_DESIGN.md](docs/SCHEDULING_DESIGN.md)
