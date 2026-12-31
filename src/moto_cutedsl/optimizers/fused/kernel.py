@@ -2698,7 +2698,7 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
         if n > 48:
             raise ValueError(f"FlatBcrSchurKernel requires n <= 48 (SMEM limit), got {n}")
         return LaunchConfig(
-            grid=(n, 1, 1), block=(128, 1, 1), smem_bytes=(3 * 48 * 48 + 3 * 48) * 4
+            grid=(n, 1, 1), block=(256, 1, 1), smem_bytes=(4 * 48 * 48 + 3 * 48) * 4
         )
 
     @cute.jit
@@ -2750,7 +2750,7 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
             stride,
             n_odd,
             n,
-        ).launch(grid=(batch_size * n_odd, 1, 1), block=(128, 1, 1), stream=stream)
+        ).launch(grid=(batch_size * n_odd, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -2785,6 +2785,7 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
         s_mat = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
         s_l = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
         s_u = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
+        s_invd = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
         s_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
         s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
         s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
@@ -2806,7 +2807,8 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
         half = cutlass.Float32(0.5)
         zero = cutlass.Float32(0.0)
 
-        # 1. Load D[odd], L[odd], U[odd], r[odd] directly from flat L2 buffer
+        # 1. Load D[odd], L[odd], U[odd], r[odd] + init identity s_invd in SMEM
+        one = cutlass.Float32(1.0)
         idx = cutlass.Int32(tidx)
         while idx < nn:
             r = idx // n
@@ -2816,6 +2818,7 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
             s_mat[idx] = half * (v_rc + v_cr)
             s_l[idx] = cutlass.Float32(l_flat.load(odd_mat + idx))
             s_u[idx] = cutlass.Float32(u_flat.load(odd_mat + idx))
+            s_invd[idx] = one if r == c else zero
             idx = idx + bdim
         idx_r = cutlass.Int32(tidx)
         while idx_r < n:
@@ -2853,10 +2856,11 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
             k = k + cutlass.Int32(1)
         cute.arch.sync_threads()
 
-        # 3. 1-wave parallel SMEM solve for all (2*n + 1) columns
+        # 3. 1-wave parallel SMEM solve for all (3*n + 1) cols: inv_l, inv_u, inv_d, sol
         col = cutlass.Int32(tidx)
         two_n = cutlass.Int32(2) * n
-        total_cols = two_n + cutlass.Int32(1)
+        three_n = cutlass.Int32(3) * n
+        total_cols = three_n + cutlass.Int32(1)
         while col < total_cols:
             if col < n:
                 c_l = col
@@ -2906,6 +2910,30 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
                         j_b = j_b + cutlass.Int32(1)
                     s_u[i_b * n + c_u] = acc_b
                     i_b = i_b - cutlass.Int32(1)
+            elif col < three_n:
+                c_i = col - two_n
+                i = cutlass.Int32(1)
+                while i < n:
+                    acc = s_invd[i * n + c_i]
+                    j = cutlass.Int32(0)
+                    while j < i:
+                        acc = acc - s_mat[i * n + j] * s_invd[j * n + c_i]
+                        j = j + cutlass.Int32(1)
+                    s_invd[i * n + c_i] = acc
+                    i = i + cutlass.Int32(1)
+                i_d = cutlass.Int32(0)
+                while i_d < n:
+                    s_invd[i_d * n + c_i] = s_invd[i_d * n + c_i] / s_d[i_d]
+                    i_d = i_d + cutlass.Int32(1)
+                i_b = n - cutlass.Int32(2)
+                while i_b >= 0:
+                    acc_b = s_invd[i_b * n + c_i]
+                    j_b = i_b + cutlass.Int32(1)
+                    while j_b < n:
+                        acc_b = acc_b - s_mat[j_b * n + i_b] * s_invd[j_b * n + c_i]
+                        j_b = j_b + cutlass.Int32(1)
+                    s_invd[i_b * n + c_i] = acc_b
+                    i_b = i_b - cutlass.Int32(1)
             else:
                 i = cutlass.Int32(1)
                 while i < n:
@@ -2932,12 +2960,12 @@ class FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
             col = col + bdim
         cute.arch.sync_threads()
 
-        # 4. Write inv_l, inv_u, sol + saved LDL^T & coupling factors into disjoint slot `odd_i`
+        # 4. Write inv_l, inv_u, inv_d (reusing ldlt_l_flat slot!), sol + coupling factors
         idx_w = cutlass.Int32(tidx)
         while idx_w < nn:
             inv_l_flat.store(s_l[idx_w], odd_mat + idx_w)
             inv_u_flat.store(s_u[idx_w], odd_mat + idx_w)
-            ldlt_l_flat.store(s_mat[idx_w], odd_mat + idx_w)
+            ldlt_l_flat.store(s_invd[idx_w], odd_mat + idx_w)
             u_prev_saved.store(cutlass.Float32(u_flat.load(prev_mat + idx_w)), odd_mat + idx_w)
             l_next_saved.store(
                 cutlass.Float32(l_flat.load(next_mat + idx_w)) if has_next else zero,
@@ -3253,7 +3281,7 @@ class FlatBcrRhsFwdKernel(CuteKernel[FusedPipelineSpec]):
     def launch_config(self, n: int) -> LaunchConfig:
         if n <= 0 or n > 48:
             raise ValueError(f"FlatBcrRhsFwdKernel requires 1 <= n <= 48, got {n}")
-        return LaunchConfig(grid=(n, 1, 1), block=(64, 1, 1), smem_bytes=(48 * 48 + 2 * 48) * 4)
+        return LaunchConfig(grid=(n, 1, 1), block=(64, 1, 1), smem_bytes=(2 * 48) * 4)
 
     @cute.jit
     def launch(
@@ -3319,67 +3347,48 @@ class FlatBcrRhsFwdKernel(CuteKernel[FusedPipelineSpec]):
         c_vec = bidx * n
         zero = cutlass.Float32(0.0)
 
-        # Static SMEM: (48*48 + 2*48)*4B = 9.6 KB
+        # Pure parallel matvec using saved inv_d in ldlt_l_flat (zero tidx==0 serial solve!)
+        _ = ldlt_d_flat
         smem = cutlass.utils.SmemAllocator()
-        s_l = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
-        s_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
         s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
+        s_sol = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
 
-        idx = cutlass.Int32(tidx)
-        while idx < nn:
-            s_l[idx] = cutlass.Float32(ldlt_l_flat.load(odd_mat + idx))
-            idx = idx + bdim
         idx_r = cutlass.Int32(tidx)
         while idx_r < n:
-            s_d[idx_r] = cutlass.Float32(ldlt_d_flat.load(odd_vec + idx_r))
             s_r[idx_r] = cutlass.Float32(r_flat.load(odd_vec + idx_r))
             idx_r = idx_r + bdim
         cute.arch.sync_threads()
 
-        # Single-RHS triangular solve in hot SMEM (zero LDL^T factorization!)
-        if tidx == 0:
-            i_f = cutlass.Int32(1)
-            while i_f < n:
-                acc_f = s_r[i_f]
-                j_f = cutlass.Int32(0)
-                while j_f < i_f:
-                    acc_f = acc_f - s_l[i_f * n + j_f] * s_r[j_f]
-                    j_f = j_f + cutlass.Int32(1)
-                s_r[i_f] = acc_f
-                i_f = i_f + cutlass.Int32(1)
-            i_d = cutlass.Int32(0)
-            while i_d < n:
-                s_r[i_d] = s_r[i_d] / s_d[i_d]
-                i_d = i_d + cutlass.Int32(1)
-            i_b = n - cutlass.Int32(2)
-            while i_b >= 0:
-                acc_b = s_r[i_b]
-                j_b = i_b + cutlass.Int32(1)
-                while j_b < n:
-                    acc_b = acc_b - s_l[j_b * n + i_b] * s_r[j_b]
-                    j_b = j_b + cutlass.Int32(1)
-                s_r[i_b] = acc_b
-                i_b = i_b - cutlass.Int32(1)
-        cute.arch.sync_threads()
-
-        # Parallel mat-vec contributions + store sol_o
+        # Parallel sol_o = inv_d @ r_o
         row = cutlass.Int32(tidx)
         while row < n:
-            sol_flat.store(s_r[row], odd_vec + row)
-            acc_rp = zero
-            acc_rn = zero
+            acc_s = zero
+            row_base = odd_mat + row * n
             kk = cutlass.Int32(0)
             while kk < n:
-                rv = s_r[kk]
-                acc_rp = acc_rp + cutlass.Float32(u_prev_saved.load(odd_mat + row * n + kk)) * rv
-                if has_next:
-                    acc_rn = (
-                        acc_rn + cutlass.Float32(l_next_saved.load(odd_mat + row * n + kk)) * rv
-                    )
+                acc_s = acc_s + cutlass.Float32(ldlt_l_flat.load(row_base + kk)) * s_r[kk]
                 kk = kk + cutlass.Int32(1)
-            r_prev.store(acc_rp, c_vec + row)
-            r_next.store(acc_rn, c_vec + row)
+            s_sol[row] = acc_s
+            sol_flat.store(acc_s, odd_vec + row)
             row = row + bdim
+        cute.arch.sync_threads()
+
+        # Parallel mat-vec contributions: r_prev = u_prev @ sol_o, r_next = l_next @ sol_o
+        row2 = cutlass.Int32(tidx)
+        while row2 < n:
+            acc_rp = zero
+            acc_rn = zero
+            row_base2 = odd_mat + row2 * n
+            kk2 = cutlass.Int32(0)
+            while kk2 < n:
+                rv = s_sol[kk2]
+                acc_rp = acc_rp + cutlass.Float32(u_prev_saved.load(row_base2 + kk2)) * rv
+                if has_next:
+                    acc_rn = acc_rn + cutlass.Float32(l_next_saved.load(row_base2 + kk2)) * rv
+                kk2 = kk2 + cutlass.Int32(1)
+            r_prev.store(acc_rp, c_vec + row2)
+            r_next.store(acc_rn, c_vec + row2)
+            row2 = row2 + bdim
 
 
 @aot_kernel("flat_bcr_rhs_merge_f32")

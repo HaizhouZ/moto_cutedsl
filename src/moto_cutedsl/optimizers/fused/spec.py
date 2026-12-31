@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from kCuteDSL.contracts import ContractBase, invariant
@@ -1591,11 +1592,532 @@ class StructuredBlockOps(ContractBase):
         return backend.solve(a, b)
 
 
+UINT32_MAX: int = 0xFFFF_FFFF
+
+CANONICAL_OP_KINDS: frozenset[str] = frozenset(
+    {
+        "rnea_stage_level",
+        "condense_schur",
+        "flat_bcr_schur",
+        "flat_bcr_merge",
+        "flat_bcr_rhs_fwd",
+        "flat_bcr_rhs_merge",
+        "flat_bcr_backsub",
+        "bucketed_recovery",
+        "blocked_ldlt",
+        "single_ldlt",
+    }
+)
+
+
+@dataclass(frozen=True)
+class TaskNode(ContractBase):
+    """Single scheduled micro-kernel node in an AMK-style task DAG."""
+
+    task_id: int
+    op_kind: str
+    sm_id: int
+    deps: tuple[int, ...] = ()
+    read_buffers: tuple[str, ...] = ()
+    write_buffers: tuple[str, ...] = ()
+    payload: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CounterAssignment(ContractBase):
+    """Monotonic ``uint32`` SM-queue signal/wait counter assignment for one task."""
+
+    task_id: int
+    sm_id: int
+    signal_counter: int
+    wait_counters: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskSchedule(ContractBase):
+    """Static task schedule with topological execution order and SM-queue counters."""
+
+    tasks: tuple[TaskNode, ...]
+    num_sms: int
+    execution_order: tuple[int, ...] = ()
+    assignments: tuple[CounterAssignment, ...] = ()
+
+    @classmethod
+    def from_dag(
+        cls, tasks: tuple[TaskNode, ...] | list[TaskNode], *, num_sms: int
+    ) -> TaskSchedule:
+        """Build a topological :class:`TaskSchedule` with monotonic ``uint32`` counters.
+
+        Fail-closed: raises :class:`ValueError` if ``num_sms <= 0`` or the graph has a cycle.
+        """
+        if num_sms <= 0:
+            raise ValueError(f"num_sms must be positive, got {num_sms}")
+        task_tuple = tuple(tasks)
+        by_id: dict[int, TaskNode] = {}
+        for t in task_tuple:
+            if t.task_id in by_id:
+                raise ValueError(f"Duplicate task_id {t.task_id} in TaskSchedule")
+            by_id[t.task_id] = t
+
+        in_deg: dict[int, int] = dict.fromkeys(by_id, 0)
+        adj: dict[int, list[int]] = {t.task_id: [] for t in task_tuple}
+        for t in task_tuple:
+            for dep in t.deps:
+                if dep not in by_id:
+                    raise ValueError(f"Task {t.task_id} references unknown dep {dep}")
+                adj[dep].append(t.task_id)
+                in_deg[t.task_id] += 1
+
+        q: deque[int] = deque(sorted(tid for tid, deg in in_deg.items() if deg == 0))
+        order: list[int] = []
+        while q:
+            cur = q.popleft()
+            order.append(cur)
+            for nxt in sorted(adj[cur]):
+                in_deg[nxt] -= 1
+                if in_deg[nxt] == 0:
+                    q.append(nxt)
+
+        if len(order) != len(task_tuple):
+            raise ValueError(
+                f"Cyclic dependency / deadlock detected in TaskSchedule: "
+                f"scheduled {len(order)}/{len(task_tuple)} tasks."
+            )
+
+        sm_counters: dict[int, int] = {}
+        task_signal: dict[int, tuple[int, int]] = {}
+        assignments: list[CounterAssignment] = []
+        for tid in order:
+            node = by_id[tid]
+            next_val = sm_counters.get(node.sm_id, 0) + 1
+            if next_val > UINT32_MAX:
+                raise ValueError(f"SM {node.sm_id} counter overflowed uint32")
+            sm_counters[node.sm_id] = next_val
+            waits = tuple(
+                sorted({task_signal[d] for d in node.deps if task_signal[d][0] != node.sm_id})
+            )
+            task_signal[tid] = (node.sm_id, next_val)
+            assignments.append(
+                CounterAssignment(
+                    task_id=tid,
+                    sm_id=node.sm_id,
+                    signal_counter=next_val,
+                    wait_counters=waits,
+                )
+            )
+
+        return cls(
+            tasks=task_tuple,
+            num_sms=num_sms,
+            execution_order=tuple(order),
+            assignments=tuple(assignments),
+        )
+
+    @staticmethod
+    def build_bcr_solve(
+        *,
+        num_blocks: int,
+        num_sms: int = 128,
+        include_ir: bool = True,
+        include_rnea: bool = False,
+        include_condense: bool = False,
+        include_recovery: bool = False,
+        root_op: str = "single_ldlt",
+    ) -> TaskSchedule:
+        """Build a deadlock-free, race-free AMK :class:`TaskSchedule` for flat BCR + IR."""
+        if num_blocks <= 0:
+            raise ValueError(f"num_blocks must be positive, got {num_blocks}")
+        if root_op not in ("single_ldlt", "blocked_ldlt"):
+            raise ValueError(f"root_op must be 'single_ldlt' or 'blocked_ldlt', got {root_op!r}")
+
+        tasks: list[TaskNode] = []
+        tid = 0
+        prev: tuple[int, ...] = ()
+
+        if include_rnea:
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind="rnea_stage_level",
+                    sm_id=0 % num_sms,
+                    deps=prev,
+                    read_buffers=("traj_in",),
+                    write_buffers=("kkt_blocks",),
+                )
+            )
+            prev = (tid,)
+            tid += 1
+
+        if include_condense:
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind="condense_schur",
+                    sm_id=1 % num_sms,
+                    deps=prev,
+                    read_buffers=("kkt_blocks",),
+                    write_buffers=("bcr_d", "bcr_l", "bcr_u", "bcr_r", "hinv_cache"),
+                )
+            )
+            prev = (tid,)
+            tid += 1
+
+        levels: list[tuple[int, int, int]] = []
+        stride = 1
+        cur = num_blocks
+        lvl_idx = 0
+        while cur > 1:
+            n_odd = cur // 2
+            n_even = (cur + 1) // 2
+            levels.append((stride, n_odd, n_even))
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind="flat_bcr_schur",
+                    sm_id=lvl_idx % num_sms,
+                    deps=prev,
+                    read_buffers=("bcr_d", "bcr_l", "bcr_u", "bcr_r"),
+                    write_buffers=("bcr_contrib", "bcr_factors", "bcr_sol"),
+                    payload={"stride": stride, "n_odd": n_odd, "n_even": n_even, "level": lvl_idx},
+                )
+            )
+            s_tid = tid
+            tid += 1
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind="flat_bcr_merge",
+                    sm_id=(lvl_idx + 1) % num_sms,
+                    deps=(s_tid,),
+                    read_buffers=("bcr_contrib",),
+                    write_buffers=("bcr_d", "bcr_l", "bcr_u", "bcr_r"),
+                    payload={"stride": stride, "n_odd": n_odd, "n_even": n_even, "level": lvl_idx},
+                )
+            )
+            prev = (tid,)
+            tid += 1
+            stride *= 2
+            cur = n_even
+            lvl_idx += 1
+
+        tasks.append(
+            TaskNode(
+                task_id=tid,
+                op_kind=root_op,
+                sm_id=0,
+                deps=prev,
+                read_buffers=("bcr_d", "bcr_r"),
+                write_buffers=("bcr_x",),
+                payload={"pass": 1},
+            )
+        )
+        prev = (tid,)
+        tid += 1
+
+        for rev_idx, (st, n_odd, n_even) in enumerate(reversed(levels)):
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind="flat_bcr_backsub",
+                    sm_id=rev_idx % num_sms,
+                    deps=prev,
+                    read_buffers=("bcr_factors", "bcr_sol", "bcr_x"),
+                    write_buffers=("bcr_x",),
+                    payload={"stride": st, "n_odd": n_odd, "n_even": n_even, "pass": 1},
+                )
+            )
+            prev = (tid,)
+            tid += 1
+
+        if include_ir:
+            for lvl_idx, (st, n_odd, n_even) in enumerate(levels):
+                tasks.append(
+                    TaskNode(
+                        task_id=tid,
+                        op_kind="flat_bcr_rhs_fwd",
+                        sm_id=lvl_idx % num_sms,
+                        deps=prev,
+                        read_buffers=("bcr_factors", "bcr_r_ir"),
+                        write_buffers=("bcr_r_contrib", "bcr_sol_ir"),
+                        payload={"stride": st, "n_odd": n_odd, "n_even": n_even, "level": lvl_idx},
+                    )
+                )
+                rf_tid = tid
+                tid += 1
+                tasks.append(
+                    TaskNode(
+                        task_id=tid,
+                        op_kind="flat_bcr_rhs_merge",
+                        sm_id=(lvl_idx + 1) % num_sms,
+                        deps=(rf_tid,),
+                        read_buffers=("bcr_r_contrib",),
+                        write_buffers=("bcr_r_ir",),
+                        payload={"stride": st, "n_odd": n_odd, "n_even": n_even, "level": lvl_idx},
+                    )
+                )
+                prev = (tid,)
+                tid += 1
+
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind=root_op,
+                    sm_id=0,
+                    deps=prev,
+                    read_buffers=("bcr_d", "bcr_r_ir"),
+                    write_buffers=("bcr_dx_ir",),
+                    payload={"pass": 2},
+                )
+            )
+            prev = (tid,)
+            tid += 1
+
+            for rev_idx, (st, n_odd, n_even) in enumerate(reversed(levels)):
+                tasks.append(
+                    TaskNode(
+                        task_id=tid,
+                        op_kind="flat_bcr_backsub",
+                        sm_id=rev_idx % num_sms,
+                        deps=prev,
+                        read_buffers=("bcr_factors", "bcr_sol_ir", "bcr_dx_ir"),
+                        write_buffers=("bcr_dx_ir",),
+                        payload={"stride": st, "n_odd": n_odd, "n_even": n_even, "pass": 2},
+                    )
+                )
+                prev = (tid,)
+                tid += 1
+
+        if include_recovery:
+            tasks.append(
+                TaskNode(
+                    task_id=tid,
+                    op_kind="bucketed_recovery",
+                    sm_id=0,
+                    deps=prev,
+                    read_buffers=("hinv_cache", "bcr_x") + (("bcr_dx_ir",) if include_ir else ()),
+                    write_buffers=("primal_step",),
+                )
+            )
+
+        return TaskSchedule.from_dag(tasks, num_sms=num_sms)
+
+
+class StaticScheduleValidator(ContractBase):
+    """Fail-closed static verifier certifying deadlock-freedom and race-freedom."""
+
+    @staticmethod
+    def validate(
+        schedule: TaskSchedule,
+        *,
+        allowed_ops: frozenset[str] = CANONICAL_OP_KINDS,
+    ) -> None:
+        """Certify ``schedule`` is acyclic, counter-monotonic, and race-free."""
+        if schedule.num_sms <= 0:
+            raise ValueError(f"Invalid num_sms={schedule.num_sms}; expected >= 1")
+        if not schedule.tasks:
+            raise ValueError("TaskSchedule must contain at least one task")
+
+        by_id: dict[int, TaskNode] = {}
+        for node in schedule.tasks:
+            if node.task_id in by_id:
+                raise ValueError(f"Duplicate task_id {node.task_id}")
+            if node.op_kind not in allowed_ops:
+                raise ValueError(
+                    f"Task {node.task_id} uses unknown op_kind {node.op_kind!r}; "
+                    f"allowed={sorted(allowed_ops)}"
+                )
+            if node.sm_id < 0 or node.sm_id >= schedule.num_sms:
+                raise ValueError(
+                    f"Task {node.task_id} has out-of-range sm_id={node.sm_id} "
+                    f"for num_sms={schedule.num_sms}"
+                )
+            by_id[node.task_id] = node
+
+        adj: dict[int, list[int]] = {tid: [] for tid in by_id}
+        in_deg: dict[int, int] = dict.fromkeys(by_id, 0)
+        for tid, node in by_id.items():
+            for dep in node.deps:
+                if dep not in by_id:
+                    raise ValueError(f"Task {tid} depends on unknown task {dep}")
+                if dep == tid:
+                    raise ValueError(f"Self-loop deadlock on task {tid}")
+                adj[dep].append(tid)
+                in_deg[tid] += 1
+
+        q: deque[int] = deque(tid for tid, deg in in_deg.items() if deg == 0)
+        topo: list[int] = []
+        while q:
+            u = q.popleft()
+            topo.append(u)
+            for v in adj[u]:
+                in_deg[v] -= 1
+                if in_deg[v] == 0:
+                    q.append(v)
+        if len(topo) != len(by_id):
+            raise ValueError(
+                f"Cyclic deadlock detected: only {len(topo)}/{len(by_id)} tasks are schedulable"
+            )
+
+        exec_order = schedule.execution_order or tuple(topo)
+        if len(exec_order) != len(by_id) or set(exec_order) != set(by_id):
+            raise ValueError("execution_order must be a permutation of all task_ids")
+        pos_of: dict[int, int] = {tid: idx for idx, tid in enumerate(exec_order)}
+        for tid in exec_order:
+            for dep in by_id[tid].deps:
+                if pos_of[dep] >= pos_of[tid]:
+                    raise ValueError(f"Order violation: task {tid} runs before dependency {dep}")
+
+        if schedule.assignments:
+            assign_by_id = {a.task_id: a for a in schedule.assignments}
+            if len(assign_by_id) != len(by_id) or set(assign_by_id) != set(by_id):
+                raise ValueError("assignments must cover every task_id exactly once")
+            signaled: dict[int, int] = {}
+            for tid in exec_order:
+                a = assign_by_id[tid]
+                node = by_id[tid]
+                if a.sm_id != node.sm_id:
+                    raise ValueError(
+                        f"Counter assignment sm_id mismatch on task {tid}: "
+                        f"{a.sm_id} != {node.sm_id}"
+                    )
+                for wait_sm, req_val in a.wait_counters:
+                    if req_val <= 0 or req_val > UINT32_MAX:
+                        raise ValueError(f"Task {tid} wait counter out of uint32 range: {req_val}")
+                    if signaled.get(wait_sm, 0) < req_val:
+                        raise ValueError(
+                            f"Deadlock risk: task {tid} waits on SM {wait_sm} >= {req_val}, "
+                            f"but only {signaled.get(wait_sm, 0)} has been signaled"
+                        )
+                prev_sig = signaled.get(a.sm_id, 0)
+                if a.signal_counter <= prev_sig or a.signal_counter > UINT32_MAX:
+                    raise ValueError(
+                        f"Non-monotonic uint32 signal counter on SM {a.sm_id} for task {tid}: "
+                        f"{a.signal_counter} (prev={prev_sig})"
+                    )
+                signaled[a.sm_id] = a.signal_counter
+
+        ancestors: dict[int, set[int]] = {}
+        for tid in topo:
+            anc: set[int] = set()
+            for dep in by_id[tid].deps:
+                anc.add(dep)
+                anc.update(ancestors[dep])
+            ancestors[tid] = anc
+
+        tids = list(exec_order)
+        for i, u_id in enumerate(tids):
+            u = by_id[u_id]
+            u_w = set(u.write_buffers)
+            u_r = set(u.read_buffers)
+            u_anc = ancestors[u_id]
+            for v_id in tids[i + 1 :]:
+                v = by_id[v_id]
+                if u_id in ancestors[v_id] or v_id in u_anc:
+                    continue
+                v_w = set(v.write_buffers)
+                v_r = set(v.read_buffers)
+                ww = u_w & v_w
+                if ww:
+                    raise ValueError(
+                        f"Write-write data race between unordered tasks {u_id} ({u.op_kind}) "
+                        f"and {v_id} ({v.op_kind}) on buffers {sorted(ww)}"
+                    )
+                rw = (u_w & v_r) | (v_w & u_r)
+                if rw:
+                    raise ValueError(
+                        f"Read-write data race between unordered tasks {u_id} ({u.op_kind}) "
+                        f"and {v_id} ({v.op_kind}) on buffers {sorted(rw)}"
+                    )
+
+
+class MicroKernelABI(ContractBase):
+    """Unified Layer-1 micro-kernel registry (zero ad-hoc callback soup)."""
+
+    def __init__(self, *, allowed_ops: frozenset[str] = CANONICAL_OP_KINDS) -> None:
+        self._allowed_ops = allowed_ops
+        self._handlers: dict[str, Callable[[TaskNode, dict[str, Any]], Any]] = {}
+        self._descriptions: dict[str, str] = {}
+
+    def register(
+        self,
+        op_kind: str,
+        handler: Callable[[TaskNode, dict[str, Any]], Any],
+        *,
+        description: str = "",
+    ) -> None:
+        """Register a verified micro-kernel handler under ``op_kind``."""
+        if op_kind not in self._allowed_ops:
+            raise ValueError(
+                f"Cannot register unknown op_kind {op_kind!r}; allowed={sorted(self._allowed_ops)}"
+            )
+        if not callable(handler):
+            raise ValueError(f"Handler for {op_kind!r} must be callable")
+        self._handlers[op_kind] = handler
+        self._descriptions[op_kind] = description
+
+    def has(self, op_kind: str) -> bool:
+        return op_kind in self._handlers
+
+    def registered_ops(self) -> frozenset[str]:
+        return frozenset(self._handlers.keys())
+
+    def verify_schedule_coverage(self, schedule: TaskSchedule) -> None:
+        """Fail closed if any task in ``schedule`` lacks a registered handler."""
+        missing = sorted({t.op_kind for t in schedule.tasks if t.op_kind not in self._handlers})
+        if missing:
+            raise ValueError(f"MicroKernelABI missing required handler(s) for schedule: {missing}")
+
+    def dispatch(self, task: TaskNode, state: dict[str, Any]) -> Any:
+        """Invoke the registered handler for ``task`` (fail closed if missing)."""
+        handler = self._handlers.get(task.op_kind)
+        if handler is None:
+            raise ValueError(f"No micro-kernel registered for op_kind {task.op_kind!r}")
+        return handler(task, state)
+
+
+class MegakernelRunner(ContractBase):
+    """Layer-0 static-schedule dispatcher backed by ``kCuteDSL.aot.CudaGraphRunner``."""
+
+    dispatch_mode: str = "cuda_graph_dispatched"
+
+    def __init__(self, schedule: TaskSchedule, abi: MicroKernelABI) -> None:
+        StaticScheduleValidator.validate(schedule)
+        abi.verify_schedule_coverage(schedule)
+        self._schedule = schedule
+        self._abi = abi
+        self._by_id: dict[int, TaskNode] = {t.task_id: t for t in schedule.tasks}
+
+    @property
+    def schedule(self) -> TaskSchedule:
+        return self._schedule
+
+    @property
+    def abi(self) -> MicroKernelABI:
+        return self._abi
+
+    def run_once(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Execute all tasks strictly in validated topological order."""
+        for tid in self._schedule.execution_order:
+            self._abi.dispatch(self._by_id[tid], state)
+        return state
+
+    def capture(self, graph_runner: Any, state: dict[str, Any]) -> None:
+        """Capture :meth:`run_once` into a ``kCuteDSL.aot.CudaGraphRunner``."""
+        graph_runner.capture(lambda _stream: self.run_once(state))
+
+
 __all__ = [
+    "CANONICAL_OP_KINDS",
+    "CounterAssignment",
     "FusedPipelineSpec",
     "FusedSolveAdapter",
     "HardwareSpec",
+    "MegakernelRunner",
+    "MicroKernelABI",
     "ScheduleOptimizer",
+    "StaticScheduleValidator",
     "StructuredBlockOps",
+    "TaskNode",
+    "TaskSchedule",
     "TileSchedulePlan",
 ]
