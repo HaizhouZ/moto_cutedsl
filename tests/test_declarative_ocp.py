@@ -23,6 +23,8 @@ from moto_cutedsl.symbolic import (
     SymbolicOcpBuilder,
 )
 
+pytestmark = pytest.mark.xdist_group("gpu_serial")
+
 
 class _AnalyticDoubleIntegratorDyn(DynamicsFunc, ContractBase):
     """Minimal non-symbolic dynamics func with no manual dim constructor args."""

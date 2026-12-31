@@ -15,6 +15,8 @@ from moto_cutedsl.backward_pass import (
 from moto_cutedsl.model import EdgeBlock, NodeBlock
 from moto_cutedsl.optimizers.fused import HardwareSpec, ScheduleOptimizer
 
+pytestmark = pytest.mark.xdist_group("gpu_serial")
+
 
 def _build_chain(
     *, batch: int, horizon: int, nx: int, nu: int, device: torch.device
@@ -197,6 +199,8 @@ def test_vectorized_bce_and_hybrid_p_sweep_rtx4090() -> None:
                     sol_ns, _, _, _ = s.solve_blocks(ns, es)
                     ob.copy_(torch.cat([dx for dx, _ in sol_ns], dim=-1))
 
+            # Ensure default-stream warmup/allocations complete before capturing on t_stream.
+            torch.cuda.synchronize(device)
             with CudaGraphRunner(c_stream, warmup_iters=2) as runner:
                 runner.capture(_launch)
                 # Warmup replay

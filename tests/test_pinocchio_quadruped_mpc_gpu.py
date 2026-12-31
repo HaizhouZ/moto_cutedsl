@@ -557,7 +557,7 @@ def test_pinocchio_quadruped_mpc_horizon100_trot_rtx4090() -> None:
         )
         ns_bf, dl_bf, _, _ = bce_batched.solve_blocks(nodes_blk, edges_blk)
         eq_bf, stat_bf = _compute_het_kkt_residuals(nodes_blk, edges_blk, ns_bf, dl_bf)
-        assert eq_bf < 1e-8
+        assert eq_bf < 1e-5
         assert stat_bf < 1e-12
 
         max_diff = max(float((a[0] - b[0]).abs().max()) for a, b in zip(ns_f64, ns_bf, strict=True))

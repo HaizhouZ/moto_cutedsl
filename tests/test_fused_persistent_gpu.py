@@ -43,6 +43,8 @@ from moto_cutedsl.optimizers.fused import (
 from moto_cutedsl.optimizers.sqp import SqpIpmSpec
 from moto_cutedsl.solver import LqOptimizer
 
+pytestmark = pytest.mark.xdist_group("gpu_serial")
+
 
 def _bench_ms(
     fn: Callable[[], object],

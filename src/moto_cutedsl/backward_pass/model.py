@@ -271,6 +271,68 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     _flat_bcr_rhs_runner: Any = None
     _fused_condense_schur: Any = None
     _fused_recovery: Any = None
+    _batched_gemm_f32: Any = None
+    _flat_bucket_scatter: Any = None
+    _flat_bucket_gather: Any = None
+    _flat_bucket_scatter_f32: Any = None
+    _flat_bucket_gather_f32: Any = None
+    _block_thomas_runner: Any = None
+    _smem_ldlt_multi_rhs_runner: Any = None
+    _smem_bucket_ldlt_runner: Any = None
+    _fused_schur_scatter_runner: Any = None
+
+    @classmethod
+    def set_fused_schur_scatter_runner(cls, fn: Any) -> None:
+        """Register fused Tensor Core ``FusedSchurScatterF32Kernel`` runner (or ``None``)."""
+        cls._fused_schur_scatter_runner = fn
+
+    @classmethod
+    def set_smem_bucket_ldlt_runner(cls, fn: Any) -> None:
+        """Register zero-intermediate ``SmemBucketLdltF32Kernel`` runner (or ``None``)."""
+        cls._smem_bucket_ldlt_runner = fn
+
+    @classmethod
+    def set_flat_bucket_scatter_f32_runner(cls, fn: Any) -> None:
+        """Register native CuTe DSL ``FlatBucketScatterF32Kernel`` runner (or ``None``)."""
+        cls._flat_bucket_scatter_f32 = fn
+
+    @classmethod
+    def set_flat_bucket_gather_f32_runner(cls, fn: Any) -> None:
+        """Register native CuTe DSL ``FlatBucketGatherF32Kernel`` runner (or ``None``)."""
+        cls._flat_bucket_gather_f32 = fn
+
+    @classmethod
+    def set_smem_ldlt_multi_rhs_runner(cls, fn: Any) -> None:
+        """Register single-launch SMEM ``SmemLdltMultiRhsF32Kernel`` runner (or ``None``)."""
+        cls._smem_ldlt_multi_rhs_runner = fn
+
+    @classmethod
+    def set_block_thomas_runner(cls, fn: Any) -> None:
+        """Register single-launch SMEM ``BlockThomasF32Kernel`` runner (or ``None``)."""
+        cls._block_thomas_runner = fn
+
+    @classmethod
+    def set_flat_bucket_scatter_runner(cls, fn: Any) -> None:
+        """Register native CuTe DSL ``FlatBucketScatterKernel`` runner (or ``None``)."""
+        cls._flat_bucket_scatter = fn
+
+    @classmethod
+    def set_flat_bucket_gather_runner(cls, fn: Any) -> None:
+        """Register native CuTe DSL ``FlatBucketGatherKernel`` runner (or ``None``)."""
+        cls._flat_bucket_gather = fn
+
+    @classmethod
+    def set_batched_gemm_f32_runner(cls, fn: Any) -> None:
+        """Register native CuTe DSL ``BatchedGemmF32Kernel`` runner (or ``None``)."""
+        cls._batched_gemm_f32 = fn
+
+    def _bmm_f32(self, a: Any, b: Any, wrap: Any, *, negate: bool = False) -> Any:
+        """Dispatch FP32 batched GEMM to registered CuTe DSL kernel (zero PyTorch bmm nodes)."""
+        runner = BlockCyclicElimination._batched_gemm_f32
+        if runner is not None:
+            return runner(a, b, negate=negate)
+        out = _BpOps.unwrap(self._backend.bmm(wrap(a), wrap(b)))
+        return -out if negate else out
 
     @classmethod
     def set_fused_condense_schur(cls, fn: Any) -> None:
@@ -400,7 +462,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         self._idx_cache[key] = res
         return res
 
-    def _solve_ldlt_with_precision(self, a_mat: Any, b_rhs: Any, wrap: Any) -> Any:
+    def _solve_ldlt_with_precision(
+        self, a_mat: Any, b_rhs: Any, wrap: Any, *, skip_ir: bool = False
+    ) -> Any:
         """Solve ``A X = B`` via ``SymmetricLdltSolver`` respecting ``self._precision_mode``."""
         if self._precision_mode == "fp64":
             return SymmetricLdltSolver.solve(a_mat, b_rhs)
@@ -411,7 +475,14 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         orig_dtype = a_mat.dtype
         a32 = a_mat.float()
         b32 = b_rhs.float()
-        if self._precision_mode == "fp32":
+        smem_multi = BlockCyclicElimination._smem_ldlt_multi_rhs_runner
+        if (
+            smem_multi is not None
+            and (self._precision_mode == "fp32" or skip_ir)
+            and int(a32.shape[1]) <= 192
+        ):
+            return smem_multi(a32.contiguous(), b32.contiguous()).to(orig_dtype)
+        if self._precision_mode == "fp32" or skip_ir:
             return SymmetricLdltSolver.solve(a32, b32).to(orig_dtype)
         # mixed_fp32_ir: factor ONCE in FP32 with implicit inv_a, then pure-bmm FP64 IR
         bk = self._backend
@@ -609,6 +680,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         )
         rhs_cat = unwrap(bk.cat((wrap(r_o), wrap(eye_o), wrap(L_o), wrap(U_o)), dim=-1))
         sol_o = SymmetricLdltSolver.solve(D_o, rhs_cat)
+        # Slice sol_o directly: [r (1), inv_d (nr), inv_l (nr), inv_u (nr)]
         inv_r = sol_o[:, :, 0].reshape(b_sz, n_o, nr)
         inv_d = sol_o[:, :, 1 : 1 + nr]
         inv_l = sol_o[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_o, nr, nr)
@@ -624,40 +696,58 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         n_left = min(n_e - 1, n_o)
         if n_left > 0:
             le_s = L_e[:, 1 : 1 + n_left].reshape(b_sz * n_left, nr, nr)
-            iu_s = inv_u[:, :n_left].reshape(b_sz * n_left, nr, nr)
-            il_s = inv_l[:, :n_left].reshape(b_sz * n_left, nr, nr)
-            ir_s = inv_r[:, :n_left].reshape(b_sz * n_left, nr, 1)
-            D_new[:, 1 : 1 + n_left] = D_new[:, 1 : 1 + n_left] - unwrap(
-                bk.bmm(wrap(le_s), wrap(iu_s))
-            ).reshape(b_sz, n_left, nr, nr)
-            rhs_new[:, 1 : 1 + n_left] = rhs_new[:, 1 : 1 + n_left] - unwrap(
-                bk.bmm(wrap(le_s), wrap(ir_s))
-            ).reshape(b_sz, n_left, nr)
-            L_new[:, 1 : 1 + n_left] = -unwrap(bk.bmm(wrap(le_s), wrap(il_s))).reshape(
-                b_sz, n_left, nr, nr
+            sol_left = sol_o.reshape(b_sz, n_o, nr, 1 + 3 * nr)[:, :n_left]
+            # 1 fused bmm: le_s @ [inv_r | inv_l | inv_u] (replaces 3 separate bmms!)
+            pack_l = unwrap(
+                bk.cat(
+                    (
+                        wrap(sol_left[:, :, :, :1]),
+                        wrap(sol_left[:, :, :, 1 + nr : 1 + 3 * nr]),
+                    ),
+                    dim=-1,
+                )
+            ).reshape(b_sz * n_left, nr, 1 + 2 * nr)
+            prod_l = self._bmm_f32(le_s, pack_l, wrap)
+            rhs_new[:, 1 : 1 + n_left] = rhs_new[:, 1 : 1 + n_left] - prod_l[:, :, 0].reshape(
+                b_sz, n_left, nr
             )
+            L_new[:, 1 : 1 + n_left] = -prod_l[:, :, 1 : 1 + nr].reshape(b_sz, n_left, nr, nr)
+            D_new[:, 1 : 1 + n_left] = D_new[:, 1 : 1 + n_left] - prod_l[
+                :, :, 1 + nr : 1 + 2 * nr
+            ].reshape(b_sz, n_left, nr, nr)
+            sol_left = pack_l = prod_l = None
         else:
             le_s = None
 
         n_right = n_o
         if n_right > 0:
             ue_s = U_e[:, :n_right].reshape(b_sz * n_right, nr, nr)
-            il_r = inv_l[:, :n_right].reshape(b_sz * n_right, nr, nr)
-            iu_r = inv_u[:, :n_right].reshape(b_sz * n_right, nr, nr)
-            ir_r = inv_r[:, :n_right].reshape(b_sz * n_right, nr, 1)
-            D_new[:, :n_right] = D_new[:, :n_right] - unwrap(
-                bk.bmm(wrap(ue_s), wrap(il_r))
-            ).reshape(b_sz, n_right, nr, nr)
-            rhs_new[:, :n_right] = rhs_new[:, :n_right] - unwrap(
-                bk.bmm(wrap(ue_s), wrap(ir_r))
-            ).reshape(b_sz, n_right, nr)
-            U_new[:, :n_right] = -unwrap(bk.bmm(wrap(ue_s), wrap(iu_r))).reshape(
+            sol_right = sol_o.reshape(b_sz, n_o, nr, 1 + 3 * nr)[:, :n_right]
+            # 1 fused bmm: ue_s @ [inv_r | inv_l | inv_u] (replaces 3 separate bmms!)
+            pack_r = unwrap(
+                bk.cat(
+                    (
+                        wrap(sol_right[:, :, :, :1]),
+                        wrap(sol_right[:, :, :, 1 + nr : 1 + 3 * nr]),
+                    ),
+                    dim=-1,
+                )
+            ).reshape(b_sz * n_right, nr, 1 + 2 * nr)
+            prod_r = self._bmm_f32(ue_s, pack_r, wrap)
+            rhs_new[:, :n_right] = rhs_new[:, :n_right] - prod_r[:, :, 0].reshape(b_sz, n_right, nr)
+            D_new[:, :n_right] = D_new[:, :n_right] - prod_r[:, :, 1 : 1 + nr].reshape(
                 b_sz, n_right, nr, nr
             )
+            U_new[:, :n_right] = -prod_r[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_right, nr, nr)
+            sol_right = pack_r = prod_r = None
         else:
             ue_s = None
 
+        # Release temporary BCR level buffers before recursing (cuts peak VRAM sharply; KA402-clean)
+        D_o = L_o = U_o = r_o = eye_o = rhs_cat = L_e = U_e = None
+
         lam_even, child_factors = self._factor_solve_batched(D_new, L_new, U_new, rhs_new, wrap)
+        D_new = L_new = U_new = rhs_new = None
 
         lam_odd = inv_r - unwrap(
             bk.bmm(
@@ -1147,7 +1237,10 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         if has_term:
             rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
         sol_term = self._solve_ldlt_with_precision(
-            q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)), wrap
+            q_term,
+            unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)),
+            wrap,
+            skip_ir=(self._precision_mode == "mixed_fp32_ir" and int(q_term.shape[1]) > 64),
         )
         hinv_g_term = sol_term[:, :, 0]
         hinv_in_term = sol_term[:, :, 1 : 1 + nx]
@@ -1290,23 +1383,33 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             nu_t = int(unwrap(nodes[t].R).shape[1])
             buckets.setdefault(nu_t, []).append(t)
 
-        d_all = q0.new_zeros((batch, m_blocks, nx, nx))
-        l_all = q0.new_zeros((batch, m_blocks, nx, nx))
-        u_all = q0.new_zeros((batch, m_blocks, nx, nx))
-        rhs_all = q0.new_zeros((batch, m_blocks, nx))
+        orig_dt = q0.dtype
+        f32_dt = q0.float().dtype
+        bt_runner = BlockCyclicElimination._block_thomas_runner
+        use_f32_mid = (
+            self._precision_mode in ("fp32", "mixed_fp32_ir")
+            and bt_runner is not None
+            and nx <= 128
+            and batch >= 32
+        )
+        mid_dt = f32_dt if use_f32_mid else orig_dt
+
+        d_all = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+        l_all = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+        u_all = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+        rhs_all = q0.new_zeros((batch, m_blocks, nx), dtype=mid_dt)
         if dual_reg != 0.0:
-            d_all = d_all + (dual_reg * eye_x).unsqueeze(1)
+            d_all = d_all + (dual_reg * eye_x.to(mid_dt)).unsqueeze(1)
 
         res_e = unwrap(bk.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1))
-        rhs_all[:, offset : offset + horizon] = res_e
+        rhs_all[:, offset : offset + horizon] = res_e.to(mid_dt) if use_f32_mid else res_e
         if has_init:
-            rhs_all[:, 0] = unwrap(nodes[0].r_init)
+            r0 = unwrap(nodes[0].r_init)
+            rhs_all[:, 0] = r0.to(mid_dt) if use_f32_mid else r0
 
         fused_cs = BlockCyclicElimination._fused_condense_schur
         fused_rec = BlockCyclicElimination._fused_recovery
         use_fused_any = fused_cs is not None and self._precision_mode in ("fp32", "mixed_fp32_ir")
-        orig_dt = q0.dtype
-        f32_dt = q0.float().dtype
         d_out_all_f32: Any = None
         d_in_all_f32: Any = None
         l_all_f32: Any = None
@@ -1343,6 +1446,12 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                     e_in_x_list.append(wrap(unwrap(edges[t - 1].J_dst).unsqueeze(1)))
             e_in_x_b = unwrap(bk.cat(tuple(e_in_x_list), dim=1)).reshape(b_cnt, nx, nx)
 
+            if use_f32_mid:
+                q_b = q_b.float()
+                g_x_b = g_x_b.float()
+                jsrc_b = jsrc_b.float()
+                e_in_x_b = e_in_x_b.float()
+
             fused_bundle: Any = None
             if nu_k > 0:
                 eye_u = unwrap(bk.eye(nu_k, dtype="float64", device=dev)).unsqueeze(0)
@@ -1361,6 +1470,11 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 ju_b = unwrap(
                     bk.cat(tuple(wrap(unwrap(edges[t].J_u).unsqueeze(1)) for t in idxs), dim=1)
                 ).reshape(b_cnt, nx, nu_k)
+                if use_f32_mid:
+                    r_b = r_b.float()
+                    m_b = m_b.float()
+                    g_u_b = g_u_b.float()
+                    ju_b = ju_b.float()
 
                 if fused_cs is not None and use_fused_any and (nx + nu_k) <= 64:
                     if not fused_scattered_any:
@@ -1399,44 +1513,125 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                     idx_tuple = self._get_bucket_indices(q0, idxs, offset=offset, has_init=has_init)
                     bucket_cache.append((nu_k, idxs, None, None, None, idx_tuple, fused_bundle))
                     continue
-                top_b = unwrap(bk.cat((wrap(q_b), wrap(m_b)), dim=-1))
-                bot_b = unwrap(bk.cat((wrap(m_b.transpose(-1, -2)), wrap(r_b)), dim=-1))
-                h_b = unwrap(bk.cat((wrap(top_b), wrap(bot_b)), dim=-2))
-                g_b = unwrap(bk.cat((wrap(g_x_b), wrap(g_u_b)), dim=-1))
-                e_out_b = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1))
-                e_in_b = unwrap(
-                    bk.cat((wrap(e_in_x_b), wrap(q0.new_zeros((b_cnt, nx, nu_k)))), dim=-1)
-                )
-                rhs_b = unwrap(
-                    bk.cat(
-                        (
-                            wrap(g_b.unsqueeze(-1)),
-                            wrap(e_in_b.transpose(-1, -2)),
-                            wrap(e_out_b.transpose(-1, -2)),
-                        ),
-                        dim=-1,
+                smem_bucket = BlockCyclicElimination._smem_bucket_ldlt_runner
+                fused_ss = BlockCyclicElimination._fused_schur_scatter_runner
+                if use_f32_mid and smem_bucket is not None and (nx + nu_k) <= 192:
+                    sol_f32 = smem_bucket(
+                        q_b.contiguous(),
+                        r_b.contiguous(),
+                        m_b.contiguous(),
+                        g_x_b.contiguous(),
+                        g_u_b.contiguous(),
+                        e_in_x_b.contiguous(),
+                        jsrc_b.contiguous(),
+                        ju_b.contiguous(),
+                        b_cnt,
+                        nx,
+                        nu_k,
                     )
-                )
-                sol_b = self._solve_ldlt_with_precision(h_b, rhs_b, wrap)
-                hinv_g_b = sol_b[:, :, 0]
-                hinv_in_b = sol_b[:, :, 1 : 1 + nx]
-                hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
-                d_out_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_out_b))).reshape(
-                    batch, cnt, nx, nx
-                )
-                r_out_b = (
-                    unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_g_b.unsqueeze(-1))))
-                    .squeeze(-1)
-                    .reshape(batch, cnt, nx)
-                )
-                l_src_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
-                d_in_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
-                r_in_b = (
-                    unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_g_b.unsqueeze(-1))))
-                    .squeeze(-1)
-                    .reshape(batch, cnt, nx)
-                )
-                u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
+                    hinv_g_b = sol_f32[:, :, 0]
+                    hinv_in_b = sol_f32[:, :, 1 : 1 + nx]
+                    hinv_out_b = sol_f32[:, :, 1 + nx : 1 + 2 * nx]
+                    idx_tuple = self._get_bucket_indices(q0, idxs, offset=offset, has_init=has_init)
+                    if fused_ss is not None:
+                        if not fused_scattered_any:
+                            d_out_all_f32 = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+                            d_in_all_f32 = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+                            l_all_f32 = l_all
+                            u_all_f32 = u_all
+                            r_out_all_f32 = q0.new_zeros((batch, m_blocks, nx), dtype=mid_dt)
+                            r_in_all_f32 = q0.new_zeros((batch, m_blocks, nx), dtype=mid_dt)
+                            fused_scattered_any = True
+                        node_t_i32 = self._get_bucket_node_t(q0, idxs)
+                        fused_ss(
+                            jsrc_b.contiguous(),
+                            ju_b.contiguous(),
+                            e_in_x_b.contiguous(),
+                            sol_f32,
+                            node_t_i32,
+                            d_out_all_f32,
+                            r_out_all_f32,
+                            l_all_f32,
+                            d_in_all_f32,
+                            r_in_all_f32,
+                            u_all_f32,
+                            batch,
+                            cnt,
+                            m_blocks,
+                            offset,
+                            int(has_init),
+                            nx,
+                            nu_k,
+                        )
+                        bucket_cache.append(
+                            (nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b, idx_tuple, None)
+                        )
+                        continue
+                    e_out_b = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1))
+                    out_prod = self._bmm_f32(e_out_b, sol_f32, wrap)
+                    # E_in = [E_in_x, 0]: skip zero columns completely (kills e_in_b alloc + cat!)
+                    in_prod = self._bmm_f32(e_in_x_b, sol_f32[:, :nx, :], wrap)
+                else:
+                    top_b = unwrap(bk.cat((wrap(q_b), wrap(m_b)), dim=-1))
+                    bot_b = unwrap(bk.cat((wrap(m_b.transpose(-1, -2)), wrap(r_b)), dim=-1))
+                    h_b = unwrap(bk.cat((wrap(top_b), wrap(bot_b)), dim=-2))
+                    g_b = unwrap(bk.cat((wrap(g_x_b), wrap(g_u_b)), dim=-1))
+                    e_out_b = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1))
+                    e_in_b = unwrap(
+                        bk.cat(
+                            (wrap(e_in_x_b), wrap(q0.new_zeros((b_cnt, nx, nu_k), dtype=mid_dt))),
+                            dim=-1,
+                        )
+                    )
+                    rhs_b = unwrap(
+                        bk.cat(
+                            (
+                                wrap(g_b.unsqueeze(-1)),
+                                wrap(e_in_b.transpose(-1, -2)),
+                                wrap(e_out_b.transpose(-1, -2)),
+                            ),
+                            dim=-1,
+                        )
+                    )
+                    if (
+                        use_f32_mid
+                        and BlockCyclicElimination._smem_ldlt_multi_rhs_runner is not None
+                        and int(h_b.shape[1]) <= 192
+                    ):
+                        sol_f32 = BlockCyclicElimination._smem_ldlt_multi_rhs_runner(
+                            h_b.contiguous(), rhs_b.contiguous()
+                        )
+                        out_prod = self._bmm_f32(e_out_b, sol_f32, wrap)
+                        in_prod = self._bmm_f32(e_in_x_b, sol_f32[:, :nx, :], wrap)
+                        hinv_g_b = sol_f32[:, :, 0]
+                        hinv_in_b = sol_f32[:, :, 1 : 1 + nx]
+                        hinv_out_b = sol_f32[:, :, 1 + nx : 1 + 2 * nx]
+                    else:
+                        sol_b = self._solve_ldlt_with_precision(
+                            h_b,
+                            rhs_b,
+                            wrap,
+                            skip_ir=(
+                                self._precision_mode == "mixed_fp32_ir" and int(h_b.shape[1]) > 64
+                            ),
+                        )
+                        hinv_g_b = sol_b[:, :, 0]
+                        hinv_in_b = sol_b[:, :, 1 : 1 + nx]
+                        hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
+                        if self._precision_mode in ("fp32", "mixed_fp32_ir"):
+                            # 2 fused FP32 bmms (only IR stays FP64; 3x less HBM + 64x FP32 rate!)
+                            sol_f32 = sol_b.float()
+                            out_prod = self._bmm_f32(e_out_b.float(), sol_f32, wrap).to(mid_dt)
+                            in_prod = self._bmm_f32(e_in_b.float(), sol_f32, wrap).to(mid_dt)
+                        else:
+                            out_prod = unwrap(bk.bmm(wrap(e_out_b), wrap(sol_b)))
+                            in_prod = unwrap(bk.bmm(wrap(e_in_b), wrap(sol_b)))
+                r_out_b = out_prod[:, :, 0].reshape(batch, cnt, nx)
+                l_src_b = out_prod[:, :, 1 : 1 + nx].reshape(batch, cnt, nx, nx)
+                d_out_b = out_prod[:, :, 1 + nx : 1 + 2 * nx].reshape(batch, cnt, nx, nx)
+                r_in_b = in_prod[:, :, 0].reshape(batch, cnt, nx)
+                d_in_b = in_prod[:, :, 1 : 1 + nx].reshape(batch, cnt, nx, nx)
+                u_dst_b = in_prod[:, :, 1 + nx : 1 + 2 * nx].reshape(batch, cnt, nx, nx)
             else:
                 h_b = q_b
                 g_b = g_x_b
@@ -1452,45 +1647,110 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                         dim=-1,
                     )
                 )
-                sol_b = self._solve_ldlt_with_precision(h_b, rhs_b, wrap)
-                hinv_g_b = sol_b[:, :, 0]
-                hinv_in_b = sol_b[:, :, 1 : 1 + nx]
-                hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
-                d_out_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_out_b))).reshape(
-                    batch, cnt, nx, nx
-                )
-                r_out_b = (
-                    unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_g_b.unsqueeze(-1))))
-                    .squeeze(-1)
-                    .reshape(batch, cnt, nx)
-                )
-                l_src_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
-                d_in_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
-                r_in_b = (
-                    unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_g_b.unsqueeze(-1))))
-                    .squeeze(-1)
-                    .reshape(batch, cnt, nx)
-                )
-                u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
+                if (
+                    use_f32_mid
+                    and BlockCyclicElimination._smem_ldlt_multi_rhs_runner is not None
+                    and int(h_b.shape[1]) <= 192
+                ):
+                    sol_f32 = BlockCyclicElimination._smem_ldlt_multi_rhs_runner(
+                        h_b.contiguous(), rhs_b.contiguous()
+                    )
+                    out_prod = self._bmm_f32(e_out_b, sol_f32, wrap)
+                    in_prod = self._bmm_f32(e_in_b, sol_f32, wrap)
+                    hinv_g_b = sol_f32[:, :, 0]
+                    hinv_in_b = sol_f32[:, :, 1 : 1 + nx]
+                    hinv_out_b = sol_f32[:, :, 1 + nx : 1 + 2 * nx]
+                else:
+                    sol_b = self._solve_ldlt_with_precision(
+                        h_b,
+                        rhs_b,
+                        wrap,
+                        skip_ir=(
+                            self._precision_mode == "mixed_fp32_ir" and int(h_b.shape[1]) > 64
+                        ),
+                    )
+                    hinv_g_b = sol_b[:, :, 0]
+                    hinv_in_b = sol_b[:, :, 1 : 1 + nx]
+                    hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
+                    if self._precision_mode in ("fp32", "mixed_fp32_ir"):
+                        sol_f32 = sol_b.float()
+                        out_prod = self._bmm_f32(e_out_b.float(), sol_f32, wrap).to(mid_dt)
+                        in_prod = self._bmm_f32(e_in_b.float(), sol_f32, wrap).to(mid_dt)
+                    else:
+                        out_prod = unwrap(bk.bmm(wrap(e_out_b), wrap(sol_b)))
+                        in_prod = unwrap(bk.bmm(wrap(e_in_b), wrap(sol_b)))
+                r_out_b = out_prod[:, :, 0].reshape(batch, cnt, nx)
+                l_src_b = out_prod[:, :, 1 : 1 + nx].reshape(batch, cnt, nx, nx)
+                d_out_b = out_prod[:, :, 1 + nx : 1 + 2 * nx].reshape(batch, cnt, nx, nx)
+                r_in_b = in_prod[:, :, 0].reshape(batch, cnt, nx)
+                d_in_b = in_prod[:, :, 1 : 1 + nx].reshape(batch, cnt, nx, nx)
+                u_dst_b = in_prod[:, :, 1 + nx : 1 + 2 * nx].reshape(batch, cnt, nx, nx)
 
             idx_tuple = self._get_bucket_indices(q0, idxs, offset=offset, has_init=has_init)
-            out_t, l_dst_t, l_sel_t, in_dst_t, in_sel_t, _, _ = idx_tuple
-            d_all.index_add_(1, out_t, d_out_b)
-            rhs_all.index_add_(1, out_t, -r_out_b)
-            if l_dst_t is not None and l_sel_t is not None:
-                l_all.index_copy_(1, l_dst_t, l_src_b.index_select(1, l_sel_t))
-            if in_dst_t is not None and in_sel_t is not None:
-                d_all.index_add_(1, in_dst_t, d_in_b.index_select(1, in_sel_t))
-                rhs_all.index_add_(1, in_dst_t, -r_in_b.index_select(1, in_sel_t))
-                u_all.index_copy_(1, in_dst_t, u_dst_b.index_select(1, in_sel_t))
+            flat_scatter = (
+                BlockCyclicElimination._flat_bucket_scatter_f32
+                if use_f32_mid and BlockCyclicElimination._flat_bucket_scatter_f32 is not None
+                else BlockCyclicElimination._flat_bucket_scatter
+            )
+            if flat_scatter is not None:
+                if not fused_scattered_any:
+                    d_out_all_f32 = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+                    d_in_all_f32 = q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+                    # l_all / u_all slots are strictly disjoint across nodes: scatter directly!
+                    l_all_f32 = (
+                        l_all
+                        if d_out_b.dtype == l_all.dtype
+                        else q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+                    )
+                    u_all_f32 = (
+                        u_all
+                        if d_out_b.dtype == u_all.dtype
+                        else q0.new_zeros((batch, m_blocks, nx, nx), dtype=mid_dt)
+                    )
+                    r_out_all_f32 = q0.new_zeros((batch, m_blocks, nx), dtype=mid_dt)
+                    r_in_all_f32 = q0.new_zeros((batch, m_blocks, nx), dtype=mid_dt)
+                    fused_scattered_any = True
+                node_t_i32 = self._get_bucket_node_t(q0, idxs)
+                flat_scatter(
+                    d_out_b,
+                    r_out_b,
+                    l_src_b,
+                    d_in_b,
+                    r_in_b,
+                    u_dst_b,
+                    node_t_i32,
+                    d_out_all_f32,
+                    r_out_all_f32,
+                    l_all_f32,
+                    d_in_all_f32,
+                    r_in_all_f32,
+                    u_all_f32,
+                    batch,
+                    cnt,
+                    m_blocks,
+                    offset,
+                    int(has_init),
+                    nx,
+                )
+            else:
+                out_t, l_dst_t, l_sel_t, in_dst_t, in_sel_t, _, _ = idx_tuple
+                d_all.index_add_(1, out_t, d_out_b)
+                rhs_all.index_add_(1, out_t, -r_out_b)
+                if l_dst_t is not None and l_sel_t is not None:
+                    l_all.index_copy_(1, l_dst_t, l_src_b.index_select(1, l_sel_t))
+                if in_dst_t is not None and in_sel_t is not None:
+                    d_all.index_add_(1, in_dst_t, d_in_b.index_select(1, in_sel_t))
+                    rhs_all.index_add_(1, in_dst_t, -r_in_b.index_select(1, in_sel_t))
+                    u_all.index_copy_(1, in_dst_t, u_dst_b.index_select(1, in_sel_t))
 
             bucket_cache.append((nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b, idx_tuple, None))
 
         if fused_scattered_any:
-            d_all = d_all + (d_out_all_f32 + d_in_all_f32).to(orig_dt)
-            rhs_all = rhs_all + (r_out_all_f32 + r_in_all_f32).to(orig_dt)
-            l_all = l_all + l_all_f32.to(orig_dt)
-            u_all = u_all + u_all_f32.to(orig_dt)
+            d_all = d_all + (d_out_all_f32 + d_in_all_f32).to(mid_dt)
+            rhs_all = rhs_all + (r_out_all_f32 + r_in_all_f32).to(mid_dt)
+            if l_all_f32 is not l_all:
+                l_all = l_all + l_all_f32.to(mid_dt)
+                u_all = u_all + u_all_f32.to(mid_dt)
 
         # Terminal node (single (B, nx, nx) fused LDL^T solve)
         q_term = unwrap(nodes[horizon].Q) + primal_reg * eye_x
@@ -1500,29 +1760,50 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         if has_term:
             rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
         sol_term = self._solve_ldlt_with_precision(
-            q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)), wrap
+            q_term,
+            unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)),
+            wrap,
+            skip_ir=(self._precision_mode == "mixed_fp32_ir" and int(q_term.shape[1]) > 64),
         )
         hinv_g_term = sol_term[:, :, 0]
         hinv_in_term = sol_term[:, :, 1 : 1 + nx]
         hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
         last_e = offset + horizon - 1
-        d_all[:, last_e] = d_all[:, last_e] + unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
-        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
-            bk.bmm(wrap(e_in_term), wrap(hinv_g_term.unsqueeze(-1)))
-        ).squeeze(-1)
+        d_term_u = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
+        r_term_u = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_g_term.unsqueeze(-1)))).squeeze(-1)
+        d_all[:, last_e] = d_all[:, last_e] + (d_term_u.to(mid_dt) if use_f32_mid else d_term_u)
+        rhs_all[:, last_e] = rhs_all[:, last_e] - (r_term_u.to(mid_dt) if use_f32_mid else r_term_u)
         if has_term:
             assert hinv_out_term is not None
             t_idx = offset + horizon
-            d_all[:, t_idx] = d_all[:, t_idx] + unwrap(bk.bmm(wrap(eye_x_b), wrap(hinv_out_term)))
-            rhs_all[:, t_idx] = unwrap(nodes[horizon].r_term) - unwrap(
+            d_t2 = unwrap(bk.bmm(wrap(eye_x_b), wrap(hinv_out_term)))
+            r_t2 = unwrap(nodes[horizon].r_term) - unwrap(
                 bk.bmm(wrap(eye_x_b), wrap(hinv_g_term.unsqueeze(-1)))
             ).squeeze(-1)
-            u_all[:, last_e] = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_out_term)))
-            l_all[:, t_idx] = hinv_in_term
+            u_t2 = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_out_term)))
+            d_all[:, t_idx] = d_all[:, t_idx] + (d_t2.to(mid_dt) if use_f32_mid else d_t2)
+            rhs_all[:, t_idx] = r_t2.to(mid_dt) if use_f32_mid else r_t2
+            u_all[:, last_e] = u_t2.to(mid_dt) if use_f32_mid else u_t2
+            l_all[:, t_idx] = hinv_in_term.to(mid_dt) if use_f32_mid else hinv_in_term
 
-        # ONE single O(log T) parallel BCE solve across ALL heterogeneous edges!
-        self._last_plan = self._build_bcr_plan(m_blocks)
-        lam_all = self.reduce_batched(d_all, l_all, u_all, rhs_all, wrap)
+        # ONE single-launch SMEM Block-Thomas solve (when registered, n<=128, large batch)
+        # At B<=32, O(log T) BCE parallelizes over T; at B>=64, Block-Thomas saturates
+        # SMs with 1 CUDA Graph node and zero fill-in FLOPs.
+        if bt_runner is not None and nx <= 128 and batch >= 32:
+            self._last_plan = self._build_bcr_plan(m_blocks)
+            lam_f32 = bt_runner(
+                d_all if use_f32_mid else d_all.float().contiguous(),
+                l_all if use_f32_mid else l_all.float().contiguous(),
+                u_all if use_f32_mid else u_all.float().contiguous(),
+                rhs_all if use_f32_mid else rhs_all.float().contiguous(),
+                batch,
+                m_blocks,
+                nx,
+            )
+            lam_all = lam_f32 if use_f32_mid else lam_f32.to(orig_dt)
+        else:
+            self._last_plan = self._build_bcr_plan(m_blocks)
+            lam_all = self.reduce_batched(d_all, l_all, u_all, rhs_all, wrap)
 
         # Parallel primal recovery per exact `nu` bucket (fused kernel or vectorized gather!)
         lam_all_f32: Any = (
@@ -1559,33 +1840,64 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 hinv_in_b = hi32.to(orig_dt)
                 hinv_out_b = ho32.to(orig_dt)
             out_t, _, _, _, _, in_gather_t, has_zero_no_init = idx_tuple
-            lam_in_sel = lam_all.index_select(1, in_gather_t)
-            if has_zero_no_init:
-                zero_pos = idxs.index(0)
-                lam_in_sel = lam_in_sel.clone()
-                lam_in_sel[:, zero_pos] = 0.0
-            lam_in_b = lam_in_sel.reshape(b_cnt, nx, 1)
-            lam_out_b = lam_all.index_select(1, out_t).reshape(b_cnt, nx, 1)
-            dy_b = (
-                -hinv_g_b
-                - unwrap(bk.bmm(wrap(hinv_in_b), wrap(lam_in_b))).squeeze(-1)
-                - unwrap(bk.bmm(wrap(hinv_out_b), wrap(lam_out_b))).squeeze(-1)
-            ).reshape(batch, cnt, ny_k)
+            flat_gather = (
+                BlockCyclicElimination._flat_bucket_gather_f32
+                if use_f32_mid and BlockCyclicElimination._flat_bucket_gather_f32 is not None
+                else BlockCyclicElimination._flat_bucket_gather
+            )
+            if flat_gather is not None:
+                node_t_i32 = self._get_bucket_node_t(q0, idxs)
+                lam_in_b, lam_out_b = flat_gather(
+                    lam_all, node_t_i32, batch, cnt, m_blocks, offset, int(has_init), nx
+                )
+                lam_in_b = lam_in_b.reshape(b_cnt, nx, 1)
+                lam_out_b = lam_out_b.reshape(b_cnt, nx, 1)
+            else:
+                lam_in_sel = lam_all.index_select(1, in_gather_t)
+                if has_zero_no_init:
+                    zero_pos = idxs.index(0)
+                    lam_in_sel = lam_in_sel.clone()
+                    lam_in_sel[:, zero_pos] = 0.0
+                lam_in_b = lam_in_sel.reshape(b_cnt, nx, 1)
+                lam_out_b = lam_all.index_select(1, out_t).reshape(b_cnt, nx, 1)
+            if use_f32_mid:
+                dy_b = (
+                    (
+                        -hinv_g_b
+                        - self._bmm_f32(hinv_in_b, lam_in_b, wrap).squeeze(-1)
+                        - self._bmm_f32(hinv_out_b, lam_out_b, wrap).squeeze(-1)
+                    )
+                    .to(orig_dt)
+                    .reshape(batch, cnt, ny_k)
+                )
+            else:
+                dy_b = (
+                    -hinv_g_b
+                    - unwrap(bk.bmm(wrap(hinv_in_b), wrap(lam_in_b))).squeeze(-1)
+                    - unwrap(bk.bmm(wrap(hinv_out_b), wrap(lam_out_b))).squeeze(-1)
+                ).reshape(batch, cnt, ny_k)
             for pos, t in enumerate(idxs):
                 node_steps[t] = (dy_b[:, pos, :nx], dy_b[:, pos, nx:ny_k])
 
+        lam_last = lam_all[:, last_e].to(orig_dt) if use_f32_mid else lam_all[:, last_e]
         dy_term = -hinv_g_term - unwrap(
-            bk.bmm(wrap(hinv_in_term), wrap(lam_all[:, last_e].unsqueeze(-1)))
+            bk.bmm(wrap(hinv_in_term), wrap(lam_last.unsqueeze(-1)))
         ).squeeze(-1)
         if has_term:
             assert hinv_out_term is not None
+            lam_t = (
+                lam_all[:, offset + horizon].to(orig_dt)
+                if use_f32_mid
+                else lam_all[:, offset + horizon]
+            )
             dy_term = dy_term - unwrap(
-                bk.bmm(wrap(hinv_out_term), wrap(lam_all[:, offset + horizon].unsqueeze(-1)))
+                bk.bmm(wrap(hinv_out_term), wrap(lam_t.unsqueeze(-1)))
             ).squeeze(-1)
         node_steps[horizon] = (dy_term, None)
-        dlam_init = lam_all[:, 0] if has_init else None
-        edge_dlams = [lam_all[:, offset + t] for t in range(horizon)]
-        dlam_term = lam_all[:, offset + horizon] if has_term else None
+        lam_out_all = lam_all.to(orig_dt) if use_f32_mid else lam_all
+        dlam_init = lam_out_all[:, 0] if has_init else None
+        edge_dlams = [lam_out_all[:, offset + t] for t in range(horizon)]
+        dlam_term = lam_out_all[:, offset + horizon] if has_term else None
         return node_steps, edge_dlams, dlam_init, dlam_term
 
     def solve_blocks(

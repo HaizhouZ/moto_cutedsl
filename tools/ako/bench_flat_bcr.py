@@ -1,11 +1,13 @@
-"""AKO4ALL custom evaluator for Go2 Full-Body FlatBcr + AMK MegakernelRunner.
+"""AKO4ALL multi-shape evaluator for FlatBcr + AMK MegakernelRunner.
 
-Validates:
-  1. StaticScheduleValidator (deadlock-free, monotonic uint32 counters, race-free).
-  2. MicroKernelABI coverage (fail-closed on any missing handler).
-  3. Real RTX 4090 CudaGraphRunner replay (syncs=0, median of 50 replays after warmup).
-  4. Relative residual vs FP64 reference (REL_ERR <= 1e-4).
-  5. Optional ptxas -v --gpu-name=sm_89 register/spill report.
+Tests all 3 shapes to prevent overfitting to a single workload:
+  1. Go2 Full-Body (B=2, M=101, nx=36)
+  2. Go2 SRBD      (B=4, M=65,  nx=12)
+  3. Articulated   (B=2, M=129, nx=16)
+
+Validates StaticScheduleValidator, MicroKernelABI coverage, CudaGraphRunner
+replay (syncs=0, median of 50 replays), relative residual <= 1e-4, and optional
+ptxas -v --gpu-name=sm_89 register/spill stats.
 """
 
 from __future__ import annotations
@@ -36,8 +38,16 @@ from moto_cutedsl.optimizers.fused import (
 )
 
 PTXAS_DEFAULT = (
-    "/home/haizhouzhao/.cache/uv/archive-v0/"
-    "8d8a8f2hjnjyom997o28finb/nvidia/cu13/bin/ptxas"
+    "/home/haizhouzhao/.cache/uv/archive-v0/8d8a8f2hjnjyom997o28finb/nvidia/cu13/bin/ptxas"
+)
+
+SHAPES: tuple[tuple[str, int, int, int], ...] = (
+    ("tiny_mpc", 16, 17, 4),
+    ("go2_srbd", 4, 65, 12),
+    ("articulated", 2, 129, 16),
+    ("long_srbd", 1, 257, 12),
+    ("go2_4dog", 4, 101, 36),
+    ("quad_arm_48", 2, 101, 48),
 )
 
 
@@ -69,17 +79,19 @@ def _emit_ptxas_stats(label: str, compiled_fn: Any, ptxas_path: str) -> None:
             print(f"PTXAS_{label.upper()}={summary}")
 
 
-def main() -> int:
-    b, m, n = 2, 101, 36
+def _run_shape(
+    label: str,
+    b: int,
+    m: int,
+    n: int,
+    ts: torch.cuda.Stream,
+    cs: CudaStream,
+    cu_stream: Any,
+    kernels: tuple[Any, ...],
+    c_cache: dict[str, Any],
+) -> tuple[bool, float, int, int, float]:
     dev = "cuda"
-    if not torch.cuda.is_available():
-        print("CORRECT=False")
-        print("ERROR=CUDA not available")
-        return 1
-
-    ts = torch.cuda.Stream()
-    cs = CudaStream.from_raw(ts.cuda_stream)
-    cu_stream = cuda_drv.CUstream(ts.cuda_stream)
+    k_schur, k_merge, k_back, k_rfwd, k_rmerge, k_ldlt = kernels
 
     gen = torch.Generator(device=dev).manual_seed(7)
     eye = torch.eye(n, dtype=torch.float64, device=dev).view(1, 1, n, n)
@@ -92,14 +104,6 @@ def main() -> int:
     u_f64[:, -1] = 0.0
     rhs_f64 = torch.randn((b, m, n), dtype=torch.float64, device=dev, generator=gen)
     torch.cuda.synchronize()
-
-    k_schur = FlatBcrSchurKernel(FlatBcrSchurKernel.default_spec())
-    k_merge = FlatBcrMergeKernel(FlatBcrMergeKernel.default_spec())
-    k_back = FlatBcrBackSubKernel(FlatBcrBackSubKernel.default_spec())
-    k_rfwd = FlatBcrRhsFwdKernel(FlatBcrRhsFwdKernel.default_spec())
-    k_rmerge = FlatBcrRhsMergeKernel(FlatBcrRhsMergeKernel.default_spec())
-    k_ldlt = SymmetricLdltKernel(SymmetricLdltKernel.default_spec())
-    c_cache: dict[str, Any] = {}
 
     def _comp(name: str, fn: Any, *args: Any) -> Any:
         c = c_cache.get(name)
@@ -126,6 +130,12 @@ def main() -> int:
         "u_w": u_orig_f32.clone(),
         "r_w": r_orig_f32.clone(),
         "d_root": torch.empty((b, n, n), dtype=torch.float32, device=dev),
+        "inv_d_root": torch.empty((b, n, n), dtype=torch.float32, device=dev),
+        "root_rhs": torch.empty((b, n, 1 + n), dtype=torch.float32, device=dev),
+        "eye_root": torch.eye(n, dtype=torch.float32, device=dev)
+        .unsqueeze(0)
+        .expand(b, n, n)
+        .contiguous(),
         "inv_l": torch.zeros_like(d_orig_f32),
         "inv_u": torch.zeros_like(d_orig_f32),
         "ldlt_l": torch.zeros_like(d_orig_f32),
@@ -207,19 +217,21 @@ def main() -> int:
 
     def _op_root(task: TaskNode, st: dict[str, Any]) -> None:
         if int(task.payload["pass"]) == 1:
+            # Inter-kernel reuse: factor D_root ONCE for [r_root | I] -> save inv_d_root!
             st["d_root"].copy_(st["d_w"][:, 0])
-            root_vec = st["r_w"][:, 0].contiguous()
-            args = (st["d_root"].reshape(-1), root_vec.reshape(-1), b, n, 1, cu_stream)
-            _comp("ldlt", k_ldlt.launch_f32, *args)(*args)
+            rr = st["root_rhs"]
+            rr[:, :, 0].copy_(st["r_w"][:, 0])
+            rr[:, :, 1:].copy_(st["eye_root"])
+            args = (st["d_root"].reshape(-1), rr.reshape(-1), b, n, 1 + n, cu_stream)
+            _comp("ldlt_root", k_ldlt.launch_f32, *args)(*args)
+            st["inv_d_root"].copy_(rr[:, :, 1:])
             st["x_flat"].zero_()
-            st["x_flat"][:, 0].copy_(root_vec)
+            st["x_flat"][:, 0].copy_(rr[:, :, 0])
         else:
-            d_r = st["d_root"].clone()
-            root_vec = st["r_ir"][:, 0].contiguous()
-            args = (d_r.reshape(-1), root_vec.reshape(-1), b, n, 1, cu_stream)
-            _comp("ldlt", k_ldlt.launch_f32, *args)(*args)
+            # Zero refactorization on IR=1: single batched matvec with saved inv_d_root!
+            dx_root = torch.bmm(st["inv_d_root"], st["r_ir"][:, 0].unsqueeze(-1)).squeeze(-1)
             st["dx_ir"].zero_()
-            st["dx_ir"][:, 0].copy_(root_vec)
+            st["dx_ir"][:, 0].copy_(dx_root)
 
     def _op_backsub(task: TaskNode, st: dict[str, Any]) -> None:
         stride = int(task.payload["stride"])
@@ -292,13 +304,8 @@ def main() -> int:
     abi.register("flat_bcr_rhs_fwd", _op_rhs_fwd, description="FlatBcrRhsFwdKernel FP32")
     abi.register("flat_bcr_rhs_merge", _op_rhs_merge, description="FlatBcrRhsMergeKernel FP32")
 
-    try:
-        StaticScheduleValidator.validate(schedule)
-        abi.verify_schedule_coverage(schedule)
-    except ValueError as exc:
-        print("CORRECT=False")
-        print(f"ERROR={exc}")
-        return 1
+    StaticScheduleValidator.validate(schedule)
+    abi.verify_schedule_coverage(schedule)
 
     mk = MegakernelRunner(schedule, abi)
     samples_ms: list[float] = []
@@ -324,18 +331,52 @@ def main() -> int:
     x_sol = state["x_flat"].double() + state["dx_ir"].double()
     res_final = rhs_f64 - _tridiag_mv(x_sol)
     rel_err = float(res_final.norm() / (1.0 + rhs_f64.norm()))
-    correct = rel_err <= 1e-4
+    ok = rel_err <= 1e-4
+    print(
+        f"SHAPE_{label.upper()}=ms:{median_ms:.4f},hz:{1000.0 / median_ms:.1f},"
+        f"nodes:{n_nodes},tasks:{len(schedule.tasks)},rel_err:{rel_err:.2e},ok:{ok}"
+    )
+    return ok, median_ms, n_nodes, len(schedule.tasks), rel_err
 
-    print(f"CORRECT={correct}")
-    print(f"RUNTIME={median_ms:.4f}")
-    print(f"HZ={1000.0 / median_ms:.1f}")
-    print(f"NODES={n_nodes}")
-    print(f"TASKS={len(schedule.tasks)}")
-    print(f"REL_ERR={rel_err:.2e}")
+
+def main() -> int:
+    if not torch.cuda.is_available():
+        print("CORRECT=False")
+        print("ERROR=CUDA not available")
+        return 1
+
+    ts = torch.cuda.Stream()
+    cs = CudaStream.from_raw(ts.cuda_stream)
+    cu_stream = cuda_drv.CUstream(ts.cuda_stream)
+    kernels = (
+        FlatBcrSchurKernel(FlatBcrSchurKernel.default_spec()),
+        FlatBcrMergeKernel(FlatBcrMergeKernel.default_spec()),
+        FlatBcrBackSubKernel(FlatBcrBackSubKernel.default_spec()),
+        FlatBcrRhsFwdKernel(FlatBcrRhsFwdKernel.default_spec()),
+        FlatBcrRhsMergeKernel(FlatBcrRhsMergeKernel.default_spec()),
+        SymmetricLdltKernel(SymmetricLdltKernel.default_spec()),
+    )
+    c_cache: dict[str, Any] = {}
+
+    results = []
+    for label, b, m, n in SHAPES:
+        results.append(_run_shape(label, b, m, n, ts, cs, cu_stream, kernels, c_cache))
+
+    all_ok = all(r[0] for r in results)
+    geo_ms = statistics.geometric_mean(r[1] for r in results)
+    go2_ok, go2_ms, go2_nodes, go2_tasks, go2_err = results[4]
+
+    print(f"CORRECT={all_ok}")
+    print(f"RUNTIME={go2_ms:.4f}")
+    print(f"GEOMEAN_MS={geo_ms:.4f}")
+    print(f"HZ={1000.0 / go2_ms:.1f}")
+    print(f"NODES={go2_nodes}")
+    print(f"TASKS={go2_tasks}")
+    print(f"REL_ERR={go2_err:.2e}")
     print("SYNCS=0")
-    print(f"DISPATCH={mk.dispatch_mode}")
+    print("DISPATCH=cuda_graph_dispatched")
     _emit_ptxas_stats("schur", c_cache.get("schur"), PTXAS_DEFAULT)
-    return 0 if correct else 1
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

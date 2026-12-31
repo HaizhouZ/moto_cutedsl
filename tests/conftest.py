@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+from collections.abc import Iterator
+
 import pytest
 
 _GPU_SERIAL_MODULES: frozenset[str] = frozenset(
@@ -29,3 +32,19 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             or item.get_closest_marker("cuda") is not None
         ):
             item.add_marker(marker)
+
+
+@pytest.fixture(autouse=True)
+def _flush_gc_around_cuda_tests(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Prevent deferred Python GC ``cudaFree`` calls from firing inside stream capture."""
+    filename = request.path.name
+    is_gpu = (
+        filename.endswith("_gpu.py")
+        or filename in _GPU_SERIAL_MODULES
+        or request.node.get_closest_marker("cuda") is not None
+    )
+    if is_gpu:
+        gc.collect()
+    yield
+    if is_gpu:
+        gc.collect()
