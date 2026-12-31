@@ -40,7 +40,7 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
     from kCuteDSL.dsl import cute
 
     kernel_op = Cusadi2BytecodeKernel(Cusadi2KernelSpec(block_size=64))
-    plan_bufs: dict[str, dict[str, Any]] = {}
+    plan_bufs: dict[tuple[str, torch.dtype], dict[str, Any]] = {}
     compiled_cache: dict[tuple[str, int], Any] = {}
 
     def _get_plan_bufs(rt: Cusadi2PlanRuntime, device: torch.device) -> dict[str, Any]:

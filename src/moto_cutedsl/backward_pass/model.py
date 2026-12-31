@@ -270,6 +270,12 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     _fused_level_elim: Any = None
     _fused_schur: Any = None
     _fused_backsub: Any = None
+    _flat_bcr_runner: Any = None
+
+    @classmethod
+    def set_flat_bcr_runner(cls, fn: Any) -> None:
+        """Register flat L2-resident strided BCR runner (or ``None``)."""
+        cls._flat_bcr_runner = fn
 
     @classmethod
     def set_fused_schur(cls, fn: Any) -> None:
@@ -506,6 +512,27 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
           fixed FP64 iterative refinement using pure ``bmm`` solves against saved FP32 factors
           (zero re-factorization, CUDA-Graph-capturable, ``syncs == 0``).
         """
+        flat_runner = BlockCyclicElimination._flat_bcr_runner
+        if self._bcr_fusion_mode == "fused_schur" and flat_runner is not None:
+            d32_c = D_t.float().contiguous()
+            l32_c = L_t.float().contiguous()
+            u32_c = U_t.float().contiguous()
+            r32_c = rhs_t.float().contiguous()
+            x32 = flat_runner(d32_c, l32_c, u32_c, r32_c)
+            if self._precision_mode == "fp32" or str(D_t.dtype).endswith("float32"):
+                return x32.to(D_t.dtype)
+            x = x32.to(D_t.dtype)
+            if self._ir_iters > 0:
+                for _ in range(self._ir_iters):
+                    res = rhs_t - self._tridiag_matvec(D_t, L_t, U_t, x, wrap)
+                    dx32 = flat_runner(
+                        D_t.float().contiguous(),
+                        L_t.float().contiguous(),
+                        U_t.float().contiguous(),
+                        res.float().contiguous(),
+                    )
+                    x = x + dx32.to(D_t.dtype)
+            return x
         if self._precision_mode == "fp64" or not callable(getattr(D_t, "float", None)):
             return self._reduce_batched_core(D_t, L_t, U_t, rhs_t, wrap)
         orig_dtype = D_t.dtype

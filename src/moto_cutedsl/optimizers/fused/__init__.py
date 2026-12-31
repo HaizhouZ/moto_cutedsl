@@ -8,6 +8,9 @@ from moto_cutedsl.optimizers.fused.components import (
 from moto_cutedsl.optimizers.fused.kernel import (
     BcrLevelElimKernel as BcrLevelElimKernel,
     BlockedLdltKernel as BlockedLdltKernel,
+    FlatBcrBackSubKernel as FlatBcrBackSubKernel,
+    FlatBcrMergeKernel as FlatBcrMergeKernel,
+    FlatBcrSchurKernel as FlatBcrSchurKernel,
     FusedBcrBackSubKernel as FusedBcrBackSubKernel,
     FusedBcrSchurKernel as FusedBcrSchurKernel,
     MultiCtaPanelTrsmKernel as MultiCtaPanelTrsmKernel,
