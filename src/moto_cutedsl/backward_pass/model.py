@@ -264,10 +264,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     """
 
     VALID_PRECISION_MODES: frozenset[str] = frozenset({"mixed_fp32_ir", "fp64", "fp32"})
-    VALID_BCR_FUSION_MODES: frozenset[str] = frozenset(
-        {"fused_schur", "fused_level", "batched_ops"}
-    )
-    _fused_level_elim: Any = None
+    VALID_BCR_FUSION_MODES: frozenset[str] = frozenset({"fused_schur", "batched_ops"})
     _fused_schur: Any = None
     _fused_backsub: Any = None
     _flat_bcr_runner: Any = None
@@ -305,22 +302,13 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         """Register universal FP32 ``FusedBcrBackSubKernel`` adapter (or ``None``)."""
         cls._fused_backsub = fn
 
-    @classmethod
-    def set_fused_level_elim(cls, fn: Any) -> None:
-        """Register fused FP32 ``BcrLevelElimKernel`` callable (or ``None`` to clear)."""
-        cls._fused_level_elim = fn
-
-    @classmethod
-    def has_fused_level_elim(cls) -> bool:
-        return cls._fused_level_elim is not None
-
     def __init__(
         self,
         backend: BlockLinalgBackend,
         *,
         precision_mode: str = "mixed_fp32_ir",
         ir_iters: int = 1,
-        bcr_fusion_mode: str = "fused_level",
+        bcr_fusion_mode: str = "fused_schur",
     ) -> None:
         super().__init__()
         if precision_mode not in self.VALID_PRECISION_MODES:
@@ -614,28 +602,17 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         L_o = L_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
         U_o = U_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
         r_o = rhs_t[:, 1::2].reshape(b_sz * n_o, nr, 1)
-        fused_elim = BlockCyclicElimination._fused_level_elim
-        if (
-            self._bcr_fusion_mode == "fused_level"
-            and fused_elim is not None
-            and str(D_t.dtype).endswith("float32")
-        ):
-            ir_f, inv_d, il_f, iu_f = fused_elim(D_o, L_o, U_o, r_o.squeeze(-1))
-            inv_r = ir_f.reshape(b_sz, n_o, nr)
-            inv_l = il_f.reshape(b_sz, n_o, nr, nr)
-            inv_u = iu_f.reshape(b_sz, n_o, nr, nr)
-        else:
-            eye_o = (
-                unwrap(bk.eye(nr, dtype="float32", device=D_t.device))
-                .unsqueeze(0)
-                .expand(b_sz * n_o, nr, nr)
-            )
-            rhs_cat = unwrap(bk.cat((wrap(r_o), wrap(eye_o), wrap(L_o), wrap(U_o)), dim=-1))
-            sol_o = SymmetricLdltSolver.solve(D_o, rhs_cat)
-            inv_r = sol_o[:, :, 0].reshape(b_sz, n_o, nr)
-            inv_d = sol_o[:, :, 1 : 1 + nr]
-            inv_l = sol_o[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_o, nr, nr)
-            inv_u = sol_o[:, :, 1 + 2 * nr : 1 + 3 * nr].reshape(b_sz, n_o, nr, nr)
+        eye_o = (
+            unwrap(bk.eye(nr, dtype="float32", device=D_t.device))
+            .unsqueeze(0)
+            .expand(b_sz * n_o, nr, nr)
+        )
+        rhs_cat = unwrap(bk.cat((wrap(r_o), wrap(eye_o), wrap(L_o), wrap(U_o)), dim=-1))
+        sol_o = SymmetricLdltSolver.solve(D_o, rhs_cat)
+        inv_r = sol_o[:, :, 0].reshape(b_sz, n_o, nr)
+        inv_d = sol_o[:, :, 1 : 1 + nr]
+        inv_l = sol_o[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_o, nr, nr)
+        inv_u = sol_o[:, :, 1 + 2 * nr : 1 + 3 * nr].reshape(b_sz, n_o, nr, nr)
 
         D_new = D_t[:, 0::2].clone()
         rhs_new = rhs_t[:, 0::2].clone()

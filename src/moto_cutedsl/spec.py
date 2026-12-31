@@ -1192,14 +1192,19 @@ class SymmetricLdltSolver(ContractBase):
 
     @staticmethod
     def solve(a: Any, b: Any) -> Any:
-        """Factor symmetric ``A`` via ``LDL^T`` and solve ``A x = b`` (no LU fallback)."""
+        """Factor symmetric ``A`` via ``LDL^T`` and solve ``A x = b`` (no silent fallback)."""
         n = int(a.shape[-1])
+        fn = SymmetricLdltSolver._fused_solver
+        bfn = SymmetricLdltSolver._blocked_solver
         if n > 64:
-            bfn = SymmetricLdltSolver._blocked_solver
             if bfn is not None:
                 return bfn(a, b)
-        fn = SymmetricLdltSolver._fused_solver
-        if fn is not None and n <= 64:
+            if fn is not None:
+                raise ValueError(
+                    f"SymmetricLdltSolver: n={n} exceeds single_cta limit (64) and no "
+                    "blocked_panel solver is registered via set_blocked_solver()."
+                )
+        elif fn is not None:
             return fn(a, b)
         l_mat, d_vec = SymmetricLdltSolver.factor(a)
         return SymmetricLdltSolver.solve_with_factors(l_mat, d_vec, b)

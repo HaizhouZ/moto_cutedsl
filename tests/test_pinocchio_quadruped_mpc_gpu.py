@@ -537,56 +537,11 @@ def test_pinocchio_quadruped_mpc_horizon100_trot_rtx4090() -> None:
     fused_ldlt = _make_fused_ldlt_solver(device)
     SymmetricLdltSolver.set_fused_solver(fused_ldlt)
 
-    def _make_fused_bcr_elim() -> Any:
-        import cuda.bindings.driver as cuda_drv
-        from cutlass.cute.runtime import from_dlpack
-        from kCuteDSL.dsl import cute
-
-        from moto_cutedsl.optimizers.fused import BcrLevelElimKernel, FusedPipelineSpec
-
-        bcr_op = BcrLevelElimKernel(FusedPipelineSpec())
-        compiled: dict[tuple[int, int], Any] = {}
-
-        def _elim(
-            d_o: torch.Tensor, l_o: torch.Tensor, u_o: torch.Tensor, r_o: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            num_b = int(d_o.shape[0])
-            n_dim = int(d_o.shape[-1])
-            if n_dim > 64:
-                raise ValueError(f"BcrLevelElimKernel requires n <= 64, got {n_dim}")
-            inv_r = torch.empty((num_b, n_dim), dtype=torch.float32, device=d_o.device)
-            inv_d = torch.empty((num_b, n_dim, n_dim), dtype=torch.float32, device=d_o.device)
-            inv_l = torch.empty((num_b, n_dim, n_dim), dtype=torch.float32, device=d_o.device)
-            inv_u = torch.empty((num_b, n_dim, n_dim), dtype=torch.float32, device=d_o.device)
-            cu_st = cuda_drv.CUstream(int(torch.cuda.current_stream(device).cuda_stream))
-            args = (
-                from_dlpack(d_o.contiguous().reshape(-1), assumed_align=16),
-                from_dlpack(l_o.contiguous().reshape(-1), assumed_align=16),
-                from_dlpack(u_o.contiguous().reshape(-1), assumed_align=16),
-                from_dlpack(r_o.contiguous().reshape(-1), assumed_align=16),
-                from_dlpack(inv_r.reshape(-1), assumed_align=16),
-                from_dlpack(inv_d.reshape(-1), assumed_align=16),
-                from_dlpack(inv_l.reshape(-1), assumed_align=16),
-                from_dlpack(inv_u.reshape(-1), assumed_align=16),
-                num_b,
-                n_dim,
-                cu_st,
-            )
-            key = (num_b, n_dim)
-            if key not in compiled:
-                compiled[key] = cute.compile(bcr_op.launch, *args)
-            compiled[key](*args)
-            return inv_r, inv_d, inv_l, inv_u
-
-        return _elim
-
     from moto_cutedsl.backward_pass import BlockCyclicElimination
 
-    fused_bcr = _make_fused_bcr_elim()
     try:
         ns_f64, dl_f64, _, _ = opt_fp64.solve_blocks(nodes_blk, edges_blk)
         eq_f64, stat_f64 = _compute_het_kkt_residuals(nodes_blk, edges_blk, ns_f64, dl_f64)
-        BlockCyclicElimination.set_fused_level_elim(None)
         ns_mix, dl_mix, _, _ = opt_mixed.solve_blocks(nodes_blk, edges_blk)
         eq_mix, stat_mix = _compute_het_kkt_residuals(nodes_blk, edges_blk, ns_mix, dl_mix)
         assert eq_f64 < 1e-9
@@ -594,14 +549,13 @@ def test_pinocchio_quadruped_mpc_horizon100_trot_rtx4090() -> None:
         assert eq_mix < 1e-6
         assert stat_mix < 1e-6
 
-        bce_fused = BlockCyclicElimination(
+        bce_batched = BlockCyclicElimination(
             TorchCudaBlockLinalgBackend(),
             precision_mode="mixed_fp32_ir",
             ir_iters=1,
-            bcr_fusion_mode="fused_level",
+            bcr_fusion_mode="batched_ops",
         )
-        BlockCyclicElimination.set_fused_level_elim(fused_bcr)
-        ns_bf, dl_bf, _, _ = bce_fused.solve_blocks(nodes_blk, edges_blk)
+        ns_bf, dl_bf, _, _ = bce_batched.solve_blocks(nodes_blk, edges_blk)
         eq_bf, stat_bf = _compute_het_kkt_residuals(nodes_blk, edges_blk, ns_bf, dl_bf)
         assert eq_bf < 1e-8
         assert stat_bf < 1e-12
@@ -630,22 +584,19 @@ def test_pinocchio_quadruped_mpc_horizon100_trot_rtx4090() -> None:
                 return float(ev0.elapsed_time(ev1) / replays)
 
         fp64_ms = _bench_fn(lambda: opt_fp64.solve_blocks(nodes_blk, edges_blk))
-        BlockCyclicElimination.set_fused_level_elim(None)
         mixed_ms = _bench_fn(lambda: opt_mixed.solve_blocks(nodes_blk, edges_blk))
-        BlockCyclicElimination.set_fused_level_elim(fused_bcr)
-        fused_ms = _bench_fn(lambda: bce_fused.solve_blocks(nodes_blk, edges_blk))
-        speedup = fp64_ms / fused_ms
+        batched_ms = _bench_fn(lambda: bce_batched.solve_blocks(nodes_blk, edges_blk))
+        speedup = fp64_ms / batched_ms
 
         print(
             f"[Pinocchio Go2 Trot MPC T={horizon} B={batch} RTX 4090] "
             f"nx={nx} runs={len(gplan.runs)} buckets={len(gplan.node_buckets)} "
             f"plan_ms={plan_ms:.3f} fp64_ms={fp64_ms:.4f} mixed_ms={mixed_ms:.4f} "
-            f"fused_bcr_ms={fused_ms:.4f} speedup={speedup:.2f}x "
+            f"batched_bcr_ms={batched_ms:.4f} speedup={speedup:.2f}x "
             f"eq_res={eq_bf:.2e} stat_res={stat_bf:.2e} "
             f"max_diff_vs_fp64={max_diff:.2e} syncs=0"
         )
     finally:
-        BlockCyclicElimination.set_fused_level_elim(None)
         SymmetricLdltSolver.set_fused_solver(None)
 
 

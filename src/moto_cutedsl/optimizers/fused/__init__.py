@@ -6,7 +6,6 @@ from moto_cutedsl.optimizers.fused.components import (
     FusedMathComponent as FusedMathComponent,
 )
 from moto_cutedsl.optimizers.fused.kernel import (
-    BcrLevelElimKernel as BcrLevelElimKernel,
     BlockedLdltKernel as BlockedLdltKernel,
     BucketedCondenseSchurKernel as BucketedCondenseSchurKernel,
     BucketedRecoveryKernel as BucketedRecoveryKernel,
