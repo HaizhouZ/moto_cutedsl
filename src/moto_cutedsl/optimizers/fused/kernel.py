@@ -3755,10 +3755,12 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
     """On-chip fused FP32 per-bucket primal condensation + Schur complement kernel (``ny <= 64``).
 
     Eliminates intermediate ``top/bot/h_b/e_out/e_in/rhs_b`` ``cat`` copies, separate
-    ``SymmetricLdltKernel`` calls, and 6 separate ``bmm`` Schur products per bucket:
-    1 CTA per node loads ``Q, M, R`` directly into SMEM ``s_h`` (16.5 KB), factors
+    ``SymmetricLdltKernel`` calls, 6 separate ``bmm`` Schur products, AND all per-bucket
+    ``index_add_`` / ``index_copy_`` / ``index_select`` scatter ops:
+    1 CTA per ``(b, pos)`` node loads ``Q, M, R`` directly into SMEM ``s_h`` (16.5 KB), factors
     ``H = L diag(d) L^T`` cooperatively, solves ``H^{-1} [g, E_in^T, E_out^T]`` in parallel,
-    and writes all 6 Schur blocks ``(d_out, r_out, l_src, d_in, r_in, u_dst)`` directly.
+    and writes all 6 Schur blocks straight into the race-free disjoint flat tridiagonal slots
+    ``(d_out_all, r_out_all, l_all, d_in_all, r_in_all, u_all)`` using ``node_t[pos]``.
     """
 
     @classmethod
@@ -3768,6 +3770,7 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
     def aot_signature(self) -> AotSpec:
         mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
         vec_dim = SymDim("B_N", divisibility=1, min_value=1)
+        idx_dim = SymDim("CNT", divisibility=1, min_value=1)
         return AotSpec(
             name="bucketed_condense_schur_f32",
             tensors=(
@@ -3779,15 +3782,16 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
                 SymbolicTensorSpec("j_src", "float32", (mat_dim,), access="read"),
                 SymbolicTensorSpec("j_u", "float32", (mat_dim,), access="read"),
                 SymbolicTensorSpec("e_in_x", "float32", (mat_dim,), access="read"),
+                SymbolicTensorSpec("node_t", "int32", (idx_dim,), access="read"),
                 SymbolicTensorSpec("hinv_g", "float32", (vec_dim,), access="readwrite"),
                 SymbolicTensorSpec("hinv_in", "float32", (mat_dim,), access="readwrite"),
                 SymbolicTensorSpec("hinv_out", "float32", (mat_dim,), access="readwrite"),
-                SymbolicTensorSpec("d_out", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("r_out", "float32", (vec_dim,), access="write"),
-                SymbolicTensorSpec("l_src", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("d_in", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("r_in", "float32", (vec_dim,), access="write"),
-                SymbolicTensorSpec("u_dst", "float32", (mat_dim,), access="write"),
+                SymbolicTensorSpec("d_out_all", "float32", (mat_dim,), access="write"),
+                SymbolicTensorSpec("r_out_all", "float32", (vec_dim,), access="write"),
+                SymbolicTensorSpec("l_all", "float32", (mat_dim,), access="write"),
+                SymbolicTensorSpec("d_in_all", "float32", (mat_dim,), access="write"),
+                SymbolicTensorSpec("r_in_all", "float32", (vec_dim,), access="write"),
+                SymbolicTensorSpec("u_all", "float32", (mat_dim,), access="write"),
             ),
         )
 
@@ -3807,16 +3811,20 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
         j_src: CuteTensorLike,
         j_u: CuteTensorLike,
         e_in_x: CuteTensorLike,
+        node_t: CuteTensorLike,
         hinv_g: CuteTensorLike,
         hinv_in: CuteTensorLike,
         hinv_out: CuteTensorLike,
-        d_out: CuteTensorLike,
-        r_out: CuteTensorLike,
-        l_src: CuteTensorLike,
-        d_in: CuteTensorLike,
-        r_in: CuteTensorLike,
-        u_dst: CuteTensorLike,
+        d_out_all: CuteTensorLike,
+        r_out_all: CuteTensorLike,
+        l_all: CuteTensorLike,
+        d_in_all: CuteTensorLike,
+        r_in_all: CuteTensorLike,
+        u_all: CuteTensorLike,
         num_nodes: IndexLike,
+        cnt: IndexLike,
+        m_blocks: IndexLike,
+        offset: IndexLike,
         nx: IndexLike,
         nu: IndexLike,
         stream: CuteStreamLike,
@@ -3830,15 +3838,19 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
             GMemRead[F32](j_src, alignment_bytes=16),
             GMemRead[F32](j_u, alignment_bytes=16),
             GMemRead[F32](e_in_x, alignment_bytes=16),
+            GMemRead[I32](node_t, alignment_bytes=4),
             GMemReadWrite[F32](hinv_g, alignment_bytes=16),
             GMemReadWrite[F32](hinv_in, alignment_bytes=16),
             GMemReadWrite[F32](hinv_out, alignment_bytes=16),
-            GMemWrite[F32](d_out, alignment_bytes=16),
-            GMemWrite[F32](r_out, alignment_bytes=16),
-            GMemWrite[F32](l_src, alignment_bytes=16),
-            GMemWrite[F32](d_in, alignment_bytes=16),
-            GMemWrite[F32](r_in, alignment_bytes=16),
-            GMemWrite[F32](u_dst, alignment_bytes=16),
+            GMemWrite[F32](d_out_all, alignment_bytes=16),
+            GMemWrite[F32](r_out_all, alignment_bytes=16),
+            GMemWrite[F32](l_all, alignment_bytes=16),
+            GMemWrite[F32](d_in_all, alignment_bytes=16),
+            GMemWrite[F32](r_in_all, alignment_bytes=16),
+            GMemWrite[F32](u_all, alignment_bytes=16),
+            cnt,
+            m_blocks,
+            offset,
             nx,
             nu,
         ).launch(grid=(num_nodes, 1, 1), block=(128, 1, 1), stream=stream)
@@ -3854,15 +3866,19 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
         j_src: GMemRead[F32],
         j_u: GMemRead[F32],
         e_in_x: GMemRead[F32],
+        node_t: GMemRead[I32],
         hinv_g: GMemReadWrite[F32],
         hinv_in: GMemReadWrite[F32],
         hinv_out: GMemReadWrite[F32],
-        d_out: GMemWrite[F32],
-        r_out: GMemWrite[F32],
-        l_src: GMemWrite[F32],
-        d_in: GMemWrite[F32],
-        r_in: GMemWrite[F32],
-        u_dst: GMemWrite[F32],
+        d_out_all: GMemWrite[F32],
+        r_out_all: GMemWrite[F32],
+        l_all: GMemWrite[F32],
+        d_in_all: GMemWrite[F32],
+        r_in_all: GMemWrite[F32],
+        u_all: GMemWrite[F32],
+        cnt: IndexLike,
+        m_blocks: IndexLike,
+        offset: IndexLike,
         nx: IndexLike,
         nu: IndexLike,
     ) -> None:
@@ -3890,6 +3906,19 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
         gu_base = bidx * nu
         hi_base = bidx * yx
         hg_base = bidx * ny
+
+        # Map (bidx) -> (batch_idx, pos) -> final flat tridiagonal slots (out_i, in_i)
+        b_i = bidx // cnt
+        pos = bidx - b_i * cnt
+        t_val = cutlass.Int32(node_t.load(pos))
+        out_i = offset + t_val
+        in_i = out_i - cutlass.Int32(1)
+        out_slot = b_i * m_blocks + out_i
+        out_mat_base = out_slot * xx
+        out_vec_base = out_slot * nx
+        in_slot = b_i * m_blocks + in_i
+        in_mat_base = in_slot * xx
+        in_vec_base = in_slot * nx
 
         # 1. Directly assemble & symmetrize H = [[Q, M], [M^T, R]] into SMEM (zero cat!)
         total_h = ny * ny
@@ -4059,7 +4088,7 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
             col = col + bdim
         cute.arch.sync_threads()
 
-        # 4. Emit all 4 Schur matrix blocks + 2 Schur RHS vectors directly (zero bmm!)
+        # 4. Direct race-free scatter into final flat tridiagonal slots (zero index_add_/copy_!)
         idx_s = cutlass.Int32(tidx)
         while idx_s < xx:
             r = idx_s // nx
@@ -4085,10 +4114,11 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
                 acc_di = acc_di + ei * hi_in
                 acc_ud = acc_ud + ei * hi_out
                 kk = kk + cutlass.Int32(1)
-            d_out.store(acc_do, q_base + idx_s)
-            l_src.store(acc_ls, q_base + idx_s)
-            d_in.store(acc_di, q_base + idx_s)
-            u_dst.store(acc_ud, q_base + idx_s)
+            d_out_all.store(acc_do, out_mat_base + idx_s)
+            if in_i >= 0:
+                l_all.store(acc_ls, out_mat_base + idx_s)
+                d_in_all.store(acc_di, in_mat_base + idx_s)
+                u_all.store(acc_ud, in_mat_base + idx_s)
             idx_s = idx_s + bdim
 
         idx_rv = cutlass.Int32(tidx)
@@ -4109,15 +4139,140 @@ class BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec]):
                 acc_ro = acc_ro + eo * hg
                 acc_ri = acc_ri + ei * hg
                 kk = kk + cutlass.Int32(1)
-            r_out.store(acc_ro, gx_base + idx_rv)
-            r_in.store(acc_ri, gx_base + idx_rv)
+            r_out_all.store(-acc_ro, out_vec_base + idx_rv)
+            if in_i >= 0:
+                r_in_all.store(-acc_ri, in_vec_base + idx_rv)
             idx_rv = idx_rv + bdim
+
+
+@aot_kernel("bucketed_recovery_f32")
+class BucketedRecoveryKernel(CuteKernel[FusedPipelineSpec]):
+    """Fused FP32 per-bucket primal step recovery kernel (``nx <= 64``).
+
+    Replaces separate ``index_select(lam_in/lam_out)`` + ``clone()`` + 2 ``bmm``s + ``squeeze``
+    with a single launch per bucket computing:
+    ``dy = -hinv_g - hinv_in @ lam[b, in_i] - hinv_out @ lam[b, out_i]``.
+    """
+
+    @classmethod
+    def default_spec(cls) -> FusedPipelineSpec:
+        return FusedPipelineSpec()
+
+    def aot_signature(self) -> AotSpec:
+        mat_dim = SymDim("B_Y_X", divisibility=1, min_value=1)
+        vec_dim = SymDim("B_Y", divisibility=1, min_value=1)
+        lam_dim = SymDim("B_M_X", divisibility=1, min_value=1)
+        idx_dim = SymDim("CNT", divisibility=1, min_value=1)
+        return AotSpec(
+            name="bucketed_recovery_f32",
+            tensors=(
+                SymbolicTensorSpec("hinv_g", "float32", (vec_dim,), access="read"),
+                SymbolicTensorSpec("hinv_in", "float32", (mat_dim,), access="read"),
+                SymbolicTensorSpec("hinv_out", "float32", (mat_dim,), access="read"),
+                SymbolicTensorSpec("lam_all", "float32", (lam_dim,), access="read"),
+                SymbolicTensorSpec("node_t", "int32", (idx_dim,), access="read"),
+                SymbolicTensorSpec("dy_out", "float32", (vec_dim,), access="write"),
+            ),
+        )
+
+    def launch_config(self, ny: int) -> LaunchConfig:
+        if ny <= 0 or ny > 64:
+            raise ValueError(f"BucketedRecoveryKernel requires 1 <= ny <= 64, got {ny}")
+        return LaunchConfig(grid=(ny, 1, 1), block=(128, 1, 1), smem_bytes=128 * 4)
+
+    @cute.jit
+    def launch(
+        self,
+        hinv_g: CuteTensorLike,
+        hinv_in: CuteTensorLike,
+        hinv_out: CuteTensorLike,
+        lam_all: CuteTensorLike,
+        node_t: CuteTensorLike,
+        dy_out: CuteTensorLike,
+        num_nodes: IndexLike,
+        cnt: IndexLike,
+        m_blocks: IndexLike,
+        offset: IndexLike,
+        nx: IndexLike,
+        ny: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        self.kernel(
+            GMemRead[F32](hinv_g, alignment_bytes=16),
+            GMemRead[F32](hinv_in, alignment_bytes=16),
+            GMemRead[F32](hinv_out, alignment_bytes=16),
+            GMemRead[F32](lam_all, alignment_bytes=16),
+            GMemRead[I32](node_t, alignment_bytes=4),
+            GMemWrite[F32](dy_out, alignment_bytes=16),
+            cnt,
+            m_blocks,
+            offset,
+            nx,
+            ny,
+        ).launch(grid=(num_nodes, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        hinv_g: GMemRead[F32],
+        hinv_in: GMemRead[F32],
+        hinv_out: GMemRead[F32],
+        lam_all: GMemRead[F32],
+        node_t: GMemRead[I32],
+        dy_out: GMemWrite[F32],
+        cnt: IndexLike,
+        m_blocks: IndexLike,
+        offset: IndexLike,
+        nx: IndexLike,
+        ny: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+
+        zero = cutlass.Float32(0.0)
+        smem = cutlass.utils.SmemAllocator()
+        s_lam_in = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)), 16)
+        s_lam_out = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)), 16)
+
+        b_i = bidx // cnt
+        pos = bidx - b_i * cnt
+        t_val = cutlass.Int32(node_t.load(pos))
+        out_i = offset + t_val
+        in_i = out_i - cutlass.Int32(1)
+        out_vec_base = (b_i * m_blocks + out_i) * nx
+        in_vec_base = (b_i * m_blocks + in_i) * nx
+
+        j_ld = cutlass.Int32(tidx)
+        while j_ld < nx:
+            s_lam_out[j_ld] = cutlass.Float32(lam_all.load(out_vec_base + j_ld))
+            if in_i >= 0:
+                s_lam_in[j_ld] = cutlass.Float32(lam_all.load(in_vec_base + j_ld))
+            else:
+                s_lam_in[j_ld] = zero
+            j_ld = j_ld + bdim
+        cute.arch.sync_threads()
+
+        hg_base = bidx * ny
+        hi_base = bidx * ny * nx
+        r = cutlass.Int32(tidx)
+        while r < ny:
+            acc = -cutlass.Float32(hinv_g.load(hg_base + r))
+            row_base = hi_base + r * nx
+            j = cutlass.Int32(0)
+            while j < nx:
+                acc = acc - cutlass.Float32(hinv_in.load(row_base + j)) * s_lam_in[j]
+                acc = acc - cutlass.Float32(hinv_out.load(row_base + j)) * s_lam_out[j]
+                j = j + cutlass.Int32(1)
+            dy_out.store(acc, hg_base + r)
+            r = r + bdim
 
 
 __all__ = [
     "BcrLevelElimKernel",
     "BlockedLdltKernel",
     "BucketedCondenseSchurKernel",
+    "BucketedRecoveryKernel",
     "FlatBcrBackSubKernel",
     "FlatBcrMergeKernel",
     "FlatBcrRhsFwdKernel",
