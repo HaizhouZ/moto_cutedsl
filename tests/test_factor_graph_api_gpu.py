@@ -380,3 +380,103 @@ def test_factor_solution_fields_and_state_view_gpu() -> None:
     assert sol_ch(xs.q).shape == (8, 5, 2)
     assert sol_ch.get(xs[2].v).shape == (8, 2)
     assert sol_ch(xs[:-1].q).shape == (8, 4, 2)
+
+
+@pytest.mark.xdist_group("gpu_serial")
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mixed_per_constraint_handling_factor_graph_and_composite_gpu() -> None:
+    """Mix NullSpaceProjection, PmmInequality, & ImplicitIpm(GondzioBarrier) in one problem."""
+    from tests.test_friction_cone_ipm_gpu import build_friction_cone_formulation
+    from tests.torch_backend import TorchCudaBlockLinalgBackend
+
+    from moto_cutedsl import (
+        FilterLineSearchGlobalization,
+        GondzioBarrier,
+        ImplicitIpm,
+        NullSpaceProjection,
+        PmmInequality,
+        PmmParamUpdate,
+    )
+    from moto_cutedsl.backward_pass import BlockCyclicElimination
+    from moto_cutedsl.lqoc import CompositeSubBlockSolver
+    from moto_cutedsl.optimizers.sqp import SqpIpmSpec
+
+    # 1. Declarative FactorGraph per-constraint handling + type fail-closed checks
+    g = FactorGraph("mixed_handling")
+    x = g.sym("x", 2)
+    u = g.sym("u", 1)
+    h_eq = NullSpaceProjection()
+    h_fric = PmmInequality(param_update=PmmParamUpdate())
+    h_tau = ImplicitIpm(barrier=GondzioBarrier(max_corrections=2))
+    c_dyn = g.subject_to(x - torch.zeros(2) == 0, handling=h_eq, name="dyn")
+    c_fric = g.subject_to(u <= 1.0, handling=h_fric, name="fric")
+    c_tau = g.subject_to(u >= -1.0, handling=h_tau, name="tau")
+    assert c_dyn.handling is h_eq
+    assert c_fric.handling is h_fric
+    assert c_tau.handling is h_tau
+    assert [f.handling for f in g.factors] == [h_eq, h_fric, h_tau]
+    assert g.constraint_handlers == {"dyn": h_eq, "fric": h_fric, "tau": h_tau}
+    with pytest.raises(ValueError, match="does not execute per-constraint mixed handling"):
+        g.compile()
+    with pytest.raises(TypeError, match="Equality constraint handling"):
+        g.subject_to(x - torch.zeros(2) == 0, handling=h_fric)
+    with pytest.raises(TypeError, match="Inequality constraint handling"):
+        g.subject_to(u <= 1.0, handling=h_eq)
+
+    # 2. Live RTX 4090 GPU solve via CompositeSubBlockSolver with mixed handlers
+    batch, horizon, nx, n_feet, n_tau = 4, 8, 12, 2, 6
+    form, nu, ni = build_friction_cone_formulation(
+        batch_size=batch, horizon=horizon, nx=nx, n_feet=n_feet, n_tau=n_tau
+    )
+    spec = SqpIpmSpec(
+        batch_size=batch,
+        horizon=horizon,
+        state_dim=nx,
+        input_dim=nu,
+        eq_dim=horizon * nx,
+        ineq_dim=horizon * ni,
+        max_sqp_iters=60,
+        mu_init=0.5,
+        eq_tol=1e-5,
+        ineq_tol=1e-5,
+        stat_tol=1e-4,
+    )
+    bk = TorchCudaBlockLinalgBackend()
+    comp = CompositeSubBlockSolver(
+        spec,
+        form,
+        backend=bk,
+        backward_pass=BlockCyclicElimination(bk, precision_mode="fp64"),
+        constraint_handlers={
+            "dynamics": h_eq,
+            "friction": h_fric,
+            "torque": h_tau,
+        },
+        constraint_slices={
+            "friction": slice(0, 12),
+            "torque": slice(12, 24),
+        },
+    )
+    assert comp.constraint_handlers()["friction"] is h_fric
+    assert comp.constraint_handlers()["torque"] is h_tau
+    glob = FilterLineSearchGlobalization()
+    from kCuteDSL.aot import CudaStream
+
+    res = glob.run(comp, max_iters=60, stream=CudaStream.create())
+    assert res.is_converged(), f"mixed handling failed: {res.metrics}"
+    assert res.metrics.max_eq_res <= 1e-5
+    assert res.metrics.max_ineq_viol <= 1e-5
+    assert res.metrics.max_compl <= 1e-4
+    meh_m = comp.mehrotra_mask()
+    mcc_m = comp.mcc_mask()
+    rho_v = comp.rho_vector()
+    assert meh_m is not None
+    assert not bool(meh_m[:12].any().item())
+    assert bool(meh_m[12:].all().item())
+    assert mcc_m is not None
+    assert not bool(mcc_m[:12].any().item())
+    assert bool(mcc_m[12:].all().item())
+    assert rho_v is not None
+    assert float(rho_v[:12].min().item()) >= 1e-10
+    assert float(rho_v[12:].max().item()) == pytest.approx(1e-10)

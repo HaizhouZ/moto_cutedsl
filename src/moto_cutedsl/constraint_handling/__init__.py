@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 from moto_cutedsl.constraint_handling.model import (
+    AdaptiveLoqoBarrier,
     BarrierUpdate,
     ConstraintHandlingSpec,
     EqualityHandling,
     ExplicitIpm,
     FractionToBoundary,
+    GondzioBarrier,
     ImplicitIpm,
     InequalityHandling,
+    MehrotraBarrier,
+    MonotoneBarrier,
     NullSpaceProjection,
     ParamUpdate,
+    PiqpInequality,
     PiqpParamUpdate,
     PmmEquality,
     PmmInequality,
@@ -20,15 +25,20 @@ from moto_cutedsl.constraint_handling.model import (
 )
 
 __all__ = [
+    "AdaptiveLoqoBarrier",
     "BarrierUpdate",
     "ConstraintHandlingSpec",
     "EqualityHandling",
     "ExplicitIpm",
     "FractionToBoundary",
+    "GondzioBarrier",
     "ImplicitIpm",
     "InequalityHandling",
+    "MehrotraBarrier",
+    "MonotoneBarrier",
     "NullSpaceProjection",
     "ParamUpdate",
+    "PiqpInequality",
     "PiqpParamUpdate",
     "PmmEquality",
     "PmmInequality",

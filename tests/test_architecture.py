@@ -432,6 +432,19 @@ def test_top_level_public_surface_and_solver_config() -> None:
     for pub in (
         "SolverConfig",
         "ConstraintHandlingSpec",
+        "BarrierUpdate",
+        "MonotoneBarrier",
+        "AdaptiveLoqoBarrier",
+        "MehrotraBarrier",
+        "GondzioBarrier",
+        "PmmParamUpdate",
+        "PiqpParamUpdate",
+        "NullSpaceProjection",
+        "PmmEquality",
+        "ExplicitIpm",
+        "ImplicitIpm",
+        "PmmInequality",
+        "PiqpInequality",
         "MeritBacktrackGlobalization",
         "FilterLineSearchGlobalization",
         "TrustRegionGlobalization",
@@ -461,12 +474,14 @@ def test_top_level_public_surface_and_solver_config() -> None:
 
     cfg = moto_cutedsl.SolverConfig(
         constraint_handling=moto_cutedsl.ConstraintHandlingSpec.pmm(),
-        globalization="filter",
-        rollout="projected_linear",
+        globalization=moto_cutedsl.FilterLineSearchGlobalization(),
+        rollout=moto_cutedsl.ProjectedLinearRollout(),
     )
-    assert cfg.globalization == "filter"
-    assert cfg.rollout == "projected_linear"
-    with pytest.raises(ValueError, match="globalization"):
-        moto_cutedsl.SolverConfig(globalization="bad")
-    with pytest.raises(ValueError, match="rollout"):
-        moto_cutedsl.SolverConfig(rollout="bad")
+    assert isinstance(cfg.globalization, moto_cutedsl.FilterLineSearchGlobalization)
+    assert isinstance(cfg.rollout, moto_cutedsl.ProjectedLinearRollout)
+    with pytest.raises(TypeError, match="globalization"):
+        moto_cutedsl.SolverConfig(globalization="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="rollout"):
+        moto_cutedsl.SolverConfig(rollout="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="constraint_handling"):
+        moto_cutedsl.SolverConfig(constraint_handling="bad")  # type: ignore[arg-type]

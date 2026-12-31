@@ -130,14 +130,14 @@ class ProximalParamUpdate(ParamUpdate, ContractBase):
 
 
 class BarrierUpdate(ParamUpdate, ContractBase):
-    """Shared barrier update strategy (``ParamUpdate`` specialization for IPM).
+    """Base IPM barrier-update policy (``ParamUpdate`` specialization for IPM).
 
-    Supports:
-    - ``strategy="adaptive"`` (default):
-      ``max(mu_min, min(mu_shrink * mu, barrier_factor * comp_gap))``.
-    - ``strategy="monotone"`` (IPOPT / Fiacco-McCormick): hold ``mu`` while
-      ``barrier_kkt_err > kappa_eps * mu``; otherwise shrink via
-      ``max(mu_min, min(kappa_mu * mu, mu ** theta_mu))``.
+    Subclasses encode valid algorithm combinations polymorphically so illegal
+    combinations (e.g. monotone barrier + Mehrotra centering) are unrepresentable:
+    - :class:`MonotoneBarrier`: classic IPOPT Fiacco-McCormick continuation.
+    - :class:`AdaptiveLoqoBarrier`: LOQO proportional adaptive shrink.
+    - :class:`MehrotraBarrier`: Mehrotra predictor-corrector centering.
+    - :class:`GondzioBarrier`: Gondzio Multiple Centrality Corrections (MCC).
     """
 
     def __init__(
@@ -146,10 +146,6 @@ class BarrierUpdate(ParamUpdate, ContractBase):
         mu_min: float = 1e-8,
         mu_shrink: float = 0.2,
         barrier_factor: float = 0.2,
-        strategy: str = "adaptive",
-        kappa_mu: float = 0.2,
-        theta_mu: float = 1.5,
-        kappa_eps: float = 10.0,
     ) -> None:
         super().__init__()
         if mu_min <= 0.0:
@@ -158,23 +154,9 @@ class BarrierUpdate(ParamUpdate, ContractBase):
             raise ValueError(f"mu_shrink must be in (0, 1), got {mu_shrink}")
         if not (0.0 < barrier_factor < 1.0):
             raise ValueError(f"barrier_factor must be in (0, 1), got {barrier_factor}")
-        if strategy not in {"adaptive", "monotone"}:
-            raise ValueError(
-                f"BarrierUpdate strategy must be 'adaptive' or 'monotone', got {strategy!r}"
-            )
-        if not (0.0 < kappa_mu < 1.0):
-            raise ValueError(f"kappa_mu must be in (0, 1), got {kappa_mu}")
-        if not (1.0 < theta_mu < 2.0):
-            raise ValueError(f"theta_mu must be in (1, 2), got {theta_mu}")
-        if kappa_eps <= 0.0:
-            raise ValueError(f"kappa_eps must be > 0, got {kappa_eps}")
         self._mu_min = float(mu_min)
         self._mu_shrink = float(mu_shrink)
         self._barrier_factor = float(barrier_factor)
-        self._strategy = strategy
-        self._kappa_mu = float(kappa_mu)
-        self._theta_mu = float(theta_mu)
-        self._kappa_eps = float(kappa_eps)
 
     @property
     def mu_min(self) -> float:
@@ -188,21 +170,17 @@ class BarrierUpdate(ParamUpdate, ContractBase):
     def barrier_factor(self) -> float:
         return self._barrier_factor
 
-    @property
-    def strategy(self) -> str:
-        return self._strategy
+    def uses_mehrotra(self) -> bool:
+        """Return ``True`` if this barrier strategy uses Mehrotra predictor-corrector."""
+        return False
 
-    @property
-    def kappa_mu(self) -> float:
-        return self._kappa_mu
+    def mcc_steps(self) -> int:
+        """Return maximum Gondzio Multiple Centrality Corrections (MCC) per iteration."""
+        return 0
 
-    @property
-    def theta_mu(self) -> float:
-        return self._theta_mu
-
-    @property
-    def kappa_eps(self) -> float:
-        return self._kappa_eps
+    def requires_barrier_kkt_err(self) -> bool:
+        """Return ``True`` if :meth:`next_mu` requires per-batch ``barrier_kkt_err``."""
+        return False
 
     @classmethod
     def from_spec(cls, spec: Any) -> BarrierUpdate:
@@ -212,22 +190,9 @@ class BarrierUpdate(ParamUpdate, ContractBase):
             barrier_factor=spec.barrier_factor,
         )
 
-    def monotone_next_mu(self, mu: Any, barrier_kkt_err: Any) -> Any:
-        """Compute IPOPT / Fiacco-McCormick monotone barrier update on GPU tensors."""
-        mu_t = _TensorOps.unwrap(mu)
-        err_t = _TensorOps.unwrap(barrier_kkt_err)
-        mu_floor = mu_t.new_full(mu_t.shape, self._mu_min)
-        shrunk = (self._kappa_mu * mu_t).minimum(mu_t.clamp_min(self._mu_min) ** self._theta_mu)
-        candidate = mu_floor.maximum(shrunk)
-        should_shrink = err_t <= (self._kappa_eps * mu_t)
-        return candidate.where(should_shrink, mu_t)
-
     def next_mu(self, mu: Any, comp_gap: Any, *, barrier_kkt_err: Any = None) -> Any:
-        """Compute next barrier parameter under ``adaptive`` or ``monotone`` strategy."""
-        if self._strategy == "monotone":
-            if barrier_kkt_err is None:
-                raise ValueError("BarrierUpdate(strategy='monotone') requires barrier_kkt_err")
-            return self.monotone_next_mu(mu, barrier_kkt_err)
+        """Compute next barrier parameter (default: LOQO adaptive proportional shrink)."""
+        _ = barrier_kkt_err
         mu_t = _TensorOps.unwrap(mu)
         gap_t = _TensorOps.unwrap(comp_gap)
         mu_floor = mu_t.new_full(mu_t.shape, self._mu_min)
@@ -235,7 +200,7 @@ class BarrierUpdate(ParamUpdate, ContractBase):
         return mu_floor.maximum(shrunk)
 
     def next_param(self, current: Any, metric: Any) -> Any:
-        """Implement ``ParamUpdate.next_param`` via adaptive barrier shrink."""
+        """Implement ``ParamUpdate.next_param`` via :meth:`next_mu`."""
         return self.next_mu(current, metric)
 
     def mehrotra_mu(self, gap: Any, gap_aff: Any) -> Any:
@@ -251,6 +216,125 @@ class BarrierUpdate(ParamUpdate, ContractBase):
         s_t = _TensorOps.unwrap(s).clamp_min(eps)
         z_t = _TensorOps.unwrap(z).clamp_min(eps)
         return (s_t * z_t).mean(dim=1).clamp_min(max(self._mu_min, eps * eps))
+
+
+class MonotoneBarrier(BarrierUpdate, ContractBase):
+    """Classic IPOPT / Fiacco-McCormick monotone barrier continuation.
+
+    Holds ``mu`` fixed while ``E_mu > kappa_eps * mu``; otherwise shrinks via
+    ``max(mu_min, min(kappa_mu * mu, mu ** theta_mu))``. Has no Mehrotra option.
+    """
+
+    def __init__(
+        self,
+        *,
+        mu_min: float = 1e-8,
+        kappa_mu: float = 0.2,
+        theta_mu: float = 1.5,
+        kappa_eps: float = 10.0,
+    ) -> None:
+        super().__init__(mu_min=mu_min, mu_shrink=kappa_mu, barrier_factor=kappa_mu)
+        if not (0.0 < kappa_mu < 1.0):
+            raise ValueError(f"kappa_mu must be in (0, 1), got {kappa_mu}")
+        if not (1.0 < theta_mu < 2.0):
+            raise ValueError(f"theta_mu must be in (1, 2), got {theta_mu}")
+        if kappa_eps <= 0.0:
+            raise ValueError(f"kappa_eps must be > 0, got {kappa_eps}")
+        self._kappa_mu = float(kappa_mu)
+        self._theta_mu = float(theta_mu)
+        self._kappa_eps = float(kappa_eps)
+
+    @property
+    def kappa_mu(self) -> float:
+        return self._kappa_mu
+
+    @property
+    def theta_mu(self) -> float:
+        return self._theta_mu
+
+    @property
+    def kappa_eps(self) -> float:
+        return self._kappa_eps
+
+    def requires_barrier_kkt_err(self) -> bool:
+        return True
+
+    def next_mu(self, mu: Any, comp_gap: Any, *, barrier_kkt_err: Any = None) -> Any:
+        _ = comp_gap
+        if barrier_kkt_err is None:
+            raise ValueError("MonotoneBarrier.next_mu() requires barrier_kkt_err")
+        mu_t = _TensorOps.unwrap(mu)
+        err_t = _TensorOps.unwrap(barrier_kkt_err)
+        mu_floor = mu_t.new_full(mu_t.shape, self._mu_min)
+        shrunk = (self._kappa_mu * mu_t).minimum(mu_t.clamp_min(self._mu_min) ** self._theta_mu)
+        candidate = mu_floor.maximum(shrunk)
+        should_shrink = err_t <= (self._kappa_eps * mu_t)
+        return candidate.where(should_shrink, mu_t)
+
+
+class AdaptiveLoqoBarrier(BarrierUpdate, ContractBase):
+    """LOQO-style adaptive proportional barrier shrink without predictor-corrector."""
+
+
+class MehrotraBarrier(BarrierUpdate, ContractBase):
+    """Mehrotra probing predictor-corrector barrier policy (0 extra factorizations)."""
+
+    def uses_mehrotra(self) -> bool:
+        return True
+
+
+class GondzioBarrier(MehrotraBarrier, ContractBase):
+    """Gondzio Multiple Centrality Corrections (MCC) built on :class:`MehrotraBarrier`.
+
+    Projects trial complementarity ``s_t * z_t`` into
+    ``[beta_min * mu_corr, beta_max * mu_corr]`` using up to ``max_corrections``
+    zero-refactorization RHS-only solves, accepting only when ``min(alpha_p, alpha_d)``
+    improves by at least ``gamma_mcc``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_corrections: int = 2,
+        beta_min: float = 0.1,
+        beta_max: float = 10.0,
+        gamma_mcc: float = 0.1,
+        mu_min: float = 1e-8,
+        mu_shrink: float = 0.2,
+        barrier_factor: float = 0.2,
+    ) -> None:
+        super().__init__(mu_min=mu_min, mu_shrink=mu_shrink, barrier_factor=barrier_factor)
+        if max_corrections < 1:
+            raise ValueError(f"max_corrections must be >= 1, got {max_corrections}")
+        if not (0.0 < beta_min < 1.0):
+            raise ValueError(f"beta_min must be in (0, 1), got {beta_min}")
+        if beta_max <= 1.0:
+            raise ValueError(f"beta_max must be > 1, got {beta_max}")
+        if gamma_mcc < 0.0:
+            raise ValueError(f"gamma_mcc must be >= 0, got {gamma_mcc}")
+        self._max_corrections = int(max_corrections)
+        self._beta_min = float(beta_min)
+        self._beta_max = float(beta_max)
+        self._gamma_mcc = float(gamma_mcc)
+
+    @property
+    def max_corrections(self) -> int:
+        return self._max_corrections
+
+    @property
+    def beta_min(self) -> float:
+        return self._beta_min
+
+    @property
+    def beta_max(self) -> float:
+        return self._beta_max
+
+    @property
+    def gamma_mcc(self) -> float:
+        return self._gamma_mcc
+
+    def mcc_steps(self) -> int:
+        return self._max_corrections
 
 
 class FractionToBoundary(ContractBase):
@@ -361,6 +445,9 @@ class InequalityHandling(ContractBase):
 
     @abstractmethod
     def uses_mehrotra(self) -> bool: ...
+
+    def mcc_steps(self) -> int:
+        return 0
 
     @abstractmethod
     def primal_reg(self, kkt_norm: float) -> float: ...
@@ -1009,13 +1096,15 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
 
 
 class PiqpParamUpdate(ParamUpdate, ContractBase):
-    """Coupled PIQP parameter update (Schwan et al. 2023) for ``(rho, delta, mu)``.
+    """Self-contained coupled PIQP heuristic (Schwan et al. 2023) for ``(rho, delta, mu, sigma)``.
 
-    Coordinates PMM primal/dual proximal parameters ``(rho, delta)`` with IPM barrier ``mu``:
-    - Always keeps ``rho >= rho_min``, ``delta >= delta_min``, ``mu >= mu_min``.
-    - When constraint violation ``theta <= tol_scale * max(rho, delta)``, shrinks both
-      ``rho`` and ``delta`` by ``shrink_factor``.
-    - Contracts ``mu`` via the shared ``BarrierUpdate`` rule (``mu_shrink``, ``barrier_factor``).
+    Peer sibling to :class:`BarrierUpdate` and :class:`PmmParamUpdate` (does NOT wrap
+    ``BarrierUpdate``):
+    - Keeps ``rho >= rho_min``, ``delta >= delta_min``, ``mu >= mu_min``.
+    - Computes centering factor ``sigma = ((gap_aff / gap)^3).clamp(sigma_min, sigma_max)``.
+    - Contracts ``rho`` and ``delta`` using ``sigma`` when
+      ``violation <= tol_scale * max(rho, delta)``.
+    - Updates ``mu`` via ``max(mu_min, min(mu_shrink * mu, barrier_factor * comp_gap))``.
     """
 
     def __init__(
@@ -1027,9 +1116,12 @@ class PiqpParamUpdate(ParamUpdate, ContractBase):
         delta_min: float = 1e-10,
         mu_init: float = 0.1,
         mu_min: float = 1e-8,
+        sigma_min: float = 0.0,
+        sigma_max: float = 0.5,
         shrink_factor: float = 0.2,
         tol_scale: float = 10.0,
-        barrier_update: BarrierUpdate | None = None,
+        mu_shrink: float = 0.2,
+        barrier_factor: float = 0.2,
     ) -> None:
         super().__init__()
         if rho_init <= 0.0 or rho_min <= 0.0:
@@ -1038,21 +1130,31 @@ class PiqpParamUpdate(ParamUpdate, ContractBase):
             raise ValueError("PiqpParamUpdate delta parameters must be > 0")
         if mu_init <= 0.0 or mu_min <= 0.0:
             raise ValueError("PiqpParamUpdate mu parameters must be > 0")
+        if not (0.0 <= sigma_min < sigma_max <= 1.0):
+            raise ValueError(
+                f"sigma bounds must satisfy 0 <= sigma_min < sigma_max <= 1, "
+                f"got ({sigma_min}, {sigma_max})"
+            )
         if not (0.0 < shrink_factor < 1.0):
             raise ValueError(f"shrink_factor must be in (0, 1), got {shrink_factor}")
         if tol_scale <= 0.0:
             raise ValueError(f"tol_scale must be > 0, got {tol_scale}")
+        if not (0.0 < mu_shrink < 1.0):
+            raise ValueError(f"mu_shrink must be in (0, 1), got {mu_shrink}")
+        if not (0.0 < barrier_factor < 1.0):
+            raise ValueError(f"barrier_factor must be in (0, 1), got {barrier_factor}")
         self._rho = float(rho_init)
         self._rho_min = float(rho_min)
         self._delta = float(delta_init)
         self._delta_min = float(delta_min)
         self._mu = float(mu_init)
         self._mu_min = float(mu_min)
+        self._sigma_min = float(sigma_min)
+        self._sigma_max = float(sigma_max)
         self._shrink_factor = float(shrink_factor)
         self._tol_scale = float(tol_scale)
-        self._barrier = (
-            barrier_update if barrier_update is not None else BarrierUpdate(mu_min=mu_min)
-        )
+        self._mu_shrink = float(mu_shrink)
+        self._barrier_factor = float(barrier_factor)
 
     @property
     def rho(self) -> float:
@@ -1067,20 +1169,81 @@ class PiqpParamUpdate(ParamUpdate, ContractBase):
         return self._mu
 
     @property
-    def barrier_update(self) -> BarrierUpdate:
-        return self._barrier
+    def mu_min(self) -> float:
+        return self._mu_min
 
-    def step(self, violation: float, comp_gap: float | None = None) -> tuple[float, float, float]:
-        """Update coupled ``(rho, delta, mu)`` from residual ``violation`` and ``comp_gap``."""
+    @property
+    def mu_shrink(self) -> float:
+        return self._mu_shrink
+
+    @property
+    def barrier_factor(self) -> float:
+        return self._barrier_factor
+
+    @property
+    def sigma_min(self) -> float:
+        return self._sigma_min
+
+    @property
+    def sigma_max(self) -> float:
+        return self._sigma_max
+
+    def uses_mehrotra(self) -> bool:
+        return True
+
+    def mcc_steps(self) -> int:
+        return 0
+
+    def requires_barrier_kkt_err(self) -> bool:
+        return False
+
+    def compute_sigma(self, gap: Any, gap_aff: Any) -> Any:
+        """Compute PIQP centering factor ``((gap_aff / gap)^3).clamp(sigma_min, sigma_max)``."""
+        gap_t = _TensorOps.unwrap(gap)
+        gap_aff_t = _TensorOps.unwrap(gap_aff)
+        return ((gap_aff_t / gap_t.clamp_min(1e-12)) ** 3).clamp(self._sigma_min, self._sigma_max)
+
+    def mehrotra_mu(self, gap: Any, gap_aff: Any) -> Any:
+        """Compute coupled PIQP predictor-corrector target ``mu_corr``."""
+        gap_t = _TensorOps.unwrap(gap)
+        sigma = self.compute_sigma(gap_t, gap_aff)
+        mu_floor = gap_t.new_full(gap_t.shape, self._mu_min)
+        return mu_floor.maximum((sigma * gap_t).minimum(self._barrier_factor * gap_t))
+
+    def next_mu(self, mu: Any, comp_gap: Any, *, barrier_kkt_err: Any = None) -> Any:
+        """Compute next barrier parameter for PIQP."""
+        _ = barrier_kkt_err
+        mu_t = _TensorOps.unwrap(mu)
+        gap_t = _TensorOps.unwrap(comp_gap)
+        mu_floor = mu_t.new_full(mu_t.shape, self._mu_min)
+        shrunk = (self._mu_shrink * mu_t).minimum(self._barrier_factor * gap_t.clamp_min(0.0))
+        return mu_floor.maximum(shrunk)
+
+    def initial_mu(self, s: Any, z: Any, *, eps: float = 1e-4) -> Any:
+        """Estimate initial barrier parameter from strictly positive slacks and duals."""
+        s_t = _TensorOps.unwrap(s).clamp_min(eps)
+        z_t = _TensorOps.unwrap(z).clamp_min(eps)
+        return (s_t * z_t).mean(dim=1).clamp_min(max(self._mu_min, eps * eps))
+
+    def step(
+        self,
+        violation: float,
+        comp_gap: float | None = None,
+        *,
+        sigma: float | None = None,
+    ) -> tuple[float, float, float]:
+        """Update coupled ``(rho, delta, mu)`` from ``violation``, ``comp_gap``, and ``sigma``."""
         theta = max(float(violation), 0.0)
+        if sigma is None:
+            scale = self._shrink_factor
+        else:
+            sig = max(self._sigma_min, min(self._sigma_max, float(sigma)))
+            scale = max(self._shrink_factor, min(1.0, sig + self._shrink_factor))
         if theta <= self._tol_scale * max(self._rho, self._delta):
-            self._rho = max(self._rho_min, self._shrink_factor * self._rho)
-            self._delta = max(self._delta_min, self._shrink_factor * self._delta)
+            self._rho = max(self._rho_min, scale * self._rho)
+            self._delta = max(self._delta_min, scale * self._delta)
         gap = self._mu if comp_gap is None else max(float(comp_gap), 0.0)
-        mu_shrunk = min(
-            self._barrier.mu_shrink * self._mu,
-            self._barrier.barrier_factor * gap,
-        )
+        mu_shrunk = min(self._mu_shrink * self._mu, self._barrier_factor * gap)
         self._mu = max(self._mu_min, mu_shrunk)
         return self._rho, self._delta, self._mu
 
@@ -1120,6 +1283,9 @@ class PmmEquality(EqualityHandling, ContractBase):
 
     def kind(self) -> str:
         return "pmm_equality"
+
+    def set_delta(self, value: float) -> None:
+        self._delta = max(self._delta_min, float(value))
 
     def dual_reg(self, kkt_norm: float) -> float:
         self._delta = max(self._delta_min, min(self._delta, 1e-2 * max(kkt_norm, 0.0)))
@@ -1180,23 +1346,23 @@ class PmmEquality(EqualityHandling, ContractBase):
 
 
 class ExplicitIpm(InequalityHandling, ContractBase):
-    """Explicit slack/dual interior-point handling reusing ``BarrierUpdate`` & ``FTB``."""
+    """Explicit slack/dual interior-point handling delegating policy to ``BarrierUpdate``."""
 
     def __init__(
         self,
         *,
+        barrier: BarrierUpdate | None = None,
         barrier_update: BarrierUpdate | None = None,
         fraction_to_boundary: FractionToBoundary | None = None,
         reg: float = 1e-10,
-        mehrotra: bool = False,
     ) -> None:
         super().__init__()
-        self._barrier = barrier_update if barrier_update is not None else BarrierUpdate()
+        chosen = barrier if barrier is not None else barrier_update
+        self._barrier = chosen if chosen is not None else AdaptiveLoqoBarrier()
         self._ftb = (
             fraction_to_boundary if fraction_to_boundary is not None else FractionToBoundary()
         )
         self._reg = float(reg)
-        self._mehrotra = bool(mehrotra)
 
     @property
     def barrier_update(self) -> BarrierUpdate:
@@ -1210,7 +1376,10 @@ class ExplicitIpm(InequalityHandling, ContractBase):
         return "explicit_ipm"
 
     def uses_mehrotra(self) -> bool:
-        return self._mehrotra
+        return self._barrier.uses_mehrotra()
+
+    def mcc_steps(self) -> int:
+        return self._barrier.mcc_steps()
 
     def primal_reg(self, kkt_norm: float) -> float:
         _ = kkt_norm
@@ -1218,23 +1387,23 @@ class ExplicitIpm(InequalityHandling, ContractBase):
 
 
 class ImplicitIpm(InequalityHandling, ContractBase):
-    """Implicit interior-point handling reusing ``BarrierUpdate`` & ``FTB``."""
+    """Implicit interior-point handling delegating policy to ``BarrierUpdate``."""
 
     def __init__(
         self,
         *,
+        barrier: BarrierUpdate | None = None,
         barrier_update: BarrierUpdate | None = None,
         fraction_to_boundary: FractionToBoundary | None = None,
         reg: float = 1e-10,
-        mehrotra: bool = True,
     ) -> None:
         super().__init__()
-        self._barrier = barrier_update if barrier_update is not None else BarrierUpdate()
+        chosen = barrier if barrier is not None else barrier_update
+        self._barrier = chosen if chosen is not None else MehrotraBarrier()
         self._ftb = (
             fraction_to_boundary if fraction_to_boundary is not None else FractionToBoundary()
         )
         self._reg = float(reg)
-        self._mehrotra = bool(mehrotra)
 
     @property
     def barrier_update(self) -> BarrierUpdate:
@@ -1248,7 +1417,10 @@ class ImplicitIpm(InequalityHandling, ContractBase):
         return "implicit_ipm"
 
     def uses_mehrotra(self) -> bool:
-        return self._mehrotra
+        return self._barrier.uses_mehrotra()
+
+    def mcc_steps(self) -> int:
+        return self._barrier.mcc_steps()
 
     def primal_reg(self, kkt_norm: float) -> float:
         _ = kkt_norm
@@ -1264,7 +1436,6 @@ class PmmInequality(InequalityHandling, ContractBase):
         rho_init: float = 1e-4,
         rho_min: float = 1e-10,
         param_update: PmmParamUpdate | None = None,
-        mehrotra: bool = False,
     ) -> None:
         super().__init__()
         if rho_init <= 0.0 or rho_min <= 0.0:
@@ -1274,7 +1445,6 @@ class PmmInequality(InequalityHandling, ContractBase):
         self._param_update = (
             param_update if param_update is not None else PmmParamUpdate(mu_init=rho_init)
         )
-        self._mehrotra = bool(mehrotra)
 
     @property
     def rho(self) -> float:
@@ -1288,11 +1458,51 @@ class PmmInequality(InequalityHandling, ContractBase):
         return "pmm_inequality"
 
     def uses_mehrotra(self) -> bool:
-        return self._mehrotra
+        return False
+
+    def mcc_steps(self) -> int:
+        return 0
 
     def primal_reg(self, kkt_norm: float) -> float:
         self._rho = max(self._rho_min, min(self._rho, 1e-2 * max(kkt_norm, 0.0)))
         return self._rho
+
+
+class PiqpInequality(InequalityHandling, ContractBase):
+    """PIQP coupled proximal-IPM inequality strategy backed by :class:`PiqpParamUpdate`."""
+
+    def __init__(
+        self,
+        *,
+        param_update: PiqpParamUpdate | None = None,
+        fraction_to_boundary: FractionToBoundary | None = None,
+    ) -> None:
+        super().__init__()
+        self._param_update = param_update if param_update is not None else PiqpParamUpdate()
+        self._ftb = (
+            fraction_to_boundary if fraction_to_boundary is not None else FractionToBoundary()
+        )
+
+    @property
+    def param_update(self) -> PiqpParamUpdate:
+        return self._param_update
+
+    @property
+    def fraction_to_boundary(self) -> FractionToBoundary:
+        return self._ftb
+
+    def kind(self) -> str:
+        return "piqp_inequality"
+
+    def uses_mehrotra(self) -> bool:
+        return self._param_update.uses_mehrotra()
+
+    def mcc_steps(self) -> int:
+        return self._param_update.mcc_steps()
+
+    def primal_reg(self, kkt_norm: float, *, sigma: float | None = None) -> float:
+        rho, _, _ = self._param_update.step(kkt_norm, sigma=sigma)
+        return rho
 
 
 @dataclass(frozen=True)
@@ -1306,72 +1516,75 @@ class ConstraintHandlingSpec(ContractBase):
     def nullspace_ipm(
         cls,
         *,
+        barrier: BarrierUpdate | None = None,
         implicit: bool = False,
-        mehrotra: bool | None = None,
-        barrier_strategy: str = "adaptive",
     ) -> ConstraintHandlingSpec:
         """Canonical null-space projection + interior-point preset."""
-        use_mehrotra = implicit if mehrotra is None else bool(mehrotra)
-        bu = BarrierUpdate(strategy=barrier_strategy)
-        ineq: InequalityHandling = (
-            ImplicitIpm(barrier_update=bu, mehrotra=use_mehrotra)
-            if implicit
-            else ExplicitIpm(barrier_update=bu, mehrotra=use_mehrotra)
+        bu = (
+            barrier
+            if barrier is not None
+            else (MehrotraBarrier() if implicit else AdaptiveLoqoBarrier())
         )
+        ineq: InequalityHandling = ImplicitIpm(barrier=bu) if implicit else ExplicitIpm(barrier=bu)
         return cls(equality=NullSpaceProjection(), inequality=ineq)
 
     @classmethod
-    def pmm(cls, *, mehrotra: bool = False) -> ConstraintHandlingSpec:
+    def pmm(cls, *, param_update: PmmParamUpdate | None = None) -> ConstraintHandlingSpec:
         """Canonical PMM preset: ``PmmEquality`` + ``PmmInequality``."""
-        return cls(equality=PmmEquality(), inequality=PmmInequality(mehrotra=bool(mehrotra)))
+        return cls(
+            equality=PmmEquality(),
+            inequality=PmmInequality(param_update=param_update),
+        )
 
     @classmethod
     def implicit_pdipm(
         cls,
         *,
-        mehrotra: bool = True,
-        barrier_strategy: str = "adaptive",
+        barrier: BarrierUpdate | None = None,
     ) -> ConstraintHandlingSpec:
         """Canonical ImplicitPDIPM preset: ``NullSpaceProjection`` + ``ImplicitIpm``."""
-        bu = BarrierUpdate(strategy=barrier_strategy)
-        return cls(
-            equality=NullSpaceProjection(),
-            inequality=ImplicitIpm(barrier_update=bu, mehrotra=bool(mehrotra)),
-        )
+        bu = barrier if barrier is not None else MehrotraBarrier()
+        return cls(equality=NullSpaceProjection(), inequality=ImplicitIpm(barrier=bu))
 
     @classmethod
     def piqp(
         cls,
         *,
+        param_update: PiqpParamUpdate | None = None,
         rho_init: float = 1e-4,
         delta_init: float = 1e-4,
         mu_min: float = 1e-8,
-        implicit: bool = False,
-        mehrotra: bool | None = None,
-        barrier_strategy: str = "adaptive",
     ) -> ConstraintHandlingSpec:
-        """Canonical PIQP preset (Schwan et al. 2023): ``PmmEquality`` + proximal IPM."""
-        use_mehrotra = implicit if mehrotra is None else bool(mehrotra)
-        eq = PmmEquality(delta_init=delta_init)
-        bu = BarrierUpdate(mu_min=mu_min, strategy=barrier_strategy)
-        ineq: InequalityHandling = (
-            ImplicitIpm(barrier_update=bu, reg=rho_init, mehrotra=use_mehrotra)
-            if implicit
-            else ExplicitIpm(barrier_update=bu, reg=rho_init, mehrotra=use_mehrotra)
+        """Canonical PIQP preset (Schwan et al. 2023): ``PmmEquality`` + ``PiqpInequality``."""
+        pu = (
+            param_update
+            if param_update is not None
+            else PiqpParamUpdate(
+                rho_init=rho_init,
+                delta_init=delta_init,
+                mu_min=mu_min,
+            )
         )
-        return cls(equality=eq, inequality=ineq)
+        return cls(
+            equality=PmmEquality(delta_init=pu.delta), inequality=PiqpInequality(param_update=pu)
+        )
 
 
 __all__ = [
+    "AdaptiveLoqoBarrier",
     "BarrierUpdate",
     "ConstraintHandlingSpec",
     "EqualityHandling",
     "ExplicitIpm",
     "FractionToBoundary",
+    "GondzioBarrier",
     "ImplicitIpm",
     "InequalityHandling",
+    "MehrotraBarrier",
+    "MonotoneBarrier",
     "NullSpaceProjection",
     "ParamUpdate",
+    "PiqpInequality",
     "PiqpParamUpdate",
     "PmmEquality",
     "PmmInequality",

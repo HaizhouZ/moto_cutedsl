@@ -197,13 +197,12 @@ PMM augmented-Lagrangian + proximal primal regularization for inequalities.
 - `primal_reg(self, kkt_norm: float) -> float`
 
 ### `class ConstraintHandlingSpec(ContractBase)`
+- `nullspace_ipm(cls, *, barrier: BarrierUpdate | None = None, implicit: bool = False) -> ConstraintHandlingSpec`
+- `pmm(cls, *, param_update: PmmParamUpdate | None = None) -> ConstraintHandlingSpec`
+- `implicit_pdipm(cls, *, barrier: BarrierUpdate | None = None) -> ConstraintHandlingSpec`
+- `piqp(cls, *, param_update: PiqpParamUpdate | None = None, rho_init: float = 1e-4, delta_init: float = 1e-4, mu_min: float = 1e-8) -> ConstraintHandlingSpec`
 
-Orthogonal ``(equality, inequality)`` constraint-handling composition.
-
-- `nullspace_ipm(cls, *, implicit: bool=False) -> ConstraintHandlingSpec`
-- `pmm(cls) -> ConstraintHandlingSpec`
-- `implicit_pdipm(cls) -> ConstraintHandlingSpec`
-- `piqp(cls, *, rho_init: float=0.0001, delta_init: float=0.0001, mu_min: float=1e-08, implicit: bool=False) -> ConstraintHandlingSpec`
+Peer `ParamUpdate` / `BarrierUpdate` classes exported at top-level `moto_cutedsl`: `BarrierUpdate`, `MonotoneBarrier`, `AdaptiveLoqoBarrier`, `MehrotraBarrier`, `GondzioBarrier`, `PmmParamUpdate`, `PiqpParamUpdate`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality`, `PiqpInequality`.
 
 ## `moto_cutedsl.functions`
 
@@ -1031,7 +1030,7 @@ Unified batched workspace aggregating private buffers across lifetimes.
 - `syms(self, name, count, init_or_dim=None, **subfields) -> FactorVarSeq`
 - `add_node(self, name, *, vars) -> FactorNode`
 - `minimize(self, expr, *, vars=None, hessian=None, name=None, least_squares=False) -> FactorNode`
-- `subject_to(self, constraint, *, vars=None, hessian=None, name=None) -> FactorConstraint`
+- `subject_to(self, constraint, *, vars=None, hessian=None, handling=None, name=None) -> FactorConstraint`
 - `compile(self, *, hw=None, config=None, autotune=False, tuning_table=None, stream=None) -> CompiledFactorGraph`
 - Traversal: `nodes`, `factors`, `edges`, `node(name)`, `neighbors(v)`, `incident_factors(v)`, `degree(v)`, `bfs(start)`, `dfs(start)`, `connected_components()`, `to_mermaid()`, `__len__`, `__iter__`, `__contains__`
 

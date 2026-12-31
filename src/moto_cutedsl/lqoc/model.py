@@ -19,7 +19,13 @@ from kCuteDSL.contracts import ContractBase
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike
 
 from moto_cutedsl.backward_pass import RiccatiBackwardPass
-from moto_cutedsl.constraint_handling import BarrierUpdate, FractionToBoundary
+from moto_cutedsl.constraint_handling import (
+    BarrierUpdate,
+    FractionToBoundary,
+    PiqpInequality,
+    PiqpParamUpdate,
+    PmmEquality,
+)
 from moto_cutedsl.model import (
     BackwardPassBlockElimination,
     BlockLinalgBackend,
@@ -167,7 +173,7 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         require_implicit: bool = False,
         kernel: SqpIpmKernel | None = None,
         backward_pass: BackwardPassBlockElimination | None = None,
-        barrier_update: BarrierUpdate | None = None,
+        barrier_update: BarrierUpdate | PiqpParamUpdate | None = None,
         fraction_to_boundary: FractionToBoundary | None = None,
     ) -> None:
         super().__init__()
@@ -179,10 +185,14 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         self._backward_pass: BackwardPassBlockElimination = (
             backward_pass if backward_pass is not None else RiccatiBackwardPass(self._backend)
         )
-        self._barrier = (
+        self._barrier: BarrierUpdate | PiqpParamUpdate = (
             barrier_update if barrier_update is not None else BarrierUpdate.from_spec(spec)
         )
         self._last_barrier_kkt_err: Any = None
+        self._last_sigma_t: Any = None
+        self._row_rho_vec: Any = None
+        self._row_mehrotra_mask: Any = None
+        self._row_mcc_mask: Any = None
         self._ftb = (
             fraction_to_boundary
             if fraction_to_boundary is not None
@@ -324,7 +334,7 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         return self._spec
 
     @property
-    def barrier_update(self) -> BarrierUpdate:
+    def barrier_update(self) -> BarrierUpdate | PiqpParamUpdate:
         return self._barrier
 
     @property
@@ -847,8 +857,13 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
                 cu_s = unwrap(
                     bk.cat(tuple(wrap(n.C_u.unsqueeze(1)) for n in nodes[:horizon]), dim=1)
                 ).reshape(bt, nc0, nu0)
-                sigma = (z_s / s_s).unsqueeze(1)
-                rhs_in = ((z_s * (c_s + s_s) - rc_s) / s_s).unsqueeze(-1)
+                if self._row_rho_vec is not None:
+                    rho_row = self._row_rho_vec.to(device=s_s.device, dtype=s_s.dtype).unsqueeze(0)
+                    denom = s_s + rho_row * z_s
+                else:
+                    denom = s_s
+                sigma = (z_s / denom).unsqueeze(1)
+                rhs_in = ((z_s * (c_s + s_s) - rc_s) / denom).unsqueeze(-1)
                 cx_t = cx_s.transpose(-1, -2)
                 cu_t = cu_s.transpose(-1, -2)
                 q_eff = (q_s + unwrap(bk.bmm(wrap(cx_t * sigma), wrap(cx_s)))).reshape(
@@ -929,9 +944,18 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             q_eff = rx
             r_eff = ru
             if int(node.s.shape[1]) > 0:
-                sigma = node.z / node.s
+                if self._row_rho_vec is not None and int(self._row_rho_vec.shape[0]) == int(
+                    node.s.shape[1]
+                ):
+                    rho_row = self._row_rho_vec.to(
+                        device=node.s.device, dtype=node.s.dtype
+                    ).unsqueeze(0)
+                    denom = node.s + rho_row * node.z
+                else:
+                    denom = node.s
+                sigma = node.z / denom
                 r_p = node.c_ineq + node.s
-                rhs_in = (node.z * r_p - r_c) / node.s
+                rhs_in = (node.z * r_p - r_c) / denom
                 cx_t = node.C_x.transpose(-1, -2)
                 cu_t = node.C_u.transpose(-1, -2)
                 Q_eff = Q_eff + unwrap(bk.bmm(wrap(cx_t * sigma.unsqueeze(1)), wrap(node.C_x)))
@@ -1134,6 +1158,111 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
                 err = err.maximum(e.res.abs().amax(dim=1))
         return err
 
+    def _mcc_steps(self) -> int:
+        return int(self._barrier.mcc_steps())
+
+    def _run_gondzio_mcc(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        stat_list: list[tuple[Any, Any]],
+        s: Any,
+        z: Any,
+        mu_corr: Any,
+        r_c_list: list[Any],
+        step_tuple: tuple[list[tuple[Any, Any]], list[Any], Any, Any],
+        saved_factors: Any,
+        eq_handler: Any,
+        cu_stream: CuteStreamLike,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], list[Any]]:
+        """Run up to ``mcc_steps()`` branchless, zero-sync Gondzio MCC corrections.
+
+        100% ``SYNCS=0`` / CUDA-Graph capture safe: zero ``.item()``, zero early ``break``,
+        independent per-batch acceptance via ``Tensor.where``.
+        """
+        max_corr = self._mcc_steps()
+        if max_corr <= 0:
+            return step_tuple, r_c_list
+        wrap: Any = type(self._y_f32)
+        unwrap = _BackendOps.unwrap
+        beta_min = float(getattr(self._barrier, "beta_min", 0.1))
+        beta_max = float(getattr(self._barrier, "beta_max", 10.0))
+        gamma_mcc = float(getattr(self._barrier, "gamma_mcc", 0.1))
+        lo = (beta_min * mu_corr).unsqueeze(-1)
+        hi = (beta_max * mu_corr).unsqueeze(-1)
+
+        cur_step = step_tuple
+        cur_rc = r_c_list
+        ds_l, dz_l = self._recover_ineq_steps(nodes, cur_step[0], cur_rc)
+        ds = unwrap(self._backend.cat(tuple(wrap(t) for t in ds_l), dim=-1))
+        dz = unwrap(self._backend.cat(tuple(wrap(t) for t in dz_l), dim=-1))
+        ap, ad = self._ftb.step_sizes(s, z, ds, dz)
+        alpha_cur = ap.minimum(ad)  # (B,) GPU tensor
+
+        for _ in range(max_corr):
+            a_trial = (alpha_cur + 0.2).clamp_max(1.0).unsqueeze(-1)
+            s_t = (s + a_trial * ds).clamp_min(1e-12)
+            z_t = (z + a_trial * dz).clamp_min(1e-12)
+            prod_t = s_t * z_t
+            v_mcc = prod_t.clamp(lo, hi) - prod_t
+            offset = 0
+            cand_rc: list[Any] = []
+            for n, rc_i in zip(nodes, cur_rc, strict=True):
+                ni_n = int(n.s.shape[1])
+                if ni_n > 0:
+                    v_slice = v_mcc[:, offset : offset + ni_n]
+                    if self._row_mcc_mask is not None and int(self._row_mcc_mask.shape[0]) == ni_n:
+                        m_row = self._row_mcc_mask.to(device=v_slice.device).unsqueeze(0)
+                        v_slice = v_slice.where(m_row, v_slice.new_zeros(v_slice.shape))
+                    cand_rc.append(rc_i - v_slice)
+                    offset += ni_n
+                else:
+                    cand_rc.append(rc_i)
+            cand_cond = self._condense_nodes(nodes, stat_list, cand_rc)
+            if eq_handler is not None:
+                cand_step = eq_handler.solve_step_with_factors(saved_factors, cand_cond, edges)
+            else:
+                cand_step = self._backward_pass.solve_blocks_with_factors(
+                    saved_factors, cand_cond, edges, stream=cu_stream
+                )
+            cds_l, cdz_l = self._recover_ineq_steps(nodes, cand_step[0], cand_rc)
+            cds = unwrap(self._backend.cat(tuple(wrap(t) for t in cds_l), dim=-1))
+            cdz = unwrap(self._backend.cat(tuple(wrap(t) for t in cdz_l), dim=-1))
+            cap, cad = self._ftb.step_sizes(s, z, cds, cdz)
+            alpha_cand = cap.minimum(cad)  # (B,) GPU tensor
+            accept = alpha_cand >= (alpha_cur + gamma_mcc * (1.0 - alpha_cur).clamp_min(1e-6))
+            acc_2d = accept.unsqueeze(-1)
+
+            cur_rc = [
+                c_i.where(acc_2d, o_i) if int(n.s.shape[1]) > 0 else o_i
+                for n, c_i, o_i in zip(nodes, cand_rc, cur_rc, strict=True)
+            ]
+            new_ns = [
+                (
+                    cdx.where(acc_2d, odx),
+                    cdu.where(acc_2d, odu) if (cdu is not None and odu is not None) else odu,
+                )
+                for (cdx, cdu), (odx, odu) in zip(cand_step[0], cur_step[0], strict=True)
+            ]
+            new_ed = [
+                ce.where(acc_2d, oe) for ce, oe in zip(cand_step[1], cur_step[1], strict=True)
+            ]
+            new_li = (
+                cand_step[2].where(acc_2d, cur_step[2])
+                if (cand_step[2] is not None and cur_step[2] is not None)
+                else cur_step[2]
+            )
+            new_lt = (
+                cand_step[3].where(acc_2d, cur_step[3])
+                if (cand_step[3] is not None and cur_step[3] is not None)
+                else cur_step[3]
+            )
+            cur_step = (new_ns, new_ed, new_li, new_lt)
+            ds = cds.where(acc_2d, ds)
+            dz = cdz.where(acc_2d, dz)
+            alpha_cur = alpha_cand.where(accept, alpha_cur)
+        return cur_step, cur_rc
+
     def _solve_block_step(
         self,
         *,
@@ -1156,7 +1285,7 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             wrap(y), wrap(lam), wrap(s), wrap(z), stream=cu_stream
         )
         stat_list = self._stationarity_per_node(nodes, edges, lam_init, lam_term)
-        if self._barrier.strategy == "monotone":
+        if self._barrier.requires_barrier_kkt_err():
             self._last_barrier_kkt_err = self._compute_barrier_kkt_err(nodes, edges, stat_list, mu)
 
         if mehrotra:
@@ -1173,17 +1302,38 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             s_aff = (s + ap_aff.unsqueeze(-1) * ds_aff).clamp_min(1e-12)
             z_aff = (z + ad_aff.unsqueeze(-1) * dz_aff).clamp_min(1e-12)
             gap_aff = (s_aff * z_aff).sum(dim=1) / float(ni)
+            self._last_sigma_t = ((gap_aff / gap.clamp_min(1e-12)) ** 3).clamp(0.0, 0.5)
             mu_corr = self._barrier.mehrotra_mu(gap, gap_aff)
-            r_c_list = [
-                n.s * n.z + ds_i * dz_i - mu_corr.unsqueeze(-1)
-                for n, ds_i, dz_i in zip(nodes[:-1], ds_aff_l, dz_aff_l, strict=True)
-            ] + [nodes[-1].s * nodes[-1].z]
+            r_c_list = []
+            for n, ds_i, dz_i in zip(nodes[:-1], ds_aff_l, dz_aff_l, strict=True):
+                rc_meh = n.s * n.z + ds_i * dz_i - mu_corr.unsqueeze(-1)
+                if self._row_mehrotra_mask is not None and int(
+                    self._row_mehrotra_mask.shape[0]
+                ) == int(n.s.shape[1]):
+                    m_row = self._row_mehrotra_mask.to(device=n.s.device).unsqueeze(0)
+                    rc_nom = n.s * n.z - mu.unsqueeze(-1)
+                    r_c_list.append(rc_meh.where(m_row, rc_nom))
+                else:
+                    r_c_list.append(rc_meh)
+            r_c_list.append(nodes[-1].s * nodes[-1].z)
             condensed = self._condense_nodes(nodes, stat_list, r_c_list)
-            node_steps, edge_dlams, dlam_init, dlam_term = (
-                self._backward_pass.solve_blocks_with_factors(
-                    saved_factors, condensed, edges, stream=cu_stream
-                )
+            step_tuple = self._backward_pass.solve_blocks_with_factors(
+                saved_factors, condensed, edges, stream=cu_stream
             )
+            step_tuple, r_c_list = self._run_gondzio_mcc(
+                nodes,
+                edges,
+                stat_list,
+                s,
+                z,
+                mu_corr,
+                r_c_list,
+                step_tuple,
+                saved_factors,
+                None,
+                cu_stream,
+            )
+            node_steps, edge_dlams, dlam_init, dlam_term = step_tuple
         else:
             r_c_list = [
                 (n.s * n.z - mu.unsqueeze(-1)) if int(n.s.shape[1]) > 0 else n.s * n.z
@@ -1208,7 +1358,9 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
     ) -> None:
         cu_stream = self._backend.current_stream(stream)
         mu_prev = (
-            self._mu_f32.unwrap().double().clone() if self._barrier.strategy == "monotone" else None
+            self._mu_f32.unwrap().double().clone()
+            if self._barrier.requires_barrier_kkt_err()
+            else None
         )
         self._dy_f32.unwrap().copy_(_BackendOps.unwrap(step.dy).reshape(-1).float())
         self._dlam_f32.unwrap().copy_(_BackendOps.unwrap(step.dlam).reshape(-1).float())
@@ -1327,15 +1479,18 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
         require_implicit: bool = False,
         kernel: SqpIpmKernel | None = None,
         backward_pass: BackwardPassBlockElimination | None = None,
-        barrier_update: BarrierUpdate | None = None,
+        barrier_update: BarrierUpdate | PiqpParamUpdate | None = None,
         fraction_to_boundary: FractionToBoundary | None = None,
     ) -> None:
-        resolved_bu = barrier_update
+        resolved_bu: BarrierUpdate | PiqpParamUpdate | None = barrier_update
         if resolved_bu is None and constraint_handling is not None:
             in_h = getattr(constraint_handling, "inequality", None)
-            in_bu = getattr(in_h, "barrier_update", None)
-            if isinstance(in_bu, BarrierUpdate):
-                resolved_bu = in_bu
+            if isinstance(in_h, PiqpInequality):
+                resolved_bu = in_h.param_update
+            else:
+                in_bu = getattr(in_h, "barrier_update", None)
+                if isinstance(in_bu, (BarrierUpdate, PiqpParamUpdate)):
+                    resolved_bu = in_bu
         super().__init__(
             spec,
             formulation,
@@ -1448,7 +1603,7 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
             wrap(y), wrap(lam), wrap(s), wrap(z), stream=cu_stream
         )
         stat_list = self._stationarity_per_node(nodes, edges, lam_init, lam_term)
-        if self._barrier.strategy == "monotone":
+        if self._barrier.requires_barrier_kkt_err():
             self._last_barrier_kkt_err = self._compute_barrier_kkt_err(nodes, edges, stat_list, mu)
 
         if mehrotra:
@@ -1470,15 +1625,36 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
             s_aff = (s + ap_aff.unsqueeze(-1) * ds_aff).clamp_min(1e-12)
             z_aff = (z + ad_aff.unsqueeze(-1) * dz_aff).clamp_min(1e-12)
             gap_aff = (s_aff * z_aff).sum(dim=1) / float(ni)
+            self._last_sigma_t = ((gap_aff / gap.clamp_min(1e-12)) ** 3).clamp(0.0, 0.5)
             mu_corr = self._barrier.mehrotra_mu(gap, gap_aff)
-            r_c_list = [
-                n.s * n.z + ds_i * dz_i - mu_corr.unsqueeze(-1)
-                for n, ds_i, dz_i in zip(nodes[:-1], ds_aff_l, dz_aff_l, strict=True)
-            ] + [nodes[-1].s * nodes[-1].z]
+            r_c_list = []
+            for n, ds_i, dz_i in zip(nodes[:-1], ds_aff_l, dz_aff_l, strict=True):
+                rc_meh = n.s * n.z + ds_i * dz_i - mu_corr.unsqueeze(-1)
+                if self._row_mehrotra_mask is not None and int(
+                    self._row_mehrotra_mask.shape[0]
+                ) == int(n.s.shape[1]):
+                    m_row = self._row_mehrotra_mask.to(device=n.s.device).unsqueeze(0)
+                    rc_nom = n.s * n.z - mu.unsqueeze(-1)
+                    r_c_list.append(rc_meh.where(m_row, rc_nom))
+                else:
+                    r_c_list.append(rc_meh)
+            r_c_list.append(nodes[-1].s * nodes[-1].z)
             condensed = self._condense_nodes(nodes, stat_list, r_c_list)
-            node_steps, edge_dlams, dlam_init, dlam_term = eq_handler.solve_step_with_factors(
-                saved_eq, condensed, edges
+            step_tuple = eq_handler.solve_step_with_factors(saved_eq, condensed, edges)
+            step_tuple, r_c_list = self._run_gondzio_mcc(
+                nodes,
+                edges,
+                stat_list,
+                s,
+                z,
+                mu_corr,
+                r_c_list,
+                step_tuple,
+                saved_eq,
+                eq_handler,
+                cu_stream,
             )
+            node_steps, edge_dlams, dlam_init, dlam_term = step_tuple
         else:
             r_c_list = [
                 (n.s * n.z - mu.unsqueeze(-1)) if int(n.s.shape[1]) > 0 else n.s * n.z
@@ -1502,10 +1678,25 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
         if self._constraint_handling is not None:
             ev = self.evaluate_current(stream=stream)
             kkt_norm = max(ev.max_eq_res, max(0.0, ev.max_ineq_viol), ev.max_compl)
-            primal_reg = float(self._constraint_handling.inequality.primal_reg(kkt_norm))
-            dual_reg = float(self._constraint_handling.equality.dual_reg(kkt_norm))
+            in_h = self._constraint_handling.inequality
+            eq_h = self._constraint_handling.equality
+            if isinstance(in_h, PiqpInequality):
+                sigma_val = (
+                    float(self._last_sigma_t.mean().item())
+                    if self._last_sigma_t is not None
+                    else None
+                )
+                primal_reg = float(in_h.primal_reg(kkt_norm, sigma=sigma_val))
+                if isinstance(eq_h, PmmEquality):
+                    eq_h.set_delta(in_h.param_update.delta)
+                    dual_reg = float(in_h.param_update.delta)
+                else:
+                    dual_reg = float(eq_h.dual_reg(kkt_norm))
+            else:
+                primal_reg = float(in_h.primal_reg(kkt_norm))
+                dual_reg = float(eq_h.dual_reg(kkt_norm))
             return self._solve_polymorphic_step(
-                self._constraint_handling.equality,
+                eq_h,
                 primal_reg=primal_reg,
                 dual_reg=dual_reg,
                 mehrotra=self._uses_mehrotra(),
@@ -1532,7 +1723,28 @@ class CompositeSubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
         default_kind: str = "hippo",
         kernel: SqpIpmKernel | None = None,
         backward_pass: BackwardPassBlockElimination | None = None,
+        constraint_handlers: dict[str, Any] | None = None,
+        constraint_slices: dict[str, slice] | None = None,
     ) -> None:
+        self._constraint_handlers: dict[str, Any] = dict(constraint_handlers or {})
+        self._constraint_slices: dict[str, slice] = dict(constraint_slices or {})
+        self._eq_handlers: list[Any] = []
+        self._ineq_handlers: list[tuple[str, Any]] = []
+        resolved_bu: BarrierUpdate | PiqpParamUpdate | None = None
+        for name, h in self._constraint_handlers.items():
+            if hasattr(h, "dual_reg"):
+                self._eq_handlers.append(h)
+            if hasattr(h, "primal_reg"):
+                self._ineq_handlers.append((name, h))
+                in_bu = (
+                    h.param_update
+                    if isinstance(h, PiqpInequality)
+                    else getattr(h, "barrier_update", None)
+                )
+                if isinstance(in_bu, (BarrierUpdate, PiqpParamUpdate)) and (
+                    resolved_bu is None or in_bu.mcc_steps() >= resolved_bu.mcc_steps()
+                ):
+                    resolved_bu = in_bu
         super().__init__(
             spec,
             formulation,
@@ -1540,6 +1752,7 @@ class CompositeSubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
             require_implicit=False,
             kernel=kernel,
             backward_pass=backward_pass,
+            barrier_update=resolved_bu,
         )
         self._default_kind = default_kind
         self._assigned: dict[str, str] = {}
@@ -1552,7 +1765,9 @@ class CompositeSubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
                     self._assigned[key] = "implicit_pdipm"
                 else:
                     self._assigned[key] = default_kind
-        self._has_implicit = any(v == "implicit_pdipm" for v in self._assigned.values())
+        self._has_implicit = any(v == "implicit_pdipm" for v in self._assigned.values()) or any(
+            bool(h.uses_mehrotra()) for _, h in self._ineq_handlers
+        )
         self._has_pmm = any(v == "pmm" for v in self._assigned.values())
         self._rho = 1e-4 if self._has_pmm else 1e-10
         self._delta = 1e-4 if self._has_pmm else 1e-10
@@ -1560,15 +1775,74 @@ class CompositeSubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
     def assigned_kinds(self) -> dict[str, str]:
         return dict(self._assigned)
 
-    def compute_step(self, *, stream: CuteStreamLike) -> LqocStep:
+    def constraint_handlers(self) -> dict[str, Any]:
+        return dict(self._constraint_handlers)
+
+    def constraint_slices(self) -> dict[str, slice]:
+        return dict(self._constraint_slices)
+
+    def rho_vector(self) -> Any:
+        return self._row_rho_vec
+
+    def mehrotra_mask(self) -> Any:
+        return self._row_mehrotra_mask
+
+    def mcc_mask(self) -> Any:
+        return self._row_mcc_mask
+
+    def _update_slice_vectors(self, kkt_norm: float) -> tuple[float, float]:
+        """Update per-row ``rho_vec``, ``mehrotra_mask``, and ``mcc_mask`` from slices."""
+        primal_reg = self._rho
+        dual_reg = self._delta
         if self._has_pmm:
-            ev = self.evaluate_current(stream=stream)
-            kkt_norm = max(ev.max_eq_res, max(0.0, ev.max_ineq_viol), ev.max_compl)
             self._rho = max(1e-10, min(self._rho, 1e-2 * kkt_norm))
             self._delta = max(1e-10, min(self._delta, 1e-2 * kkt_norm))
+            primal_reg = self._rho
+            dual_reg = self._delta
+        for eh in self._eq_handlers:
+            dual_reg = max(dual_reg, float(eh.dual_reg(kkt_norm)))
+
+        # Compute per-handler primal regularization.
+        per_reg: list[tuple[str, Any, float]] = []
+        for name, ih in self._ineq_handlers:
+            r_val = float(ih.primal_reg(kkt_norm))
+            per_reg.append((name, ih, r_val))
+            primal_reg = max(primal_reg, r_val)
+
+        if not self._constraint_slices or self._ni <= 0 or self._horizon <= 0:
+            return primal_reg, dual_reg
+
+        ni_stage = self._ni // max(1, self._horizon)
+        if ni_stage <= 0:
+            return primal_reg, dual_reg
+        ref_t = self._s_f32.unwrap()
+        rho_vec = ref_t.new_full((ni_stage,), 1e-10, dtype=ref_t.dtype)
+        meh_mask = ref_t.new_zeros((ni_stage,), dtype=bool)
+        mcc_mask = ref_t.new_zeros((ni_stage,), dtype=bool)
+        for name, ih, r_val in per_reg:
+            sl = self._constraint_slices.get(name)
+            if sl is None:
+                continue
+            rho_vec[sl] = r_val
+            if bool(ih.uses_mehrotra()):
+                meh_mask[sl] = True
+            if int(ih.mcc_steps()) > 0:
+                mcc_mask[sl] = True
+        self._row_rho_vec = rho_vec
+        self._row_mehrotra_mask = meh_mask
+        self._row_mcc_mask = mcc_mask
+        return 1e-10, dual_reg
+
+    def compute_step(self, *, stream: CuteStreamLike) -> LqocStep:
+        primal_reg = self._rho
+        dual_reg = self._delta
+        if self._has_pmm or self._eq_handlers or self._ineq_handlers:
+            ev = self.evaluate_current(stream=stream)
+            kkt_norm = max(ev.max_eq_res, max(0.0, ev.max_ineq_viol), ev.max_compl)
+            primal_reg, dual_reg = self._update_slice_vectors(kkt_norm)
         return self._solve_block_step(
-            primal_reg=self._rho,
-            dual_reg=self._delta,
+            primal_reg=primal_reg,
+            dual_reg=dual_reg,
             mehrotra=self._has_implicit,
             stream=stream,
         )

@@ -16,8 +16,6 @@ from tests.torch_backend import TorchCudaBlockLinalgBackend
 
 from moto_cutedsl.constraint_handling import (
     ConstraintHandlingSpec,
-    ExplicitIpm,
-    ImplicitIpm,
     ParamUpdate,
     PiqpParamUpdate,
     PmmEquality,
@@ -39,6 +37,7 @@ def test_piqp_param_update_coupled_schedule() -> None:
         tol_scale=10.0,
     )
     assert isinstance(upd, ParamUpdate)
+    assert not hasattr(upd, "barrier_update")
 
     # Large violation: keep (rho, delta) steady while contracting mu.
     rho1, delta1, mu1 = upd.step(violation=1.0, comp_gap=0.4)
@@ -52,6 +51,13 @@ def test_piqp_param_update_coupled_schedule() -> None:
     assert rho2 == pytest.approx(1e-2 * 0.2)
     assert delta2 == pytest.approx(1e-2 * 0.2)
     assert mu2 < mu1
+
+    # Sigma coupling modulates rho/delta contraction scale directly.
+    rho_s, delta_s, _ = upd.step(violation=1e-4, comp_gap=0.01, sigma=0.4)
+    assert rho_s > rho2 * 0.2
+    assert delta_s > delta2 * 0.2
+    assert rho_s < rho2
+    assert delta_s < delta2
 
     # Repeated small steps clamp cleanly at strict positive floors.
     r_f, d_f, m_f = rho2, delta2, mu2
@@ -69,8 +75,7 @@ def test_piqp_param_update_coupled_schedule() -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("implicit", [False, True])
-def test_piqp_preset_converges_rtx4090(implicit: bool) -> None:
+def test_piqp_preset_converges_rtx4090() -> None:
     """Verify ``LqOptimizer`` + ``ConstraintHandlingSpec.piqp()`` converges on RTX 4090."""
     assert torch.cuda.is_available(), "CUDA GPU is required for live RTX 4090 test"
 
@@ -82,12 +87,13 @@ def test_piqp_preset_converges_rtx4090(implicit: bool) -> None:
         dt=0.1,
         u_max=2.0,
     )
-    ch = ConstraintHandlingSpec.piqp(rho_init=1e-6, delta_init=1e-6, implicit=implicit)
+    pu = PiqpParamUpdate(rho_init=1e-4, rho_min=1e-8, delta_init=1e-4, delta_min=1e-8, mu_init=1.0)
+    ch = ConstraintHandlingSpec.piqp(param_update=pu)
     assert isinstance(ch.equality, PmmEquality)
-    if implicit:
-        assert isinstance(ch.inequality, ImplicitIpm)
-    else:
-        assert isinstance(ch.inequality, ExplicitIpm)
+    from moto_cutedsl import PiqpInequality
+
+    assert isinstance(ch.inequality, PiqpInequality)
+    assert not hasattr(ch.inequality, "barrier_update")
 
     spec = SqpIpmSpec(
         batch_size=batch_size,
@@ -120,14 +126,18 @@ def test_piqp_preset_converges_rtx4090(implicit: bool) -> None:
     assert isinstance(primal_raw, torch.Tensor)
     diff_ref = float((primal_raw.to(torch.float64) - y_ref).abs().max().item())
 
-    mode = "implicit" if implicit else "explicit"
     print(
-        f"\n[PIQP {mode} RTX 4090] iters={m.iterations} converged={m.converged} "
+        f"\n[PIQP RTX 4090] iters={m.iterations} converged={m.converged} "
         f"eq={m.max_eq_res:.2e} ineq={m.max_ineq_viol:.2e} "
-        f"compl={m.max_compl:.2e} stat={m.max_stat_res:.2e} diff_ref={diff_ref:.2e}"
+        f"compl={m.max_compl:.2e} stat={m.max_stat_res:.2e} diff_ref={diff_ref:.2e} "
+        f"rho={pu.rho:.2e} delta={pu.delta:.2e}"
     )
 
     assert m.converged
+    assert pu.rho < 1e-4
+    assert pu.delta < 1e-4
+    assert isinstance(ch.equality, PmmEquality)
+    assert ch.equality.delta == pytest.approx(pu.delta)
     assert m.max_eq_res < 1e-4
     assert m.max_ineq_viol <= 1e-5
     assert m.max_compl < 1e-4

@@ -17,7 +17,11 @@ from moto_cutedsl.backward_pass import (
     StackedBucketInput,
     StackedChainInput,
 )
-from moto_cutedsl.constraint_handling import ConstraintHandlingSpec, EqualityHandling
+from moto_cutedsl.constraint_handling import (
+    ConstraintHandlingSpec,
+    EqualityHandling,
+    InequalityHandling,
+)
 from moto_cutedsl.globalization import MeritBacktrackGlobalization
 from moto_cutedsl.lqoc import SubBlockSolver
 from moto_cutedsl.model import (
@@ -57,6 +61,7 @@ from moto_cutedsl.optimizers.fused import (
 )
 from moto_cutedsl.optimizers.results import OptimizationResult
 from moto_cutedsl.optimizers.sqp import SqpIpmKernel, SqpIpmSpec
+from moto_cutedsl.rollout import ForwardRollout
 
 
 @dataclass(frozen=True)
@@ -596,18 +601,6 @@ class LqOptimizer(Optimizer, ContractBase):
 
 _VALID_HESSIAN_MODES: frozenset[str] = frozenset({"gauss_newton", "exact"})
 _VALID_PRECISION_MODES: frozenset[str] = frozenset({"fp64", "fp32", "mixed_fp32_ir"})
-_VALID_GLOBALIZATIONS: frozenset[str] = frozenset(
-    {"merit_backtrack", "filter", "trust_region", "none"}
-)
-_VALID_ROLLOUTS: frozenset[str] = frozenset(
-    {
-        "plain_linear",
-        "projected_linear",
-        "nonlinear_open_loop",
-        "nonlinear_closed_loop",
-        "simultaneous",
-    }
-)
 _SX_CACHE: dict[tuple[int, str, int], Any] = {}
 _CASADI_TYPES_CACHE: dict[str, Any] = {}
 
@@ -926,8 +919,8 @@ class SolverConfig(ContractBase):
     ir_iters: int = 1
     precision_mode: str = "mixed_fp32_ir"
     constraint_handling: ConstraintHandlingSpec | None = None
-    globalization: str = "merit_backtrack"
-    rollout: str = "nonlinear_closed_loop"
+    globalization: Globalization | None = None
+    rollout: ForwardRollout | None = None
 
     def __post_init__(self) -> None:
         if self.default_hessian not in _VALID_HESSIAN_MODES:
@@ -940,14 +933,22 @@ class SolverConfig(ContractBase):
                 f"Invalid precision_mode={self.precision_mode!r}; "
                 f"expected one of {sorted(_VALID_PRECISION_MODES)}."
             )
-        if self.globalization not in _VALID_GLOBALIZATIONS:
-            raise ValueError(
-                f"Invalid globalization={self.globalization!r}; "
-                f"expected one of {sorted(_VALID_GLOBALIZATIONS)}."
+        ch_val: Any = self.constraint_handling
+        if ch_val is not None and not isinstance(ch_val, ConstraintHandlingSpec):
+            raise TypeError(
+                "constraint_handling must be ConstraintHandlingSpec or None, "
+                f"got {type(ch_val).__name__}."
             )
-        if self.rollout not in _VALID_ROLLOUTS:
-            raise ValueError(
-                f"Invalid rollout={self.rollout!r}; expected one of {sorted(_VALID_ROLLOUTS)}."
+        gl_val: Any = self.globalization
+        if gl_val is not None and not isinstance(gl_val, Globalization):
+            raise TypeError(
+                "globalization must be a Globalization instance or None, "
+                f"got {type(gl_val).__name__}."
+            )
+        ro_val: Any = self.rollout
+        if ro_val is not None and not isinstance(ro_val, ForwardRollout):
+            raise TypeError(
+                f"rollout must be a ForwardRollout instance or None, got {type(ro_val).__name__}."
             )
         if self.tol <= 0.0 or self.eq_tol <= 0.0 or self.stat_tol <= 0.0:
             raise ValueError("SolverConfig tolerances (tol, eq_tol, stat_tol) must be positive.")
@@ -979,6 +980,7 @@ class FactorNode(ContractBase):
     hessian_mode: str | None
     variables: tuple[FactorVar, ...]
     is_symbolic: bool = False
+    handling: Any = None
 
 
 @dataclass(frozen=True)
@@ -991,6 +993,7 @@ class FactorConstraint(ContractBase):
     hessian_mode: str | None = None
     node: FactorNode | None = None
     symbolic_expr: Any = None
+    handling: Any = None
 
 
 class FactorExpr(ContractBase):
@@ -1561,6 +1564,11 @@ class FactorGraph(ContractBase):
         return tuple(self._factors)
 
     @property
+    def constraint_handlers(self) -> dict[str, Any]:
+        """Return mapping of constraint names to their explicitly attached handling strategy."""
+        return {c.name: c.handling for c in self._constraints if c.handling is not None}
+
+    @property
     def edges(self) -> tuple[tuple[FactorVar, FactorVar], ...]:
         seen: set[tuple[int, int]] = set()
         out: list[tuple[FactorVar, FactorVar]] = []
@@ -1860,12 +1868,20 @@ class FactorGraph(ContractBase):
         *,
         vars: Any = None,
         hessian: str | None = None,
+        handling: EqualityHandling | InequalityHandling | ConstraintHandlingSpec | None = None,
         name: str | None = None,
     ) -> FactorConstraint:
         """Add declarative constraint (algebraic or CasADi ``SX``/``MX`` equality)."""
         self._validate_hessian(hessian)
         fname = name or f"c_{len(self._factors)}"
         if _CasadiHelper.is_casadi_expr(constraint):
+            if handling is not None and not isinstance(
+                handling, (EqualityHandling, ConstraintHandlingSpec)
+            ):
+                raise TypeError(
+                    "Equality constraint handling must be EqualityHandling or "
+                    f"ConstraintHandlingSpec, got {type(handling).__name__}."
+                )
             c_res = _CasadiHelper.unwrap_eq_residual(constraint)
             vtuple = self._infer_casadi_vars(c_res, vars)
             node = FactorNode(
@@ -1874,6 +1890,7 @@ class FactorGraph(ContractBase):
                 hessian_mode=hessian,
                 variables=vtuple,
                 is_symbolic=True,
+                handling=handling,
             )
             fc = FactorConstraint(
                 expr=FactorExpr(()),
@@ -1882,11 +1899,27 @@ class FactorGraph(ContractBase):
                 hessian_mode=hessian,
                 node=node,
                 symbolic_expr=c_res,
+                handling=handling,
             )
             self._constraints.append(fc)
             self._register_factor(node)
             return fc
         kind_str = "equality" if constraint.kind == "eq" else "inequality"
+        if handling is not None:
+            if kind_str == "equality" and not isinstance(
+                handling, (EqualityHandling, ConstraintHandlingSpec)
+            ):
+                raise TypeError(
+                    "Equality constraint handling must be EqualityHandling or "
+                    f"ConstraintHandlingSpec, got {type(handling).__name__}."
+                )
+            if kind_str == "inequality" and not isinstance(
+                handling, (InequalityHandling, ConstraintHandlingSpec)
+            ):
+                raise TypeError(
+                    "Inequality constraint handling must be InequalityHandling or "
+                    f"ConstraintHandlingSpec, got {type(handling).__name__}."
+                )
         vtuple = self._collect_expr_vars(constraint.expr)
         node = FactorNode(
             name=fname,
@@ -1894,6 +1927,7 @@ class FactorGraph(ContractBase):
             hessian_mode=hessian,
             variables=vtuple,
             is_symbolic=False,
+            handling=handling,
         )
         fc = FactorConstraint(
             expr=constraint.expr,
@@ -1901,6 +1935,7 @@ class FactorGraph(ContractBase):
             name=fname,
             hessian_mode=hessian,
             node=node,
+            handling=handling,
         )
         self._constraints.append(fc)
         self._register_factor(node)
@@ -2126,6 +2161,12 @@ class CompiledFactorGraph(ContractBase):
         self._tridiag_bundle: tuple[Any, Any, Any, Any, Any] | None = None
         self._nlp_bundle: dict[str, Any] | None = None
         self._last_hessian: Any = None
+        if self._topology != "symbolic_nlp" and self._graph.constraint_handlers:
+            raise ValueError(
+                f"Topology {self._topology!r} does not execute per-constraint mixed handling; "
+                "use CompositeSubBlockSolver(constraint_handlers=..., constraint_slices=...) "
+                "for mixed inequality/equality constraint slices."
+            )
         if self._topology == "symbolic_nlp":
             self._prepare_symbolic_nlp()
         else:

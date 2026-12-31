@@ -25,9 +25,13 @@ from tests.test_friction_cone_ipm_gpu import build_friction_cone_formulation  # 
 from tests.torch_backend import TorchCudaBlockLinalgBackend  # noqa: E402
 
 from moto_cutedsl import (  # noqa: E402
+    AdaptiveLoqoBarrier,
     ConstraintHandlingSpec,
     FilterLineSearchGlobalization,
+    GondzioBarrier,
     LqOptimizer,
+    MehrotraBarrier,
+    MonotoneBarrier,
 )
 from moto_cutedsl.backward_pass import BlockCyclicElimination  # noqa: E402
 from moto_cutedsl.optimizers.sqp import SqpIpmSpec  # noqa: E402
@@ -119,8 +123,22 @@ def _bench_graph_step(
                     for n, ds_i, dz_i in zip(nodes[:-1], ds_al, dz_al, strict=True)
                 ] + [nodes[-1].s * nodes[-1].z]
                 cond = lq._condense_nodes(nodes, stats, rc_l)  # noqa: SLF001
-                ns, _, _, _ = eq_h.solve_step_with_factors(saved_eq, cond, edges)
-                lq._recover_ineq_steps(nodes, ns, rc_l)  # noqa: SLF001
+                step_tuple = eq_h.solve_step_with_factors(saved_eq, cond, edges)
+                if lq._mcc_steps() > 0:  # noqa: SLF001
+                    step_tuple, rc_l = lq._run_gondzio_mcc(  # noqa: SLF001
+                        nodes,
+                        edges,
+                        stats,
+                        s0,
+                        z0,
+                        mu_c,
+                        rc_l,
+                        step_tuple,
+                        saved_eq,
+                        eq_h,
+                        _s,
+                    )
+                lq._recover_ineq_steps(nodes, step_tuple[0], rc_l)  # noqa: SLF001
             else:
                 rc_l = [
                     (n.s * n.z - mu0.unsqueeze(-1)) if int(n.s.shape[1]) > 0 else n.s * n.z
@@ -202,28 +220,21 @@ def run_ipm_suite(*, markdown: bool = False) -> list[dict[str, Any]]:
     """Run fair apples-to-apples IPM benchmark (identical ``FilterLineSearchGlobalization``)."""
     shared_glob = FilterLineSearchGlobalization
     presets: list[tuple[str, ConstraintHandlingSpec]] = [
-        ("nullspace_ada_nom", ConstraintHandlingSpec.nullspace_ipm(mehrotra=False)),
-        ("nullspace_ada_meh", ConstraintHandlingSpec.nullspace_ipm(mehrotra=True)),
+        ("nullspace_monotone", ConstraintHandlingSpec.nullspace_ipm(barrier=MonotoneBarrier())),
+        ("nullspace_loqo", ConstraintHandlingSpec.nullspace_ipm(barrier=AdaptiveLoqoBarrier())),
+        ("nullspace_mehrotra", ConstraintHandlingSpec.nullspace_ipm(barrier=MehrotraBarrier())),
         (
-            "nullspace_mono_nom",
-            ConstraintHandlingSpec.nullspace_ipm(mehrotra=False, barrier_strategy="monotone"),
+            "nullspace_gondzio2",
+            ConstraintHandlingSpec.nullspace_ipm(barrier=GondzioBarrier(max_corrections=2)),
         ),
+        ("implicit_monotone", ConstraintHandlingSpec.implicit_pdipm(barrier=MonotoneBarrier())),
+        ("implicit_mehrotra", ConstraintHandlingSpec.implicit_pdipm(barrier=MehrotraBarrier())),
         (
-            "nullspace_mono_meh",
-            ConstraintHandlingSpec.nullspace_ipm(mehrotra=True, barrier_strategy="monotone"),
-        ),
-        ("implicit_ada_meh", ConstraintHandlingSpec.implicit_pdipm(mehrotra=True)),
-        (
-            "implicit_mono_nom",
-            ConstraintHandlingSpec.implicit_pdipm(mehrotra=False, barrier_strategy="monotone"),
+            "implicit_gondzio2",
+            ConstraintHandlingSpec.implicit_pdipm(barrier=GondzioBarrier(max_corrections=2)),
         ),
         ("pmm", ConstraintHandlingSpec.pmm()),
-        (
-            "piqp_ada_meh",
-            ConstraintHandlingSpec.piqp(
-                rho_init=1e-6, delta_init=1e-6, implicit=True, mehrotra=True
-            ),
-        ),
+        ("piqp", ConstraintHandlingSpec.piqp(rho_init=1e-6, delta_init=1e-6)),
     ]
     scenarios: list[tuple[str, int, int, int, int, tuple[int, ...]]] = [
         ("Go2", 8, 12, 2, 6, (1, 4, 32)),

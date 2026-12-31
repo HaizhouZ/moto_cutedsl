@@ -53,21 +53,26 @@ cfg = SolverConfig(
     ir_iters=1,
     precision_mode="mixed_fp32_ir",  # "mixed_fp32_ir" | "fp32" | "fp64"
     constraint_handling=ConstraintHandlingSpec.nullspace_ipm(),  # .pmm() | .implicit_pdipm() | .piqp()
-    globalization="merit_backtrack",  # "merit_backtrack" | "filter" | "trust_region" | "none"
-    rollout="nonlinear_closed_loop",  # "plain_linear" | "projected_linear" | "nonlinear_open_loop" | "nonlinear_closed_loop" | "simultaneous"
+    globalization=FilterLineSearchGlobalization(),  # MeritBacktrackGlobalization() | TrustRegionGlobalization() | None
+    rollout=NonlinearClosedLoopRollout(),  # ProjectedLinearRollout() | PlainLinearRollout() | NonlinearOpenLoopRollout() | SimultaneousStepRollout() | None
 )
 ```
 
 - `g.minimize(expr, *, vars=None, hessian=None, name=None, least_squares=False) -> FactorNode`
   - `hessian="gauss_newton"`: uses `H = J_r^T J_r` for vector residuals (`least_squares=True` or vector expressions).
   - `hessian="exact"`: includes the full second-order residual term `J_r^T J_r + Σ r_i ∇²r_i`.
-- `g.subject_to(constraint, *, vars=None, hessian=None, name=None) -> FactorConstraint`
+- `g.subject_to(constraint, *, vars=None, hessian=None, handling=None, name=None) -> FactorConstraint`
   - `hessian="gauss_newton"`: omits second-order constraint curvature `λ^T ∇²c`.
   - `hessian="exact"`: includes exact Lagrangian curvature `λ^T ∇²c`.
+  - `handling`: optional per-constraint override (`EqualityHandling | ConstraintHandlingSpec` for equalities, `InequalityHandling | ConstraintHandlingSpec` for inequalities) enabling mixed handling in the same graph (e.g., `NullSpaceProjection()` + `PmmInequality()` + `ImplicitIpm(GondzioBarrier())`).
 - Passing `hessian=None` inherits `config.default_hessian`. Invalid strings or negative tolerances/regularizations fail closed with `ValueError`.
-- **Orthogonal IPM options** on `ConstraintHandlingSpec`:
-  - `mehrotra=True | False` works orthogonally on **every** IPM preset (`nullspace_ipm(mehrotra=True)`, `implicit_pdipm(mehrotra=False)`, `piqp(mehrotra=True)`, `pmm(mehrotra=True)`). When enabled, Mehrotra predictor-corrector reuses the predictor factorization with **`0` corrector refactorizations**.
-  - `barrier_strategy="adaptive" | "monotone"` selects between the default adaptive shrink (`max(mu_min, min(mu_shrink * mu, barrier_factor * comp_gap))`) and the classic IPOPT / Fiacco–McCormick **monotone** barrier update (hold `mu` while `E_mu > kappa_eps * mu`, otherwise shrink via `max(mu_min, min(kappa_mu * mu, mu ** theta_mu))`, evaluated branchlessly on GPU).
+- **Zero-blacklist polymorphic `ParamUpdate` / `BarrierUpdate` hierarchy** (illegal combos such as monotone + Mehrotra are unrepresentable):
+  - `MonotoneBarrier(kappa_mu=0.2, theta_mu=1.5, kappa_eps=10.0, mu_min=1e-8)`: classic IPOPT / Fiacco-McCormick continuation (`uses_mehrotra() -> False`, GPU-side `E_mu`).
+  - `AdaptiveLoqoBarrier(mu_shrink=0.2, barrier_factor=0.2, mu_min=1e-8)`: LOQO proportional adaptive shrink.
+  - `MehrotraBarrier(mu_shrink=0.2, barrier_factor=0.2, mu_min=1e-8)`: Mehrotra predictor-corrector (`0` extra factorizations).
+  - `GondzioBarrier(max_corrections=2, beta_min=0.1, beta_max=10.0, gamma_mcc=0.1)`: Gondzio Multiple Centrality Corrections (MCC) on top of Mehrotra (`0` extra factorizations).
+  - `PmmParamUpdate` (peer to `BarrierUpdate`) drives `PmmInequality` via `ConstraintHandlingSpec.pmm(param_update=...)`.
+  - `PiqpParamUpdate` (peer to `BarrierUpdate`) drives `PiqpInequality` via `ConstraintHandlingSpec.piqp(param_update=...)` with coupled `(rho, delta, mu, sigma)` contraction.
 
 ## 4. Direct CasADi Compatibility (Zero `.sx()`!)
 

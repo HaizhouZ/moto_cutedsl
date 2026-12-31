@@ -130,6 +130,7 @@ depends_on = [
     "moto_cutedsl.optimizers.fused",
     "moto_cutedsl.optimizers.results",
     "moto_cutedsl.optimizers.sqp",
+    "moto_cutedsl.rollout",
 ]
 
 [[interfaces]]
@@ -235,15 +236,20 @@ from = ["moto_cutedsl.lqoc"]
 
 [[interfaces]]
 expose = [
+    "AdaptiveLoqoBarrier",
     "BarrierUpdate",
     "ConstraintHandlingSpec",
     "EqualityHandling",
     "ExplicitIpm",
     "FractionToBoundary",
+    "GondzioBarrier",
     "ImplicitIpm",
     "InequalityHandling",
+    "MehrotraBarrier",
+    "MonotoneBarrier",
     "NullSpaceProjection",
     "ParamUpdate",
+    "PiqpInequality",
     "PiqpParamUpdate",
     "PmmEquality",
     "PmmInequality",

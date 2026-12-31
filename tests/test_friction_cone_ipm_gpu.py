@@ -344,7 +344,7 @@ def test_go2_friction_cone_torque_limit_all_4_presets_rtx4090(preset_name: str) 
         "implicit_pdipm": (ConstraintHandlingSpec.implicit_pdipm(), None),
         "pmm": (ConstraintHandlingSpec.pmm(), FilterLineSearchGlobalization()),
         "piqp": (
-            ConstraintHandlingSpec.piqp(rho_init=1e-6, delta_init=1e-6, implicit=True),
+            ConstraintHandlingSpec.piqp(rho_init=1e-6, delta_init=1e-6),
             FilterLineSearchGlobalization(),
         ),
     }
@@ -380,6 +380,110 @@ def test_go2_friction_cone_torque_limit_all_4_presets_rtx4090(preset_name: str) 
     assert res.metrics.max_eq_res <= 1e-5
     assert res.metrics.max_ineq_viol <= 1e-5
     assert res.metrics.max_compl <= 1e-4
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gondzio_mcc_cuda_graph_capture_zero_sync_rtx4090() -> None:
+    """Assert branchless GondzioBarrier MCC captures & replays in CudaGraphRunner (SYNCS=0)."""
+    from kCuteDSL.aot import CudaGraphRunner, CudaStream
+    from tests.torch_backend import TorchCudaBlockLinalgBackend
+
+    from moto_cutedsl import GondzioBarrier
+
+    batch, horizon, nx, n_feet, n_tau = 4, 8, 12, 2, 6
+    form, nu, ni = build_friction_cone_formulation(
+        batch_size=batch, horizon=horizon, nx=nx, n_feet=n_feet, n_tau=n_tau
+    )
+    spec = SqpIpmSpec(
+        batch_size=batch,
+        horizon=horizon,
+        state_dim=nx,
+        input_dim=nu,
+        eq_dim=horizon * nx,
+        ineq_dim=horizon * ni,
+        max_sqp_iters=60,
+        mu_init=0.5,
+        eq_tol=1e-5,
+        ineq_tol=1e-5,
+        stat_tol=1e-4,
+    )
+    bk = TorchCudaBlockLinalgBackend()
+    bp = BlockCyclicElimination(bk, precision_mode="fp64")
+    ch = ConstraintHandlingSpec.nullspace_ipm(barrier=GondzioBarrier(max_corrections=2))
+    opt = LqOptimizer(
+        spec,
+        form,
+        backend=bk,
+        constraint_handling=ch,
+        globalization=FilterLineSearchGlobalization(),
+        backward_pass=bp,
+    )
+    lq: Any = getattr(opt, "_lqoc")  # noqa: B009
+    factor_calls = [0]
+    reuse_calls = [0]
+    orig_fs = bp.factor_and_solve_blocks
+    orig_sw = bp.solve_blocks_with_factors
+
+    def _fs(*a: Any, **k: Any) -> Any:
+        factor_calls[0] += 1
+        return orig_fs(*a, **k)
+
+    def _sw(*a: Any, **k: Any) -> Any:
+        reuse_calls[0] += 1
+        return orig_sw(*a, **k)
+
+    bp.factor_and_solve_blocks = _fs  # type: ignore[method-assign]
+    bp.solve_blocks_with_factors = _sw  # type: ignore[method-assign]
+
+    stream = CudaStream.create()
+    t_stream = torch.cuda.ExternalStream(stream.handle)
+    torch.cuda.synchronize()
+    runner = CudaGraphRunner(stream=stream)
+    eq_h = ch.equality
+    wrap: Any = type(lq._y_f32)
+    y0 = lq._y_f32.unwrap().view(batch, lq._ny).double()
+    lam0 = lq._lam_f32.unwrap().view(batch, lq._ne).double()
+    s0 = lq._s_f32.unwrap().view(batch, lq._ni).double().clamp_min(1e-12)
+    z0 = lq._z_f32.unwrap().view(batch, lq._ni).double().clamp_min(1e-12)
+
+    def _cap(_s: CudaStream) -> None:
+        with torch.cuda.stream(t_stream):
+            nodes, edges, lam_i, lam_t = lq.build_blocks(
+                wrap(y0), wrap(lam0), wrap(s0), wrap(z0), stream=_s
+            )
+            stats = lq._stationarity_per_node(nodes, edges, lam_i, lam_t)
+            rc_aff = [n.s * n.z for n in nodes]
+            cond_aff = lq._condense_nodes(nodes, stats, rc_aff)
+            (ns_aff, _, _, _), saved_eq = eq_h.factor_and_solve_step(
+                bk, cond_aff, edges, backward_pass=bp
+            )
+            ds_al, dz_al = lq._recover_ineq_steps(nodes, ns_aff, rc_aff)
+            ds_a = torch.cat(ds_al, dim=-1)
+            dz_a = torch.cat(dz_al, dim=-1)
+            ap_a, ad_a = lq._ftb.step_sizes(s0, z0, ds_a, dz_a)
+            gap = (s0 * z0).sum(dim=1) / float(lq._ni)
+            gap_a = (
+                (s0 + ap_a.unsqueeze(-1) * ds_a).clamp_min(1e-12)
+                * (z0 + ad_a.unsqueeze(-1) * dz_a).clamp_min(1e-12)
+            ).sum(dim=1) / float(lq._ni)
+            mu_c = lq._barrier.mehrotra_mu(gap, gap_a)
+            rc_l = [
+                n.s * n.z + ds_i * dz_i - mu_c.unsqueeze(-1)
+                for n, ds_i, dz_i in zip(nodes[:-1], ds_al, dz_al, strict=True)
+            ] + [nodes[-1].s * nodes[-1].z]
+            cond = lq._condense_nodes(nodes, stats, rc_l)
+            step_tuple = eq_h.solve_step_with_factors(saved_eq, cond, edges)
+            step_tuple, rc_l = lq._run_gondzio_mcc(
+                nodes, edges, stats, s0, z0, mu_c, rc_l, step_tuple, saved_eq, eq_h, _s
+            )
+            lq._recover_ineq_steps(nodes, step_tuple[0], rc_l)
+
+    runner.capture(_cap)
+    runner.replay(sync=False)
+    torch.cuda.synchronize()
+    assert factor_calls[0] > 0
+    assert reuse_calls[0] == 3 * factor_calls[0]  # 1 Mehrotra + 2 Gondzio MCC per capture/warmup
 
 
 @pytest.mark.cuda
@@ -469,16 +573,23 @@ def test_nonlinear_soc_friction_cone_casadi_gn_vs_exact() -> None:
 
 
 def test_barrier_update_monotone_formula_and_fail_closed() -> None:
-    """Verify IPOPT/Fiacco-McCormick monotone barrier update holds/shrinks & fails closed."""
-    from moto_cutedsl.constraint_handling import BarrierUpdate
+    """Verify IPOPT/Fiacco-McCormick MonotoneBarrier holds/shrinks & fails closed."""
+    from moto_cutedsl import (
+        AdaptiveLoqoBarrier,
+        GondzioBarrier,
+        MehrotraBarrier,
+        MonotoneBarrier,
+    )
 
-    with pytest.raises(ValueError, match="strategy"):
-        BarrierUpdate(strategy="invalid")
+    bu = MonotoneBarrier(mu_min=1e-8, kappa_mu=0.2, theta_mu=1.5, kappa_eps=10.0)
+    assert not bu.uses_mehrotra()
+    assert bu.requires_barrier_kkt_err()
+    assert not AdaptiveLoqoBarrier().uses_mehrotra()
+    assert MehrotraBarrier().uses_mehrotra()
+    assert GondzioBarrier(max_corrections=2).mcc_steps() == 2
 
-    bu = BarrierUpdate(strategy="monotone", mu_min=1e-8, kappa_mu=0.2, theta_mu=1.5, kappa_eps=10.0)
     mu = torch.tensor([0.5, 0.01], dtype=torch.float64)
     gap = torch.tensor([0.05, 0.001], dtype=torch.float64)
-
     with pytest.raises(ValueError, match="barrier_kkt_err"):
         bu.next_mu(mu, gap)
 
@@ -492,9 +603,14 @@ def test_barrier_update_monotone_formula_and_fail_closed() -> None:
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_nullspace_ipm_mehrotra_orthogonal_zero_refactorization() -> None:
-    """Assert ``nullspace_ipm(mehrotra=True)`` converges with 0 corrector refactorizations."""
+@pytest.mark.parametrize("use_gondzio", [False, True])
+def test_nullspace_ipm_mehrotra_and_gondzio_zero_extra_refactorization(
+    use_gondzio: bool,
+) -> None:
+    """Assert Mehrotra & Gondzio MCC reuse predictor factors with 0 extra refactorizations."""
     from tests.torch_backend import TorchCudaBlockLinalgBackend
+
+    from moto_cutedsl import GondzioBarrier, MehrotraBarrier
 
     batch, horizon, nx, n_feet, n_tau = 4, 8, 12, 2, 6
     form, nu, ni = build_friction_cone_formulation(
@@ -530,64 +646,61 @@ def test_nullspace_ipm_mehrotra_orthogonal_zero_refactorization() -> None:
 
     bp.factor_and_solve_blocks = _fs  # type: ignore[method-assign]
     bp.solve_blocks_with_factors = _sw  # type: ignore[method-assign]
+    barrier = GondzioBarrier(max_corrections=2) if use_gondzio else MehrotraBarrier()
     opt = LqOptimizer(
         spec,
         form,
         backend=bk,
-        constraint_handling=ConstraintHandlingSpec.nullspace_ipm(mehrotra=True),
+        constraint_handling=ConstraintHandlingSpec.nullspace_ipm(barrier=barrier),
         globalization=FilterLineSearchGlobalization(),
         backward_pass=bp,
     )
     res = opt.solve()
-    assert res.is_converged(), f"nullspace_ipm(mehrotra=True) failed: {res.metrics}"
+    assert res.is_converged(), f"gondzio={use_gondzio} failed: {res.metrics}"
     assert factor_calls[0] > 0
-    assert reuse_calls[0] == factor_calls[0]
+    assert reuse_calls[0] >= factor_calls[0]
 
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    ("label", "ch"),
-    [
-        ("nullspace_mono", ConstraintHandlingSpec.nullspace_ipm(barrier_strategy="monotone")),
-        (
-            "implicit_mono_nom",
-            ConstraintHandlingSpec.implicit_pdipm(barrier_strategy="monotone", mehrotra=False),
-        ),
-    ],
-)
-def test_monotone_barrier_go2_friction_cone_rtx4090(label: str, ch: ConstraintHandlingSpec) -> None:
-    """Monotone IPOPT/Fiacco-McCormick barrier converges on Go2 friction cone."""
+def test_monotone_barrier_go2_friction_cone_rtx4090() -> None:
+    """MonotoneBarrier converges cleanly on both explicit & implicit IPM presets."""
     from tests.torch_backend import TorchCudaBlockLinalgBackend
 
-    batch, horizon, nx, n_feet, n_tau = 4, 8, 12, 2, 6
-    form, nu, ni = build_friction_cone_formulation(
-        batch_size=batch, horizon=horizon, nx=nx, n_feet=n_feet, n_tau=n_tau
-    )
-    spec = SqpIpmSpec(
-        batch_size=batch,
-        horizon=horizon,
-        state_dim=nx,
-        input_dim=nu,
-        eq_dim=horizon * nx,
-        ineq_dim=horizon * ni,
-        max_sqp_iters=80,
-        mu_init=0.5,
-        eq_tol=1e-5,
-        ineq_tol=1e-5,
-        stat_tol=1e-4,
-    )
-    bk = TorchCudaBlockLinalgBackend()
-    opt = LqOptimizer(
-        spec,
-        form,
-        backend=bk,
-        constraint_handling=ch,
-        globalization=FilterLineSearchGlobalization(),
-        backward_pass=BlockCyclicElimination(bk, precision_mode="fp64"),
-    )
-    res = opt.solve()
-    assert res.is_converged(), f"{label} failed: {res.metrics}"
-    assert res.metrics.max_eq_res <= 1e-5
-    assert res.metrics.max_ineq_viol <= 1e-5
-    assert res.metrics.max_compl <= 1e-4
+    from moto_cutedsl import MonotoneBarrier
+
+    for label, ch in (
+        ("nullspace_mono", ConstraintHandlingSpec.nullspace_ipm(barrier=MonotoneBarrier())),
+        ("implicit_mono", ConstraintHandlingSpec.implicit_pdipm(barrier=MonotoneBarrier())),
+    ):
+        batch, horizon, nx, n_feet, n_tau = 4, 8, 12, 2, 6
+        form, nu, ni = build_friction_cone_formulation(
+            batch_size=batch, horizon=horizon, nx=nx, n_feet=n_feet, n_tau=n_tau
+        )
+        spec = SqpIpmSpec(
+            batch_size=batch,
+            horizon=horizon,
+            state_dim=nx,
+            input_dim=nu,
+            eq_dim=horizon * nx,
+            ineq_dim=horizon * ni,
+            max_sqp_iters=80,
+            mu_init=0.5,
+            eq_tol=1e-5,
+            ineq_tol=1e-5,
+            stat_tol=1e-4,
+        )
+        bk = TorchCudaBlockLinalgBackend()
+        opt = LqOptimizer(
+            spec,
+            form,
+            backend=bk,
+            constraint_handling=ch,
+            globalization=FilterLineSearchGlobalization(),
+            backward_pass=BlockCyclicElimination(bk, precision_mode="fp64"),
+        )
+        res = opt.solve()
+        assert res.is_converged(), f"{label} failed: {res.metrics}"
+        assert res.metrics.max_eq_res <= 1e-5
+        assert res.metrics.max_ineq_viol <= 1e-5
+        assert res.metrics.max_compl <= 1e-4
