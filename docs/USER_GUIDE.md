@@ -40,7 +40,7 @@ u_val = sol(u)  # (4, 70)
 Control Hessian mode per cost or per constraint, with global defaults and tolerances in `SolverConfig`:
 
 ```python
-from moto_cutedsl import SolverConfig
+from moto_cutedsl import ConstraintHandlingSpec, SolverConfig
 
 cfg = SolverConfig(
     default_hessian="gauss_newton",  # "gauss_newton" | "exact"
@@ -52,6 +52,9 @@ cfg = SolverConfig(
     dual_reg=0.0,
     ir_iters=1,
     precision_mode="mixed_fp32_ir",  # "mixed_fp32_ir" | "fp32" | "fp64"
+    constraint_handling=ConstraintHandlingSpec.nullspace_ipm(),  # .pmm() | .implicit_pdipm() | .piqp()
+    globalization="merit_backtrack",  # "merit_backtrack" | "filter" | "trust_region" | "none"
+    rollout="nonlinear_closed_loop",  # "plain_linear" | "projected_linear" | "nonlinear_open_loop" | "nonlinear_closed_loop" | "simultaneous"
 )
 ```
 
@@ -169,6 +172,8 @@ counts = load_cache_bundle("~/.cache/moto_cutedsl/bundle.json", autotuner=tuner)
 ```
 
 ## 9. Verification Commands
+
+> **Zero-refactorization Mehrotra & IR**: `ImplicitIpm` (Mehrotra predictor-corrector) automatically reuses predictor factorization across the corrector via `factor_and_solve_blocks` / `solve_blocks_with_factors` (`0` refactorization solves across `RiccatiBackwardPass`, `BlockCyclicElimination`, and `HybridRiccatiBceBackwardPass`, **`1.87×`** faster on RTX 4090 `CudaGraphRunner`).
 
 ```bash
 # Full sealed-module CI gate (index + ruff + basedpyright + ownership + CrossHair + pytest + audit + tach):

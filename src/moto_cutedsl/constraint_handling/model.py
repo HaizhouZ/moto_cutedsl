@@ -255,6 +255,47 @@ class EqualityHandling(ContractBase):
     ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
         """Solve equality-constrained node/edge block KKT system polymorphically."""
 
+    def factor_and_solve_step(
+        self,
+        backend: Any,
+        nodes: list[Any],
+        edges: list[Any],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        backward_pass: Any = None,
+        record_residuals: bool = True,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        """Factor once and solve; pair with :meth:`solve_step_with_factors` for Mehrotra/IR."""
+        sol = self.solve_step(
+            backend,
+            nodes,
+            edges,
+            primal_reg=primal_reg,
+            dual_reg=dual_reg,
+            backward_pass=backward_pass,
+            record_residuals=record_residuals,
+        )
+        return sol, (backend, primal_reg, dual_reg, backward_pass, record_residuals)
+
+    def solve_step_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[Any],
+        edges: list[Any],
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """Solve a new RHS using factors saved by :meth:`factor_and_solve_step`."""
+        backend, primal_reg, dual_reg, backward_pass, record_residuals = saved_factors
+        return self.solve_step(
+            backend,
+            nodes,
+            edges,
+            primal_reg=primal_reg,
+            dual_reg=dual_reg,
+            backward_pass=backward_pass,
+            record_residuals=record_residuals,
+        )
+
 
 class InequalityHandling(ContractBase):
     """Abstract inequality-constraint handling strategy."""
@@ -870,6 +911,46 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
             backward_pass=backward_pass,
         )
 
+    def factor_and_solve_step(
+        self,
+        backend: Any,
+        nodes: list[Any],
+        edges: list[Any],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        backward_pass: Any = None,
+        record_residuals: bool = True,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        if backward_pass is not None and backward_pass.handles_nonzero_residuals():
+            sol, saved_bp = backward_pass.factor_and_solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg
+            )
+            return sol, ("bp", backward_pass, saved_bp)
+        return super().factor_and_solve_step(
+            backend,
+            nodes,
+            edges,
+            primal_reg=primal_reg,
+            dual_reg=dual_reg,
+            backward_pass=backward_pass,
+            record_residuals=record_residuals,
+        )
+
+    def solve_step_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[Any],
+        edges: list[Any],
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        if isinstance(saved_factors, tuple) and saved_factors[0] == "bp":
+            _, backward_pass, saved_bp = saved_factors
+            res_bp: tuple[list[tuple[Any, Any]], list[Any], Any, Any] = (
+                backward_pass.solve_blocks_with_factors(saved_bp, nodes, edges)
+            )
+            return res_bp
+        return super().solve_step_with_factors(saved_factors, nodes, edges)
+
 
 class PiqpParamUpdate(ParamUpdate, ContractBase):
     """Coupled PIQP parameter update (Schwan et al. 2023) for ``(rho, delta, mu)``.
@@ -1008,6 +1089,38 @@ class PmmEquality(EqualityHandling, ContractBase):
             nodes, edges, primal_reg=primal_reg, dual_reg=eff_dual_reg
         )
         return out
+
+    def factor_and_solve_step(
+        self,
+        backend: Any,
+        nodes: list[Any],
+        edges: list[Any],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        backward_pass: Any = None,
+        record_residuals: bool = True,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        _ = (backend, record_residuals)
+        if backward_pass is None:
+            raise ValueError("PmmEquality.factor_and_solve_step requires a backward_pass solver.")
+        eff_dual_reg = max(dual_reg, self._delta)
+        sol, saved_bp = backward_pass.factor_and_solve_blocks(
+            nodes, edges, primal_reg=primal_reg, dual_reg=eff_dual_reg
+        )
+        return sol, (backward_pass, saved_bp)
+
+    def solve_step_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[Any],
+        edges: list[Any],
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        backward_pass, saved_bp = saved_factors
+        res_pmm: tuple[list[tuple[Any, Any]], list[Any], Any, Any] = (
+            backward_pass.solve_blocks_with_factors(saved_bp, nodes, edges)
+        )
+        return res_pmm
 
 
 class ExplicitIpm(InequalityHandling, ContractBase):

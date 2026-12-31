@@ -294,6 +294,388 @@ class RiccatiBackwardPass(BackwardPassBlockElimination, ContractBase):
 
         return node_steps, edge_dlams, dlam_init, dlam_term
 
+    def factor_and_solve_blocks(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        """Factor Riccati recursion once and save inverses for zero-refactorization RHS solves."""
+        _ = stream
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        horizon = len(edges)
+        if len(nodes) != horizon + 1:
+            raise ValueError(f"Expected {horizon + 1} nodes for {horizon} edges, got {len(nodes)}")
+
+        wrap: Any = type(nodes[0].Q) if hasattr(nodes[0].Q, "unwrap") else (lambda t: t)
+        q0 = unwrap(nodes[0].Q)
+        batch, nx = int(q0.shape[0]), int(q0.shape[1])
+        dev = q0.device
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+        eye_x_b = eye_x.expand(batch, nx, nx)
+
+        a_list: list[Any] = []
+        b_list: list[Any] = []
+        d_list: list[Any] = []
+        jdst_inv_list: list[Any] = []
+        for e in edges:
+            jsrc = unwrap(e.J_src)
+            ju = unwrap(e.J_u)
+            jdst = unwrap(e.J_dst)
+            res = unwrap(e.res)
+            nu = int(ju.shape[2])
+            rhs_e = unwrap(
+                bk.cat((wrap(-jsrc), wrap(-ju), wrap(-res.unsqueeze(-1)), wrap(eye_x_b)), dim=-1)
+            )
+            sol_e = unwrap(bk.solve(wrap(jdst), wrap(rhs_e)))
+            a_list.append(sol_e[:, :, :nx])
+            b_list.append(sol_e[:, :, nx : nx + nu])
+            d_list.append(sol_e[:, :, nx + nu])
+            jdst_inv_list.append(sol_e[:, :, nx + nu + 1 : nx + nu + 1 + nx])
+
+        has_init = nodes[0].has_init_anchor
+        has_term = nodes[horizon].has_term_anchor
+        qt_raw = unwrap(nodes[horizon].Q)
+        qt = 0.5 * (qt_raw + qt_raw.transpose(-1, -2)) + primal_reg * eye_x
+        p_t = unwrap(nodes[horizon].q)
+
+        p_list: list[Any] = [None] * (horizon + 1)
+        pv_list: list[Any] = [None] * (horizon + 1)
+        s_list: list[Any] = [None] * (horizon + 1)
+        k_mat_list: list[Any] = [None] * horizon
+        klam_list: list[Any] = [None] * horizon
+        kv_list: list[Any] = [None] * horizon
+        quu_inv_list: list[Any] = [None] * horizon
+        qux_list: list[Any] = [None] * horizon
+        qulam_list: list[Any] = [None] * horizon
+
+        p_next = qt
+        pv_next = p_t
+        s_next = eye_x_b.clone() if has_term else p_t.new_zeros((batch, nx, nx))
+        w_cur = p_t.new_zeros((batch, nx, nx))
+        wv_cur = unwrap(nodes[horizon].r_term) if has_term else p_t.new_zeros((batch, nx))
+        p_list[horizon] = p_next
+        pv_list[horizon] = pv_next
+        s_list[horizon] = s_next
+
+        for t in range(horizon - 1, -1, -1):
+            node = nodes[t]
+            at, bt_m, dt = a_list[t], b_list[t], d_list[t]
+            qst = unwrap(node.Q) + primal_reg * eye_x
+            nu = int(bt_m.shape[2])
+            eye_u = unwrap(bk.eye(nu, dtype="float64", device=dev)).unsqueeze(0)
+            eye_u_b = eye_u.expand(batch, nu, nu)
+            rst = unwrap(node.R) + primal_reg * eye_u
+            mst = unwrap(node.M)
+            qsv = unwrap(node.q)
+            rsv = unwrap(node.r)
+
+            pa = unwrap(bk.bmm(wrap(p_next), wrap(at)))
+            pb = unwrap(bk.bmm(wrap(p_next), wrap(bt_m)))
+            v = unwrap(bk.bmm(wrap(p_next), wrap(dt.unsqueeze(-1)))).squeeze(-1) + pv_next
+            q_xx = qst + unwrap(bk.bmm(wrap(at.transpose(-1, -2)), wrap(pa)))
+            q_uu = rst + unwrap(bk.bmm(wrap(bt_m.transpose(-1, -2)), wrap(pb)))
+            q_ux = mst.transpose(-1, -2) + unwrap(bk.bmm(wrap(bt_m.transpose(-1, -2)), wrap(pa)))
+            q_x = qsv + unwrap(bk.bmm(wrap(at.transpose(-1, -2)), wrap(v.unsqueeze(-1)))).squeeze(
+                -1
+            )
+            q_u = rsv + unwrap(bk.bmm(wrap(bt_m.transpose(-1, -2)), wrap(v.unsqueeze(-1)))).squeeze(
+                -1
+            )
+            q_uu = 0.5 * (q_uu + q_uu.transpose(-1, -2))
+
+            if has_term:
+                q_u_lam = unwrap(bk.bmm(wrap(bt_m.transpose(-1, -2)), wrap(s_next)))
+                q_x_lam = unwrap(bk.bmm(wrap(at.transpose(-1, -2)), wrap(s_next)))
+                rhs_g = unwrap(
+                    bk.cat(
+                        (wrap(-q_ux), wrap(-q_u_lam), wrap(-q_u.unsqueeze(-1)), wrap(eye_u_b)),
+                        dim=-1,
+                    )
+                )
+                sol_g = SymmetricLdltSolver.solve(q_uu, rhs_g)
+                kt = sol_g[:, :, :nx]
+                klam_t = sol_g[:, :, nx : 2 * nx]
+                kv = sol_g[:, :, 2 * nx]
+                quu_inv = sol_g[:, :, 2 * nx + 1 : 2 * nx + 1 + nu]
+                s_cur = q_x_lam + unwrap(bk.bmm(wrap(q_ux.transpose(-1, -2)), wrap(klam_t)))
+                w_cur = w_cur + unwrap(bk.bmm(wrap(q_u_lam.transpose(-1, -2)), wrap(klam_t)))
+                wv_cur = (
+                    wv_cur
+                    + unwrap(
+                        bk.bmm(wrap(q_u_lam.transpose(-1, -2)), wrap(kv.unsqueeze(-1)))
+                    ).squeeze(-1)
+                    + unwrap(
+                        bk.bmm(wrap(s_next.transpose(-1, -2)), wrap(dt.unsqueeze(-1)))
+                    ).squeeze(-1)
+                )
+            else:
+                q_u_lam = None
+                rhs_g = unwrap(
+                    bk.cat((wrap(-q_ux), wrap(-q_u.unsqueeze(-1)), wrap(eye_u_b)), dim=-1)
+                )
+                sol_g = SymmetricLdltSolver.solve(q_uu, rhs_g)
+                kt = sol_g[:, :, :nx]
+                klam_t = p_t.new_zeros((batch, nu, nx))
+                kv = sol_g[:, :, nx]
+                quu_inv = sol_g[:, :, nx + 1 : nx + 1 + nu]
+                s_cur = s_next
+
+            p_cur = q_xx + unwrap(bk.bmm(wrap(q_ux.transpose(-1, -2)), wrap(kt)))
+            p_cur = 0.5 * (p_cur + p_cur.transpose(-1, -2))
+            pv_cur = q_x + unwrap(
+                bk.bmm(wrap(q_ux.transpose(-1, -2)), wrap(kv.unsqueeze(-1)))
+            ).squeeze(-1)
+
+            k_mat_list[t] = kt
+            klam_list[t] = klam_t
+            kv_list[t] = kv
+            quu_inv_list[t] = quu_inv
+            qux_list[t] = q_ux
+            qulam_list[t] = q_u_lam
+            p_list[t] = p_cur
+            pv_list[t] = pv_cur
+            s_list[t] = s_cur
+            p_next = p_cur
+            pv_next = pv_cur
+            s_next = s_cur
+
+        p0_inv: Any = None
+        if has_init:
+            dx_cur = -unwrap(nodes[0].r_init)
+        else:
+            sol_p0 = SymmetricLdltSolver.solve(
+                p_list[0], unwrap(bk.cat((wrap(pv_list[0].unsqueeze(-1)), wrap(eye_x_b)), dim=-1))
+            )
+            dx_cur = -sol_p0[:, :, 0]
+            p0_inv = sol_p0[:, :, 1 : 1 + nx]
+
+        w_inv: Any = None
+        dlam_term: Any = None
+        if has_term:
+            rhs_lt = -(
+                unwrap(
+                    bk.bmm(wrap(s_list[0].transpose(-1, -2)), wrap(dx_cur.unsqueeze(-1)))
+                ).squeeze(-1)
+                + wv_cur
+            )
+            w_reg = w_cur - dual_reg * eye_x
+            sol_w = SymmetricLdltSolver.solve(
+                w_reg, unwrap(bk.cat((wrap(rhs_lt.unsqueeze(-1)), wrap(eye_x_b)), dim=-1))
+            )
+            dlam_term = sol_w[:, :, 0]
+            w_inv = sol_w[:, :, 1 : 1 + nx]
+
+        node_steps, edge_dlams, dlam_init = self._riccati_forward_rollout(
+            a_list,
+            b_list,
+            d_list,
+            jdst_inv_list,
+            k_mat_list,
+            klam_list,
+            kv_list,
+            p_list,
+            pv_list,
+            s_list,
+            dx_cur,
+            dlam_term,
+            has_init,
+            horizon,
+            wrap,
+        )
+        saved = {
+            "kind": "riccati",
+            "a_list": a_list,
+            "b_list": b_list,
+            "jdst_inv_list": jdst_inv_list,
+            "k_mat_list": k_mat_list,
+            "klam_list": klam_list,
+            "quu_inv_list": quu_inv_list,
+            "qux_list": qux_list,
+            "qulam_list": qulam_list,
+            "p_list": p_list,
+            "s_list": s_list,
+            "p0_inv": p0_inv,
+            "w_inv": w_inv,
+            "has_init": has_init,
+            "has_term": has_term,
+            "horizon": horizon,
+            "batch": batch,
+            "nx": nx,
+            "wrap": wrap,
+        }
+        return (node_steps, edge_dlams, dlam_init, dlam_term), saved
+
+    def _riccati_forward_rollout(
+        self,
+        a_list: list[Any],
+        b_list: list[Any],
+        d_list: list[Any],
+        jdst_inv_list: list[Any],
+        k_mat_list: list[Any],
+        klam_list: list[Any],
+        kv_list: list[Any],
+        p_list: list[Any],
+        pv_list: list[Any],
+        s_list: list[Any],
+        dx_cur: Any,
+        dlam_term: Any,
+        has_init: bool,
+        horizon: int,
+        wrap: Any,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any]:
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        node_steps: list[tuple[Any, Any]] = []
+        edge_dlams: list[Any] = []
+        dx0 = dx_cur
+        for t in range(horizon):
+            du_t = (
+                unwrap(bk.bmm(wrap(k_mat_list[t]), wrap(dx_cur.unsqueeze(-1)))).squeeze(-1)
+                + kv_list[t]
+            )
+            if dlam_term is not None:
+                du_t = du_t + unwrap(
+                    bk.bmm(wrap(klam_list[t]), wrap(dlam_term.unsqueeze(-1)))
+                ).squeeze(-1)
+            node_steps.append((dx_cur, du_t))
+            dx_next = (
+                unwrap(bk.bmm(wrap(a_list[t]), wrap(dx_cur.unsqueeze(-1)))).squeeze(-1)
+                + unwrap(bk.bmm(wrap(b_list[t]), wrap(du_t.unsqueeze(-1)))).squeeze(-1)
+                + d_list[t]
+            )
+            grad_next = (
+                unwrap(bk.bmm(wrap(p_list[t + 1]), wrap(dx_next.unsqueeze(-1)))).squeeze(-1)
+                + pv_list[t + 1]
+            )
+            if dlam_term is not None:
+                grad_next = grad_next + unwrap(
+                    bk.bmm(wrap(s_list[t + 1]), wrap(dlam_term.unsqueeze(-1)))
+                ).squeeze(-1)
+            dlam_e = unwrap(
+                bk.bmm(wrap(jdst_inv_list[t].transpose(-1, -2)), wrap(-grad_next.unsqueeze(-1)))
+            ).squeeze(-1)
+            edge_dlams.append(dlam_e)
+            dx_cur = dx_next
+        node_steps.append((dx_cur, None))
+        dlam_init: Any = None
+        if has_init:
+            grad0 = (
+                unwrap(bk.bmm(wrap(p_list[0]), wrap(dx0.unsqueeze(-1)))).squeeze(-1) + pv_list[0]
+            )
+            if dlam_term is not None:
+                grad0 = grad0 + unwrap(
+                    bk.bmm(wrap(s_list[0]), wrap(dlam_term.unsqueeze(-1)))
+                ).squeeze(-1)
+            dlam_init = -grad0
+        return node_steps, edge_dlams, dlam_init
+
+    def solve_blocks_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """RHS-only O(n^2) affine Riccati pass — ZERO matrix factorizations or ``bk.solve``."""
+        _ = stream
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        assert isinstance(saved_factors, dict)
+        sf: dict[str, Any] = saved_factors
+        wrap = sf["wrap"]
+        horizon = sf["horizon"]
+        batch = sf["batch"]
+        nx = sf["nx"]
+        has_init = sf["has_init"]
+        has_term = sf["has_term"]
+        a_list = sf["a_list"]
+        b_list = sf["b_list"]
+        jdst_inv_list = sf["jdst_inv_list"]
+        p_list = sf["p_list"]
+        s_list = sf["s_list"]
+        quu_inv_list = sf["quu_inv_list"]
+        qux_list = sf["qux_list"]
+        qulam_list = sf["qulam_list"]
+
+        d_list = [
+            unwrap(
+                bk.bmm(wrap(jdst_inv_list[t]), wrap(-unwrap(edges[t].res).unsqueeze(-1)))
+            ).squeeze(-1)
+            for t in range(horizon)
+        ]
+        pv_list: list[Any] = [None] * (horizon + 1)
+        kv_list: list[Any] = [None] * horizon
+        pv_next = unwrap(nodes[horizon].q)
+        pv_list[horizon] = pv_next
+        wv_cur = unwrap(nodes[horizon].r_term) if has_term else pv_next.new_zeros((batch, nx))
+
+        for t in range(horizon - 1, -1, -1):
+            at, bt_m, dt = a_list[t], b_list[t], d_list[t]
+            v = unwrap(bk.bmm(wrap(p_list[t + 1]), wrap(dt.unsqueeze(-1)))).squeeze(-1) + pv_next
+            q_x = unwrap(nodes[t].q) + unwrap(
+                bk.bmm(wrap(at.transpose(-1, -2)), wrap(v.unsqueeze(-1)))
+            ).squeeze(-1)
+            q_u = unwrap(nodes[t].r) + unwrap(
+                bk.bmm(wrap(bt_m.transpose(-1, -2)), wrap(v.unsqueeze(-1)))
+            ).squeeze(-1)
+            kv = -unwrap(bk.bmm(wrap(quu_inv_list[t]), wrap(q_u.unsqueeze(-1)))).squeeze(-1)
+            if has_term:
+                wv_cur = (
+                    wv_cur
+                    + unwrap(
+                        bk.bmm(wrap(qulam_list[t].transpose(-1, -2)), wrap(kv.unsqueeze(-1)))
+                    ).squeeze(-1)
+                    + unwrap(
+                        bk.bmm(wrap(s_list[t + 1].transpose(-1, -2)), wrap(dt.unsqueeze(-1)))
+                    ).squeeze(-1)
+                )
+            pv_cur = q_x + unwrap(
+                bk.bmm(wrap(qux_list[t].transpose(-1, -2)), wrap(kv.unsqueeze(-1)))
+            ).squeeze(-1)
+            kv_list[t] = kv
+            pv_list[t] = pv_cur
+            pv_next = pv_cur
+
+        if has_init:
+            dx_cur = -unwrap(nodes[0].r_init)
+        else:
+            dx_cur = -unwrap(bk.bmm(wrap(sf["p0_inv"]), wrap(pv_list[0].unsqueeze(-1)))).squeeze(-1)
+
+        dlam_term: Any = None
+        if has_term:
+            rhs_lt = -(
+                unwrap(
+                    bk.bmm(wrap(s_list[0].transpose(-1, -2)), wrap(dx_cur.unsqueeze(-1)))
+                ).squeeze(-1)
+                + wv_cur
+            )
+            dlam_term = unwrap(bk.bmm(wrap(sf["w_inv"]), wrap(rhs_lt.unsqueeze(-1)))).squeeze(-1)
+
+        node_steps, edge_dlams, dlam_init = self._riccati_forward_rollout(
+            a_list,
+            b_list,
+            d_list,
+            jdst_inv_list,
+            sf["k_mat_list"],
+            sf["klam_list"],
+            kv_list,
+            p_list,
+            pv_list,
+            s_list,
+            dx_cur,
+            dlam_term,
+            has_init,
+            horizon,
+            wrap,
+        )
+        return node_steps, edge_dlams, dlam_init, dlam_term
+
 
 class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     """Multiplier-sensitivity odd/even Block Cyclic Reduction on node/edge blocks ONLY.
@@ -1300,6 +1682,380 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         edge_dlams = [lam_all[:, offset + t] for t in range(horizon)]
         dlam_term = lam_all[:, offset + horizon] if has_term else None
         return node_steps, edge_dlams, dlam_init, dlam_term
+
+    def factor_and_solve_blocks(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        """Factor BCE once (stage H_s^{-1}, Q_T^{-1}, and O(log T) BCR factors) for reuse."""
+        is_homog, nx, nu = self._is_homogeneous_chain(nodes, edges)
+        if not is_homog:
+            sol = self.solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+            )
+            return sol, ("fallback", primal_reg, dual_reg)
+        _ = stream
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        horizon = len(edges)
+        wrap: Any = type(nodes[0].Q) if hasattr(nodes[0].Q, "unwrap") else (lambda t: t)
+        q0 = unwrap(nodes[0].Q)
+        batch = int(q0.shape[0])
+        dev = q0.device
+        bt = batch * horizon
+        ny = nx + nu
+        has_init = nodes[0].has_init_anchor
+        has_term = nodes[horizon].has_term_anchor
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+        eye_u = unwrap(bk.eye(nu, dtype="float64", device=dev)).unsqueeze(0)
+        eye_ny = unwrap(bk.eye(ny, dtype="float64", device=dev)).unsqueeze(0)
+        eye_x_b = eye_x.expand(batch, nx, nx)
+
+        q_mat = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.Q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        r_mat = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.R).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        m_mat = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.M).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        q_vec = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        r_vec = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.r).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        jsrc = unwrap(bk.cat(tuple(wrap(unwrap(e.J_src).unsqueeze(1)) for e in edges), dim=1))
+        ju = unwrap(bk.cat(tuple(wrap(unwrap(e.J_u).unsqueeze(1)) for e in edges), dim=1))
+        jdst = unwrap(bk.cat(tuple(wrap(unwrap(e.J_dst).unsqueeze(1)) for e in edges), dim=1))
+        res_e = unwrap(bk.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1))
+
+        qs = q_mat.reshape(bt, nx, nx) + primal_reg * eye_x
+        rs = r_mat.reshape(bt, nu, nu) + primal_reg * eye_u
+        ms = m_mat.reshape(bt, nx, nu)
+        top_s = unwrap(bk.cat((wrap(qs), wrap(ms)), dim=-1))
+        bot_s = unwrap(bk.cat((wrap(ms.transpose(-1, -2)), wrap(rs)), dim=-1))
+        h_s = unwrap(bk.cat((wrap(top_s), wrap(bot_s)), dim=-2))
+        g_s = unwrap(bk.cat((wrap(q_vec.reshape(bt, nx)), wrap(r_vec.reshape(bt, nu))), dim=-1))
+        e_out_s = unwrap(
+            bk.cat((wrap(jsrc.reshape(bt, nx, nx)), wrap(ju.reshape(bt, nx, nu))), dim=-1)
+        )
+        e_in_x = q0.new_zeros((batch, horizon, nx, nx))
+        if has_init:
+            e_in_x[:, 0] = eye_x_b
+        if horizon > 1:
+            e_in_x[:, 1:] = jdst[:, : horizon - 1]
+        z_in_u = q0.new_zeros((bt, nx, nu))
+        e_in_s = unwrap(bk.cat((wrap(e_in_x.reshape(bt, nx, nx)), wrap(z_in_u)), dim=-1))
+
+        # 1 single factorization: solve H_s^{-1} [g_s, E_in^T, E_out^T, I_ny]
+        rhs_s = unwrap(
+            bk.cat(
+                (
+                    wrap(g_s.unsqueeze(-1)),
+                    wrap(e_in_s.transpose(-1, -2)),
+                    wrap(e_out_s.transpose(-1, -2)),
+                    wrap(eye_ny.expand(bt, ny, ny)),
+                ),
+                dim=-1,
+            )
+        )
+        sol_s = SymmetricLdltSolver.solve(h_s, rhs_s)
+        hinv_g_s = sol_s[:, :, 0]
+        hinv_in_s = sol_s[:, :, 1 : 1 + nx]
+        hinv_out_s = sol_s[:, :, 1 + nx : 1 + 2 * nx]
+        h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
+
+        q_term = unwrap(nodes[horizon].Q) + primal_reg * eye_x
+        g_term = unwrap(nodes[horizon].q)
+        e_in_term = jdst[:, horizon - 1]
+        rhs_t_parts: list[Any] = [
+            wrap(g_term.unsqueeze(-1)),
+            wrap(e_in_term.transpose(-1, -2)),
+            wrap(eye_x_b),
+        ]
+        if has_term:
+            rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
+        sol_term = self._solve_ldlt_with_precision(
+            q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)), wrap, skip_ir=False
+        )
+        hinv_g_term = sol_term[:, :, 0]
+        hinv_in_term = sol_term[:, :, 1 : 1 + nx]
+        q_term_inv = sol_term[:, :, 1 + nx : 1 + 2 * nx]
+        hinv_out_term = sol_term[:, :, 1 + 2 * nx : 1 + 3 * nx] if has_term else None
+
+        d_out_s = unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_out_s))).reshape(batch, horizon, nx, nx)
+        r_out_s = (
+            unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        l_src_s = unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_in_s))).reshape(batch, horizon, nx, nx)
+        d_in_s = unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_in_s))).reshape(batch, horizon, nx, nx)
+        r_in_s = (
+            unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        u_dst_s = unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_out_s))).reshape(batch, horizon, nx, nx)
+
+        offset = 1 if has_init else 0
+        m_blocks = offset + horizon + (1 if has_term else 0)
+        d_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        l_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        u_all = q0.new_zeros((batch, m_blocks, nx, nx))
+        rhs_all = q0.new_zeros((batch, m_blocks, nx))
+        if dual_reg != 0.0:
+            d_all = d_all + (dual_reg * eye_x).unsqueeze(1)
+        d_all[:, offset : offset + horizon] = d_all[:, offset : offset + horizon] + d_out_s
+        rhs_all[:, offset : offset + horizon] = res_e - r_out_s
+        if horizon > 1:
+            d_all[:, offset : offset + horizon - 1] = (
+                d_all[:, offset : offset + horizon - 1] + d_in_s[:, 1:]
+            )
+            rhs_all[:, offset : offset + horizon - 1] = (
+                rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
+            )
+            u_all[:, offset : offset + horizon - 1] = u_dst_s[:, 1:]
+            l_all[:, offset + 1 : offset + horizon] = l_src_s[:, 1:]
+        if has_init:
+            d_all[:, 0] = d_all[:, 0] + d_in_s[:, 0]
+            rhs_all[:, 0] = unwrap(nodes[0].r_init) - r_in_s[:, 0]
+            u_all[:, 0] = u_dst_s[:, 0]
+            l_all[:, 1] = l_src_s[:, 0]
+
+        last_e = offset + horizon - 1
+        d_all[:, last_e] = d_all[:, last_e] + unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
+        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
+            bk.bmm(wrap(e_in_term), wrap(hinv_g_term.unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            u_all[:, last_e] = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_out_term)))
+            t_idx = offset + horizon
+            d_all[:, t_idx] = d_all[:, t_idx] + hinv_out_term
+            rhs_all[:, t_idx] = unwrap(nodes[horizon].r_term) - hinv_g_term
+            l_all[:, t_idx] = hinv_in_term
+
+        self._last_plan = self._build_bcr_plan(m_blocks)
+        if self._precision_mode == "mixed_fp32_ir":
+            lam_f32, bcr_factors = self._factor_solve_batched(
+                d_all.float(), l_all.float(), u_all.float(), rhs_all.float(), wrap
+            )
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
+                lam_all = lam_all + dx32.to(d_all.dtype)
+            bcr_kind = "f32_ir"
+        else:
+            lam_all, bcr_factors = self._factor_solve_batched(d_all, l_all, u_all, rhs_all, wrap)
+            bcr_kind = "exact"
+
+        node_steps, edge_dlams, dlam_init, dlam_term = self._recover_vec_from_lam(
+            hinv_g_s,
+            hinv_in_s,
+            hinv_out_s,
+            hinv_g_term,
+            hinv_in_term,
+            hinv_out_term,
+            lam_all,
+            batch,
+            horizon,
+            nx,
+            nu,
+            offset,
+            last_e,
+            has_init,
+            has_term,
+            wrap,
+        )
+        saved = {
+            "kind": "bce_vec",
+            "bcr_kind": bcr_kind,
+            "nx": nx,
+            "nu": nu,
+            "horizon": horizon,
+            "batch": batch,
+            "has_init": has_init,
+            "has_term": has_term,
+            "offset": offset,
+            "m_blocks": m_blocks,
+            "last_e": last_e,
+            "h_s_inv": h_s_inv,
+            "q_term_inv": q_term_inv,
+            "e_in_s": e_in_s,
+            "e_out_s": e_out_s,
+            "e_in_term": e_in_term,
+            "hinv_in_s": hinv_in_s,
+            "hinv_out_s": hinv_out_s,
+            "hinv_in_term": hinv_in_term,
+            "hinv_out_term": hinv_out_term,
+            "d_all": d_all,
+            "l_all": l_all,
+            "u_all": u_all,
+            "bcr_factors": bcr_factors,
+            "wrap": wrap,
+        }
+        return (node_steps, edge_dlams, dlam_init, dlam_term), saved
+
+    def _recover_vec_from_lam(
+        self,
+        hinv_g_s: Any,
+        hinv_in_s: Any,
+        hinv_out_s: Any,
+        hinv_g_term: Any,
+        hinv_in_term: Any,
+        hinv_out_term: Any,
+        lam_all: Any,
+        batch: int,
+        horizon: int,
+        nx: int,
+        nu: int,
+        offset: int,
+        last_e: int,
+        has_init: bool,
+        has_term: bool,
+        wrap: Any,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        bt = batch * horizon
+        ny = nx + nu
+        lam_in_s = hinv_g_s.new_zeros((batch, horizon, nx))
+        if has_init:
+            lam_in_s[:, 0] = lam_all[:, 0]
+        if horizon > 1:
+            lam_in_s[:, 1:] = lam_all[:, offset : offset + horizon - 1]
+        lam_out_s = lam_all[:, offset : offset + horizon]
+        dy_s = (
+            -hinv_g_s
+            - unwrap(bk.bmm(wrap(hinv_in_s), wrap(lam_in_s.reshape(bt, nx, 1)))).squeeze(-1)
+            - unwrap(bk.bmm(wrap(hinv_out_s), wrap(lam_out_s.reshape(bt, nx, 1)))).squeeze(-1)
+        ).reshape(batch, horizon, ny)
+        dy_term = -hinv_g_term - unwrap(
+            bk.bmm(wrap(hinv_in_term), wrap(lam_all[:, last_e].unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            dy_term = dy_term - unwrap(
+                bk.bmm(wrap(hinv_out_term), wrap(lam_all[:, offset + horizon].unsqueeze(-1)))
+            ).squeeze(-1)
+        node_steps: list[tuple[Any, Any]] = [
+            (dy_s[:, t, :nx], dy_s[:, t, nx:ny]) for t in range(horizon)
+        ]
+        node_steps.append((dy_term, None))
+        dlam_init = lam_all[:, 0] if has_init else None
+        edge_dlams = [lam_all[:, offset + t] for t in range(horizon)]
+        dlam_term = lam_all[:, offset + horizon] if has_term else None
+        return node_steps, edge_dlams, dlam_init, dlam_term
+
+    def solve_blocks_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """RHS-only BCE solve reusing saved ``H_s^{-1}``, ``Q_T^{-1}``, and BCR factors."""
+        if isinstance(saved_factors, tuple) and saved_factors[0] == "fallback":
+            _, primal_reg, dual_reg = saved_factors
+            return self.solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+            )
+        _ = stream
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        assert isinstance(saved_factors, dict)
+        sf: dict[str, Any] = saved_factors
+        wrap = sf["wrap"]
+        nx = sf["nx"]
+        nu = sf["nu"]
+        horizon = sf["horizon"]
+        batch = sf["batch"]
+        bt = batch * horizon
+        has_init = sf["has_init"]
+        has_term = sf["has_term"]
+        offset = sf["offset"]
+        m_blocks = sf["m_blocks"]
+        last_e = sf["last_e"]
+
+        q_vec = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.q).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        r_vec = unwrap(
+            bk.cat(tuple(wrap(unwrap(n.r).unsqueeze(1)) for n in nodes[:horizon]), dim=1)
+        )
+        res_e = unwrap(bk.cat(tuple(wrap(unwrap(e.res).unsqueeze(1)) for e in edges), dim=1))
+        g_s = unwrap(bk.cat((wrap(q_vec.reshape(bt, nx)), wrap(r_vec.reshape(bt, nu))), dim=-1))
+        g_term = unwrap(nodes[horizon].q)
+
+        hinv_g_s = unwrap(bk.bmm(wrap(sf["h_s_inv"]), wrap(g_s.unsqueeze(-1)))).squeeze(-1)
+        hinv_g_term = unwrap(bk.bmm(wrap(sf["q_term_inv"]), wrap(g_term.unsqueeze(-1)))).squeeze(-1)
+        r_out_s = (
+            unwrap(bk.bmm(wrap(sf["e_out_s"]), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        r_in_s = (
+            unwrap(bk.bmm(wrap(sf["e_in_s"]), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+
+        rhs_all = res_e.new_zeros((batch, m_blocks, nx))
+        rhs_all[:, offset : offset + horizon] = res_e - r_out_s
+        if horizon > 1:
+            rhs_all[:, offset : offset + horizon - 1] = (
+                rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
+            )
+        if has_init:
+            rhs_all[:, 0] = unwrap(nodes[0].r_init) - r_in_s[:, 0]
+        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
+            bk.bmm(wrap(sf["e_in_term"]), wrap(hinv_g_term.unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            rhs_all[:, offset + horizon] = unwrap(nodes[horizon].r_term) - hinv_g_term
+
+        bcr_factors = sf["bcr_factors"]
+        if sf["bcr_kind"] == "f32_ir":
+            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all.float(), wrap).to(
+                rhs_all.dtype
+            )
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
+                )
+                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
+                lam_all = lam_all + dx32.to(rhs_all.dtype)
+        else:
+            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all, wrap)
+
+        return self._recover_vec_from_lam(
+            hinv_g_s,
+            sf["hinv_in_s"],
+            sf["hinv_out_s"],
+            hinv_g_term,
+            sf["hinv_in_term"],
+            sf["hinv_out_term"],
+            lam_all,
+            batch,
+            horizon,
+            nx,
+            nu,
+            offset,
+            last_e,
+            has_init,
+            has_term,
+            wrap,
+        )
 
     def _is_same_state_dim(self, nodes: list[NodeBlock]) -> tuple[bool, int]:
         nx = int(_BpOps.unwrap(nodes[0].Q).shape[1])
@@ -2621,6 +3377,47 @@ class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
             )
         self._last_plan = SparseBlockScheduler.schedule_dag(f"hybrid3_p{p_eff}", tasks)
         return node_steps, edge_dlams, dlam_init, dlam_term
+
+    def factor_and_solve_blocks(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        """Factor once and reuse via :meth:`solve_blocks_with_factors`."""
+        horizon = len(edges)
+        p_eff = min(self._num_chunks, max(1, horizon))
+        if p_eff == 1:
+            sol, saved = self._riccati.factor_and_solve_blocks(
+                nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+            )
+            self._last_plan = self._riccati.last_plan
+            self._last_stage_levels = (horizon, 0, horizon)
+            return sol, ("riccati", saved)
+        sol_b, saved_b = self._bce.factor_and_solve_blocks(
+            nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+        )
+        self._last_plan = self._bce.last_plan
+        b_lvls = self._bce.last_plan.num_levels if self._bce.last_plan is not None else 0
+        self._last_stage_levels = (1, b_lvls, 1)
+        return sol_b, ("bce", saved_b)
+
+    def solve_blocks_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """RHS-only solve reusing saved factors (ZERO refactorization)."""
+        kind, inner = saved_factors
+        if kind == "riccati":
+            return self._riccati.solve_blocks_with_factors(inner, nodes, edges, stream=stream)
+        return self._bce.solve_blocks_with_factors(inner, nodes, edges, stream=stream)
 
 
 class BackwardPassFactory(ContractBase):

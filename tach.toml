@@ -6,11 +6,13 @@ forbid_circular_dependencies = true
 path = "moto_cutedsl"
 depends_on = [
     "moto_cutedsl.backward_pass",
+    "moto_cutedsl.constraint_handling",
+    "moto_cutedsl.globalization",
     "moto_cutedsl.model",
     "moto_cutedsl.optimizers.fused",
     "moto_cutedsl.optimizers.results",
+    "moto_cutedsl.rollout",
     "moto_cutedsl.solver",
-    "moto_cutedsl.workspace",
 ]
 
 [[modules]]

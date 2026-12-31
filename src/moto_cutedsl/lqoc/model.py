@@ -1133,7 +1133,7 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         if mehrotra:
             rc_aff = [n.s * n.z for n in nodes]
             cond_aff = self._condense_nodes(nodes, stat_list, rc_aff)
-            ns_aff, _, _, _ = self._backward_pass.solve_blocks(
+            (ns_aff, _, _, _), saved_factors = self._backward_pass.factor_and_solve_blocks(
                 cond_aff, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=cu_stream
             )
             ds_aff_l, dz_aff_l = self._recover_ineq_steps(nodes, ns_aff, rc_aff)
@@ -1149,16 +1149,21 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
                 n.s * n.z + ds_i * dz_i - mu_corr.unsqueeze(-1)
                 for n, ds_i, dz_i in zip(nodes[:-1], ds_aff_l, dz_aff_l, strict=True)
             ] + [nodes[-1].s * nodes[-1].z]
+            condensed = self._condense_nodes(nodes, stat_list, r_c_list)
+            node_steps, edge_dlams, dlam_init, dlam_term = (
+                self._backward_pass.solve_blocks_with_factors(
+                    saved_factors, condensed, edges, stream=cu_stream
+                )
+            )
         else:
             r_c_list = [
                 (n.s * n.z - mu.unsqueeze(-1)) if int(n.s.shape[1]) > 0 else n.s * n.z
                 for n in nodes
             ]
-
-        condensed = self._condense_nodes(nodes, stat_list, r_c_list)
-        node_steps, edge_dlams, dlam_init, dlam_term = self._backward_pass.solve_blocks(
-            condensed, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=cu_stream
-        )
+            condensed = self._condense_nodes(nodes, stat_list, r_c_list)
+            node_steps, edge_dlams, dlam_init, dlam_term = self._backward_pass.solve_blocks(
+                condensed, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=cu_stream
+            )
         ds_list, dz_list = self._recover_ineq_steps(nodes, node_steps, r_c_list)
         return self._pack_step(
             nodes, node_steps, edge_dlams, dlam_init, dlam_term, ds_list, dz_list, s, z
@@ -1397,7 +1402,7 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
         if mehrotra:
             rc_aff = [n.s * n.z for n in nodes]
             cond_aff = self._condense_nodes(nodes, stat_list, rc_aff)
-            ns_aff, _, _, _ = eq_handler.solve_step(
+            (ns_aff, _, _, _), saved_eq = eq_handler.factor_and_solve_step(
                 self._backend,
                 cond_aff,
                 edges,
@@ -1418,21 +1423,24 @@ class SubBlockSolver(_BaseFormulationLqocSolver, ContractBase):
                 n.s * n.z + ds_i * dz_i - mu_corr.unsqueeze(-1)
                 for n, ds_i, dz_i in zip(nodes[:-1], ds_aff_l, dz_aff_l, strict=True)
             ] + [nodes[-1].s * nodes[-1].z]
+            condensed = self._condense_nodes(nodes, stat_list, r_c_list)
+            node_steps, edge_dlams, dlam_init, dlam_term = eq_handler.solve_step_with_factors(
+                saved_eq, condensed, edges
+            )
         else:
             r_c_list = [
                 (n.s * n.z - mu.unsqueeze(-1)) if int(n.s.shape[1]) > 0 else n.s * n.z
                 for n in nodes
             ]
-
-        condensed = self._condense_nodes(nodes, stat_list, r_c_list)
-        node_steps, edge_dlams, dlam_init, dlam_term = eq_handler.solve_step(
-            self._backend,
-            condensed,
-            edges,
-            primal_reg=primal_reg,
-            dual_reg=dual_reg,
-            backward_pass=bp,
-        )
+            condensed = self._condense_nodes(nodes, stat_list, r_c_list)
+            node_steps, edge_dlams, dlam_init, dlam_term = eq_handler.solve_step(
+                self._backend,
+                condensed,
+                edges,
+                primal_reg=primal_reg,
+                dual_reg=dual_reg,
+                backward_pass=bp,
+            )
         ds_list, dz_list = self._recover_ineq_steps(nodes, node_steps, r_c_list)
         return self._pack_step(
             nodes, node_steps, edge_dlams, dlam_init, dlam_term, ds_list, dz_list, s, z

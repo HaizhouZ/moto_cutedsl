@@ -992,6 +992,39 @@ class BackwardPassBlockElimination(ContractBase):
         (``du_T`` is ``None`` for the terminal node).
         """
 
+    def factor_and_solve_blocks(
+        self,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[tuple[list[tuple[Any, Any]], list[Any], Any, Any], Any]:
+        """Factor once and solve; returns ``(solution_tuple, saved_factors)``.
+
+        Call :meth:`solve_blocks_with_factors` on subsequent RHS-only solves
+        (e.g., Mehrotra corrector or iterative refinement) with zero refactorization.
+        """
+        sol = self.solve_blocks(
+            nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+        )
+        return sol, (nodes, edges, primal_reg, dual_reg)
+
+    def solve_blocks_with_factors(
+        self,
+        saved_factors: Any,
+        nodes: list[NodeBlock],
+        edges: list[EdgeBlock],
+        *,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]:
+        """Solve a new RHS using factors saved by :meth:`factor_and_solve_blocks`."""
+        _, _, primal_reg, dual_reg = saved_factors
+        return self.solve_blocks(
+            nodes, edges, primal_reg=primal_reg, dual_reg=dual_reg, stream=stream
+        )
+
 
 class LQOCSubBlockSolver(ContractBase):
     """Sub-block Linear-Quadratic Optimal Control solver layer."""

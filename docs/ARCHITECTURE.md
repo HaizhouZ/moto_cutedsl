@@ -55,6 +55,7 @@ flowchart TD
 - **Zero** global dense KKT assembly (strictly per-node **`NodeBlock`** and per-edge **`EdgeBlock`**).
 - **Strict unidirectional layering**: `spec/model` → `backward_pass, rollout` → `constraint_handling` (`BarrierUpdate`, `FractionToBoundary`, `ConstraintHandlingSpec`) → `lqoc` (`SubBlockSolver`, `CompositeSubBlockSolver`) → `globalization` → `solver` (`LqOptimizer`).
 - **Single polymorphic dispatch**: `SubBlockSolver` dispatches via `EqualityHandling.solve_step(...)` with **zero `.kind() ==` branches** in `src/moto_cutedsl/`. `NullSpaceProjection.solve_step(...)` always executes `solve_reduced_nullspace(...)`; `PmmEquality` and `PmmInequality` expose Aligator-gated `param_update: PmmParamUpdate`.
+- **Unified IR + Mehrotra RHS-only factor reuse**: `BackwardPassBlockElimination` and `EqualityHandling` expose `factor_and_solve_blocks` / `solve_blocks_with_factors` (`factor_and_solve_step` / `solve_step_with_factors`) so Mehrotra predictor-corrector (`src/moto_cutedsl/lqoc/model.py`) reuses saved `H_s^{-1}`, `Q_T^{-1}`, `Q_uu^{-1}`, `J_dst^{-1}`, and `O(log T)` BCR factors with **0 refactorizations** (`1.87×` faster on RTX 4090 `CudaGraphRunner`, `SYNCS=0`).
 - **Symmetric `ParamUpdate` hierarchy (`moto_cutedsl.constraint_handling`)**:
   - `BarrierUpdate(ParamUpdate)` — IPM adaptive barrier `mu` shrink & Mehrotra centering
   - `ProximalParamUpdate(ParamUpdate)` — simple floor-clamped proximal update
@@ -214,11 +215,13 @@ graph TD
 ```mermaid
 graph TD
     moto_cutedsl["moto_cutedsl"] --> moto_cutedsl_backward_pass["moto_cutedsl.backward_pass"]
+    moto_cutedsl --> moto_cutedsl_constraint_handling["moto_cutedsl.constraint_handling"]
+    moto_cutedsl --> moto_cutedsl_globalization["moto_cutedsl.globalization"]
     moto_cutedsl --> moto_cutedsl_model["moto_cutedsl.model"]
     moto_cutedsl --> moto_cutedsl_optimizers_fused["moto_cutedsl.optimizers.fused"]
     moto_cutedsl --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl --> moto_cutedsl_rollout["moto_cutedsl.rollout"]
     moto_cutedsl --> moto_cutedsl_solver["moto_cutedsl.solver"]
-    moto_cutedsl --> moto_cutedsl_workspace["moto_cutedsl.workspace"]
     moto_cutedsl_model --> moto_cutedsl_spec["moto_cutedsl.spec"]
     moto_cutedsl_optimizers["moto_cutedsl.optimizers"] --> moto_cutedsl_optimizers_results
     moto_cutedsl_optimizers_fused --> moto_cutedsl_model

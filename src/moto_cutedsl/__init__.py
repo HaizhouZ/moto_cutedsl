@@ -6,60 +6,43 @@ from moto_cutedsl.backward_pass import (
     StackedBucketInput,
     StackedChainInput,
 )
+from moto_cutedsl.constraint_handling import (
+    ConstraintHandlingSpec,
+)
+from moto_cutedsl.globalization import (
+    FilterLineSearchGlobalization,
+    MeritBacktrackGlobalization,
+    TrustRegionGlobalization,
+)
 from moto_cutedsl.model import (
-    BackwardPassBlockElimination as BackwardPassBlockElimination,
-    BlockLinalgBackend as BlockLinalgBackend,
-    BlockTask as BlockTask,
-    BoundaryFunc as BoundaryFunc,
     ConstraintExpr,
-    ConstraintFunc as ConstraintFunc,
-    CostFunc as CostFunc,
-    DynamicsFunc as DynamicsFunc,
-    EdgeBlock as EdgeBlock,
     EdgeEqualityFunc,
-    ExecutionPlan as ExecutionPlan,
-    ExplicitDynamics as ExplicitDynamics,
-    FirstOrderFunctions as FirstOrderFunctions,
-    Globalization as Globalization,
-    ImplicitDynamics as ImplicitDynamics,
-    ImplicitDynamicsFunc as ImplicitDynamicsFunc,
-    IterativeRefinement as IterativeRefinement,
-    IterativeRefinementStats as IterativeRefinementStats,
-    LqocEval as LqocEval,
-    LQOCSolver as LQOCSolver,
-    LqocStep as LqocStep,
-    LQOCSubBlockSolver as LQOCSubBlockSolver,
-    NodeBlock as NodeBlock,
     OCPBuilder,
     OCPGraph,
     OCPGraphEdge,
-    Optimizer as Optimizer,
     ProblemEdge,
     ProblemFormulation,
     ProblemNode,
-    RolloutBackend as RolloutBackend,
-    ScheduledLevel as ScheduledLevel,
-    SecondOrderFunctions as SecondOrderFunctions,
-    SparseBlockScheduler as SparseBlockScheduler,
-    SparseLinearAlgebraBackend as SparseLinearAlgebraBackend,
     StateView,
     SymVar,
-    TerminalCostFunc as TerminalCostFunc,
     VariableSpec,
-    ZeroOrderFunctions as ZeroOrderFunctions,
 )
 from moto_cutedsl.optimizers.fused import (
     ExecutionDispatchPlan,
     HardwareSpec,
+    ScheduleAutotuner,
+    ScheduleDefaults,
+    ScheduleOptimizer,
 )
 from moto_cutedsl.optimizers.results import (
-    BatchItemResult as BatchItemResult,
-    ConvergenceMetrics as ConvergenceMetrics,
-    NodeLayoutEntry as NodeLayoutEntry,
-    NodeResult as NodeResult,
-    OCPGraphEdgeResult as OCPGraphEdgeResult,
-    OCPGraphResult as OCPGraphResult,
     OptimizationResult,
+)
+from moto_cutedsl.rollout import (
+    NonlinearClosedLoopRollout,
+    NonlinearOpenLoopRollout,
+    PlainLinearRollout,
+    ProjectedLinearRollout,
+    SimultaneousStepRollout,
 )
 from moto_cutedsl.solver import (
     CompiledFactorGraph,
@@ -72,22 +55,14 @@ from moto_cutedsl.solver import (
     FactorVar,
     FactorVarSeq,
     FactorVarSlice,
+    LqOptimizer,
     SolverConfig,
-)
-from moto_cutedsl.workspace import (
-    CaptureWorkspace as CaptureWorkspace,
-    OptimizationWorkspace as OptimizationWorkspace,
-    OptimizationWorkspaceSpec as OptimizationWorkspaceSpec,
-    SolverWorkspace as SolverWorkspace,
-    WorkspaceLifetime as WorkspaceLifetime,
-    WorldWorkspace as WorldWorkspace,
-    binding_change as binding_change,
-    require_lifetime as require_lifetime,
 )
 
 __all__ = [
     "CompiledFactorGraph",
     "ConstraintExpr",
+    "ConstraintHandlingSpec",
     "EdgeEqualityFunc",
     "ExecutionDispatchPlan",
     "FactorConstraint",
@@ -99,18 +74,35 @@ __all__ = [
     "FactorVar",
     "FactorVarSeq",
     "FactorVarSlice",
+    "FilterLineSearchGlobalization",
     "HardwareSpec",
+    "LqOptimizer",
+    "MeritBacktrackGlobalization",
+    "NonlinearClosedLoopRollout",
+    "NonlinearOpenLoopRollout",
     "OCPBuilder",
     "OCPGraph",
     "OCPGraphEdge",
     "OptimizationResult",
+    "PlainLinearRollout",
     "ProblemEdge",
     "ProblemFormulation",
     "ProblemNode",
+    "ProjectedLinearRollout",
+    "ScheduleAutotuner",
+    "ScheduleDefaults",
+    "ScheduleOptimizer",
+    "SimultaneousStepRollout",
     "SolverConfig",
     "StackedBucketInput",
     "StackedChainInput",
     "StateView",
     "SymVar",
+    "TrustRegionGlobalization",
     "VariableSpec",
 ]
+
+
+def __dir__() -> list[str]:
+    """Expose strictly the curated public API in ``dir(moto_cutedsl)`` (PEP 562)."""
+    return sorted(__all__)

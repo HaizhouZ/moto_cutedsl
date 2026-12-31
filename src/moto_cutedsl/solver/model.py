@@ -596,6 +596,18 @@ class LqOptimizer(Optimizer, ContractBase):
 
 _VALID_HESSIAN_MODES: frozenset[str] = frozenset({"gauss_newton", "exact"})
 _VALID_PRECISION_MODES: frozenset[str] = frozenset({"fp64", "fp32", "mixed_fp32_ir"})
+_VALID_GLOBALIZATIONS: frozenset[str] = frozenset(
+    {"merit_backtrack", "filter", "trust_region", "none"}
+)
+_VALID_ROLLOUTS: frozenset[str] = frozenset(
+    {
+        "plain_linear",
+        "projected_linear",
+        "nonlinear_open_loop",
+        "nonlinear_closed_loop",
+        "simultaneous",
+    }
+)
 _SX_CACHE: dict[tuple[int, str, int], Any] = {}
 _CASADI_TYPES_CACHE: dict[str, Any] = {}
 
@@ -902,7 +914,7 @@ class _CasadiHelper(ContractBase):
 
 @dataclass(frozen=True)
 class SolverConfig(ContractBase):
-    """User-facing solver tolerances, regularization, and default Hessian mode."""
+    """User-facing solver tolerances, regularization, Hessian mode, and strategy presets."""
 
     default_hessian: str = "gauss_newton"
     tol: float = 1e-5
@@ -913,6 +925,9 @@ class SolverConfig(ContractBase):
     dual_reg: float = 0.0
     ir_iters: int = 1
     precision_mode: str = "mixed_fp32_ir"
+    constraint_handling: ConstraintHandlingSpec | None = None
+    globalization: str = "merit_backtrack"
+    rollout: str = "nonlinear_closed_loop"
 
     def __post_init__(self) -> None:
         if self.default_hessian not in _VALID_HESSIAN_MODES:
@@ -924,6 +939,15 @@ class SolverConfig(ContractBase):
             raise ValueError(
                 f"Invalid precision_mode={self.precision_mode!r}; "
                 f"expected one of {sorted(_VALID_PRECISION_MODES)}."
+            )
+        if self.globalization not in _VALID_GLOBALIZATIONS:
+            raise ValueError(
+                f"Invalid globalization={self.globalization!r}; "
+                f"expected one of {sorted(_VALID_GLOBALIZATIONS)}."
+            )
+        if self.rollout not in _VALID_ROLLOUTS:
+            raise ValueError(
+                f"Invalid rollout={self.rollout!r}; expected one of {sorted(_VALID_ROLLOUTS)}."
             )
         if self.tol <= 0.0 or self.eq_tol <= 0.0 or self.stat_tol <= 0.0:
             raise ValueError("SolverConfig tolerances (tol, eq_tol, stat_tol) must be positive.")

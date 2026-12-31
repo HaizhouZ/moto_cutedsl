@@ -14,24 +14,28 @@ from kCuteDSL.traits import ConceptError
 from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 
 from moto_cutedsl import (
-    CaptureWorkspace,
-    ExplicitDynamics,
-    FirstOrderFunctions,
-    ImplicitDynamics,
-    OptimizationWorkspace,
-    OptimizationWorkspaceSpec,
-    Optimizer,
     ProblemEdge,
     ProblemFormulation,
     ProblemNode,
+    VariableSpec,
+)
+from moto_cutedsl.model import (
+    ExplicitDynamics,
+    FirstOrderFunctions,
+    ImplicitDynamics,
+    Optimizer,
     RolloutBackend,
     SecondOrderFunctions,
-    SolverWorkspace,
     SparseLinearAlgebraBackend,
-    VariableSpec,
+    ZeroOrderFunctions,
+)
+from moto_cutedsl.workspace import (
+    CaptureWorkspace,
+    OptimizationWorkspace,
+    OptimizationWorkspaceSpec,
+    SolverWorkspace,
     WorkspaceLifetime,
     WorldWorkspace,
-    ZeroOrderFunctions,
     binding_change,
     require_lifetime,
 )
@@ -417,3 +421,52 @@ def test_tach_enforces_exact_module_boundaries(tmp_path: Path) -> None:
         check=False,
     )
     assert bad_linalg.returncode != 0
+
+
+def test_top_level_public_surface_and_solver_config() -> None:
+    """Ensure ``moto_cutedsl`` exposes strictly ``__all__`` and hides internal symbols."""
+    import moto_cutedsl
+
+    assert dir(moto_cutedsl) == sorted(moto_cutedsl.__all__)
+
+    for pub in (
+        "SolverConfig",
+        "ConstraintHandlingSpec",
+        "MeritBacktrackGlobalization",
+        "FilterLineSearchGlobalization",
+        "TrustRegionGlobalization",
+        "PlainLinearRollout",
+        "ProjectedLinearRollout",
+        "NonlinearOpenLoopRollout",
+        "NonlinearClosedLoopRollout",
+        "SimultaneousStepRollout",
+        "HardwareSpec",
+        "ExecutionDispatchPlan",
+        "ScheduleDefaults",
+        "ScheduleOptimizer",
+        "ScheduleAutotuner",
+        "LqOptimizer",
+    ):
+        assert hasattr(moto_cutedsl, pub)
+
+    for hidden in (
+        "BackwardPassBlockElimination",
+        "CaptureWorkspace",
+        "SparseBlockScheduler",
+        "BlockLinalgBackend",
+        "ZeroOrderFunctions",
+        "Optimizer",
+    ):
+        assert not hasattr(moto_cutedsl, hidden)
+
+    cfg = moto_cutedsl.SolverConfig(
+        constraint_handling=moto_cutedsl.ConstraintHandlingSpec.pmm(),
+        globalization="filter",
+        rollout="projected_linear",
+    )
+    assert cfg.globalization == "filter"
+    assert cfg.rollout == "projected_linear"
+    with pytest.raises(ValueError, match="globalization"):
+        moto_cutedsl.SolverConfig(globalization="bad")
+    with pytest.raises(ValueError, match="rollout"):
+        moto_cutedsl.SolverConfig(rollout="bad")

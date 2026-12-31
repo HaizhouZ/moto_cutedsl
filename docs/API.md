@@ -1040,6 +1040,9 @@ Unified batched workspace aggregating private buffers across lifetimes.
 - `default_hessian: str = "gauss_newton"` (`"gauss_newton" | "exact"`)
 - `tol: float = 1e-5`, `eq_tol: float = 1e-5`, `stat_tol: float = 1e-6`, `max_iters: int = 20`
 - `primal_reg: float = 0.0`, `dual_reg: float = 0.0`, `ir_iters: int = 1`, `precision_mode: str = "mixed_fp32_ir"`
+- `constraint_handling: ConstraintHandlingSpec | None = None`
+- `globalization: str = "merit_backtrack"` (`"merit_backtrack" | "filter" | "trust_region" | "none"`)
+- `rollout: str = "nonlinear_closed_loop"` (`"plain_linear" | "projected_linear" | "nonlinear_open_loop" | "nonlinear_closed_loop" | "simultaneous"`)
 
 ### `class FactorSolution(ContractBase)`
 
