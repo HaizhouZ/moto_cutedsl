@@ -549,11 +549,13 @@ def _make_fused_ldlt_solver(device: torch.device) -> Any:
     from moto_cutedsl.optimizers.fused import FusedPipelineSpec, SymmetricLdltKernel
 
     ldlt_op = SymmetricLdltKernel(FusedPipelineSpec())
-    compiled_cache: dict[tuple[int, int, int], Any] = {}
+    compiled_cache: dict[tuple[str, int, int, int], Any] = {}
 
     def _run_fused_ldlt(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        if a.dtype != torch.float64 or b.dtype != torch.float64:
-            raise ValueError(f"SymmetricLdltKernel requires float64, got {a.dtype}/{b.dtype}")
+        if a.dtype not in (torch.float64, torch.float32) or b.dtype != a.dtype:
+            raise ValueError(
+                f"SymmetricLdltKernel requires matching float64/float32, got {a.dtype}/{b.dtype}"
+            )
         b_sz, n = int(a.shape[0]), int(a.shape[-1])
         if n > 64:
             raise ValueError(f"SymmetricLdltKernel requires n <= 64, got {n}")
@@ -567,11 +569,11 @@ def _make_fused_ldlt_solver(device: torch.device) -> Any:
         cu_stream = cuda_drv.CUstream(int(t_stream.cuda_stream))
         dl_a = from_dlpack(a_flat, assumed_align=16)
         dl_rhs = from_dlpack(rhs_flat, assumed_align=16)
-        key = (b_sz, n, num_rhs)
+        dt_tag = "f32" if a.dtype == torch.float32 else "f64"
+        key = (dt_tag, b_sz, n, num_rhs)
         if key not in compiled_cache:
-            compiled_cache[key] = cute.compile(
-                ldlt_op.launch, dl_a, dl_rhs, b_sz, n, num_rhs, cu_stream
-            )
+            fn = ldlt_op.launch_f32 if a.dtype == torch.float32 else ldlt_op.launch
+            compiled_cache[key] = cute.compile(fn, dl_a, dl_rhs, b_sz, n, num_rhs, cu_stream)
         compiled_cache[key](dl_a, dl_rhs, b_sz, n, num_rhs, cu_stream)
         return rhs_buf.squeeze(-1) if b_vec else rhs_buf
 
@@ -912,7 +914,7 @@ def test_go2_multiphase_contact_switching_plan_and_graph_replay_rtx4090() -> Non
         fused_ldlt = _make_fused_ldlt_solver(device)
         SymmetricLdltSolver.set_fused_solver(fused_ldlt)
         try:
-            bce = BlockCyclicElimination(TorchCudaBlockLinalgBackend())
+            bce = BlockCyclicElimination(TorchCudaBlockLinalgBackend(), precision_mode="fp64")
             # Warmup compile for all bucket sizes outside CUDA Graph capture
             ns_bce, dl_bce, _, _ = bce.solve_blocks(nodes_blk, edges_blk)
             bce_eq, bce_stat = _compute_het_kkt_residuals(nodes_blk, edges_blk, ns_bce, dl_bce)

@@ -263,10 +263,178 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     with **zero global dense KKT matrix**.
     """
 
-    def __init__(self, backend: BlockLinalgBackend) -> None:
+    VALID_PRECISION_MODES: frozenset[str] = frozenset({"mixed_fp32_ir", "fp64", "fp32"})
+    VALID_BCR_FUSION_MODES: frozenset[str] = frozenset({"fused_level", "batched_ops"})
+    _fused_level_elim: Any = None
+
+    @classmethod
+    def set_fused_level_elim(cls, fn: Any) -> None:
+        """Register fused FP32 ``BcrLevelElimKernel`` callable (or ``None`` to clear)."""
+        cls._fused_level_elim = fn
+
+    @classmethod
+    def has_fused_level_elim(cls) -> bool:
+        return cls._fused_level_elim is not None
+
+    def __init__(
+        self,
+        backend: BlockLinalgBackend,
+        *,
+        precision_mode: str = "mixed_fp32_ir",
+        ir_iters: int = 1,
+        bcr_fusion_mode: str = "fused_level",
+    ) -> None:
         super().__init__()
+        if precision_mode not in self.VALID_PRECISION_MODES:
+            raise ValueError(
+                f"Unknown precision_mode={precision_mode!r}; "
+                f"expected one of {sorted(self.VALID_PRECISION_MODES)}."
+            )
+        if bcr_fusion_mode not in self.VALID_BCR_FUSION_MODES:
+            raise ValueError(
+                f"Unknown bcr_fusion_mode={bcr_fusion_mode!r}; "
+                f"expected one of {sorted(self.VALID_BCR_FUSION_MODES)}."
+            )
+        if ir_iters < 0:
+            raise ValueError(f"ir_iters must be non-negative, got {ir_iters}")
         self._backend = backend
+        self._precision_mode = precision_mode
+        self._bcr_fusion_mode = bcr_fusion_mode
+        self._ir_iters = int(ir_iters)
         self._last_plan: ExecutionPlan | None = None
+        self._idx_cache: dict[tuple[object, ...], tuple[Any, ...]] = {}
+
+    @property
+    def bcr_fusion_mode(self) -> str:
+        return self._bcr_fusion_mode
+
+    @property
+    def precision_mode(self) -> str:
+        return self._precision_mode
+
+    @property
+    def ir_iters(self) -> int:
+        return self._ir_iters
+
+    def _get_bucket_indices(
+        self,
+        q0: Any,
+        idxs: list[int],
+        *,
+        offset: int,
+        has_init: bool,
+    ) -> tuple[Any, Any, Any, Any, Any, Any, bool]:
+        """Cache device ``int64`` index tensors for zero-copy vectorized scatter/gather."""
+        key = (str(q0.device), tuple(idxs), offset, has_init)
+        cached = self._idx_cache.get(key)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
+        out_list = [offset + t for t in idxs]
+        l_dst_list: list[int] = []
+        l_src_sel: list[int] = []
+        in_dst_list: list[int] = []
+        in_src_sel: list[int] = []
+        in_gather_list: list[int] = []
+        has_zero_no_init = False
+        for pos, t in enumerate(idxs):
+            if t == 0:
+                if has_init:
+                    in_dst_list.append(0)
+                    in_src_sel.append(pos)
+                    l_dst_list.append(1)
+                    l_src_sel.append(pos)
+                    in_gather_list.append(0)
+                else:
+                    in_gather_list.append(0)
+                    has_zero_no_init = True
+            else:
+                in_i = offset + t - 1
+                in_dst_list.append(in_i)
+                in_src_sel.append(pos)
+                l_dst_list.append(offset + t)
+                l_src_sel.append(pos)
+                in_gather_list.append(in_i)
+        out_t = q0.new_tensor(out_list).long()
+        l_dst_t = q0.new_tensor(l_dst_list).long() if l_dst_list else None
+        l_sel_t = q0.new_tensor(l_src_sel).long() if l_src_sel else None
+        in_dst_t = q0.new_tensor(in_dst_list).long() if in_dst_list else None
+        in_sel_t = q0.new_tensor(in_src_sel).long() if in_src_sel else None
+        in_gather_t = q0.new_tensor(in_gather_list).long()
+        res = (out_t, l_dst_t, l_sel_t, in_dst_t, in_sel_t, in_gather_t, has_zero_no_init)
+        self._idx_cache[key] = res
+        return res
+
+    def _solve_ldlt_with_precision(self, a_mat: Any, b_rhs: Any, wrap: Any) -> Any:
+        """Solve ``A X = B`` via ``SymmetricLdltSolver`` respecting ``self._precision_mode``."""
+        if self._precision_mode == "fp64":
+            return SymmetricLdltSolver.solve(a_mat, b_rhs)
+        float_fn = getattr(a_mat, "float", None)
+        to_fn = getattr(a_mat, "to", None)
+        if not callable(float_fn) or not callable(to_fn):
+            return SymmetricLdltSolver.solve(a_mat, b_rhs)
+        orig_dtype = a_mat.dtype
+        a32 = a_mat.float()
+        b32 = b_rhs.float()
+        if self._precision_mode == "fp32":
+            return SymmetricLdltSolver.solve(a32, b32).to(orig_dtype)
+        # mixed_fp32_ir: factor ONCE in FP32 with implicit inv_a, then pure-bmm FP64 IR
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        if self._ir_iters <= 0:
+            return SymmetricLdltSolver.solve(a32, b32).to(orig_dtype)
+        b_sz = int(a32.shape[0])
+        n_dim = int(a32.shape[1])
+        k_rhs = int(b32.shape[2])
+        if n_dim <= 64 and k_rhs >= n_dim:
+            eye_a = (
+                unwrap(bk.eye(n_dim, dtype="float32", device=a32.device))
+                .unsqueeze(0)
+                .expand(b_sz, n_dim, n_dim)
+            )
+            rhs_cat = unwrap(bk.cat((wrap(b32), wrap(eye_a)), dim=-1))
+            sol_cat = SymmetricLdltSolver.solve(a32, rhs_cat)
+            x = sol_cat[:, :, :k_rhs].to(orig_dtype)
+            inv_a32 = sol_cat[:, :, k_rhs : k_rhs + n_dim]
+            for _ in range(self._ir_iters):
+                res = b_rhs - unwrap(bk.bmm(wrap(a_mat), wrap(x)))
+                dx = unwrap(bk.bmm(wrap(inv_a32), wrap(res.float()))).to(orig_dtype)
+                x = x + dx
+            return x
+        x = SymmetricLdltSolver.solve(a32, b32).to(orig_dtype)
+        for _ in range(self._ir_iters):
+            res = b_rhs - unwrap(bk.bmm(wrap(a_mat), wrap(x)))
+            dx = SymmetricLdltSolver.solve(a32, res.float()).to(orig_dtype)
+            x = x + dx
+        return x
+
+    def _tridiag_matvec(self, D_t: Any, L_t: Any, U_t: Any, x_t: Any, wrap: Any) -> Any:
+        """Compute ``(L x_{i-1} + D x_i + U x_{i+1})`` batched across ``(B, n, nr)``."""
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        b_sz = int(D_t.shape[0])
+        n = int(D_t.shape[1])
+        nr = int(D_t.shape[2])
+        y = unwrap(
+            bk.bmm(
+                wrap(D_t.reshape(b_sz * n, nr, nr)),
+                wrap(x_t.reshape(b_sz * n, nr, 1)),
+            )
+        ).reshape(b_sz, n, nr)
+        if n > 1:
+            cnt = n - 1
+            y[:, 1:] = y[:, 1:] + unwrap(
+                bk.bmm(
+                    wrap(L_t[:, 1:].reshape(b_sz * cnt, nr, nr)),
+                    wrap(x_t[:, :-1].reshape(b_sz * cnt, nr, 1)),
+                )
+            ).reshape(b_sz, cnt, nr)
+            y[:, :-1] = y[:, :-1] + unwrap(
+                bk.bmm(
+                    wrap(U_t[:, :-1].reshape(b_sz * cnt, nr, nr)),
+                    wrap(x_t[:, 1:].reshape(b_sz * cnt, nr, 1)),
+                )
+            ).reshape(b_sz, cnt, nr)
+        return y
 
     @property
     def last_plan(self) -> ExecutionPlan | None:
@@ -316,11 +484,244 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         rhs_t: Any,
         wrap: Any,
     ) -> Any:
-        """Fully vectorized ``O(log n)`` BCR over contiguous ``(B, n, nr, nr)`` tensors.
+        """Fully vectorized ``O(log n)`` BCR with default ``mixed_fp32_ir`` precision.
 
-        Each elimination level issues only a constant number of batched GPU operations
-        (independent of ``n``), compressing ``T=256`` Graph nodes from ``~6,400`` to ``O(log T)``.
+        - ``"fp64"``: full FP64 odd/even BCR.
+        - ``"fp32"``: FP32 odd/even BCR.
+        - ``"mixed_fp32_ir"`` (default): factorize ``O(log n)`` BCR ONCE in FP32, then apply
+          fixed FP64 iterative refinement using pure ``bmm`` solves against saved FP32 factors
+          (zero re-factorization, CUDA-Graph-capturable, ``syncs == 0``).
         """
+        if self._precision_mode == "fp64" or not callable(getattr(D_t, "float", None)):
+            return self._reduce_batched_core(D_t, L_t, U_t, rhs_t, wrap)
+        orig_dtype = D_t.dtype
+        d32 = D_t.float()
+        l32 = L_t.float()
+        u32 = U_t.float()
+        if self._precision_mode == "fp32":
+            return self._reduce_batched_core(d32, l32, u32, rhs_t.float(), wrap).to(orig_dtype)
+        if str(orig_dtype).endswith("float32"):
+            return self._reduce_batched_core(d32, l32, u32, rhs_t.float(), wrap)
+        # Factor ONCE in FP32, saving per-level Schur inverses for zero-factorization IR!
+        x32, factors = self._factor_solve_batched(d32, l32, u32, rhs_t.float(), wrap)
+        x = x32.to(orig_dtype)
+        for _ in range(self._ir_iters):
+            res = rhs_t - self._tridiag_matvec(D_t, L_t, U_t, x, wrap)
+            dx32 = self._solve_with_factors_batched(factors, res.float(), wrap)
+            x = x + dx32.to(orig_dtype)
+        return x
+
+    def _factor_solve_batched(
+        self,
+        D_t: Any,
+        L_t: Any,
+        U_t: Any,
+        rhs_t: Any,
+        wrap: Any,
+    ) -> tuple[Any, list[Any]]:
+        """Factorize ``O(log n)`` BCR once in FP32 and solve initial RHS simultaneously."""
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        b_sz = int(D_t.shape[0])
+        n = int(D_t.shape[1])
+        nr = int(D_t.shape[2])
+        if n == 1:
+            eye_1 = (
+                unwrap(bk.eye(nr, dtype="float32", device=D_t.device))
+                .unsqueeze(0)
+                .expand(b_sz, nr, nr)
+            )
+            rhs_cat = unwrap(bk.cat((wrap(rhs_t[:, 0].unsqueeze(-1)), wrap(eye_1)), dim=-1))
+            sol = SymmetricLdltSolver.solve(D_t[:, 0], rhs_cat)
+            return sol[:, :, 0].unsqueeze(1), [("leaf", sol[:, :, 1 : 1 + nr])]
+
+        n_o = n // 2
+        n_e = (n + 1) // 2
+        D_o = D_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+        L_o = L_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+        U_o = U_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+        r_o = rhs_t[:, 1::2].reshape(b_sz * n_o, nr, 1)
+        fused_elim = BlockCyclicElimination._fused_level_elim
+        if (
+            self._bcr_fusion_mode == "fused_level"
+            and fused_elim is not None
+            and str(D_t.dtype).endswith("float32")
+        ):
+            ir_f, inv_d, il_f, iu_f = fused_elim(D_o, L_o, U_o, r_o.squeeze(-1))
+            inv_r = ir_f.reshape(b_sz, n_o, nr)
+            inv_l = il_f.reshape(b_sz, n_o, nr, nr)
+            inv_u = iu_f.reshape(b_sz, n_o, nr, nr)
+        else:
+            eye_o = (
+                unwrap(bk.eye(nr, dtype="float32", device=D_t.device))
+                .unsqueeze(0)
+                .expand(b_sz * n_o, nr, nr)
+            )
+            rhs_cat = unwrap(bk.cat((wrap(r_o), wrap(eye_o), wrap(L_o), wrap(U_o)), dim=-1))
+            sol_o = SymmetricLdltSolver.solve(D_o, rhs_cat)
+            inv_r = sol_o[:, :, 0].reshape(b_sz, n_o, nr)
+            inv_d = sol_o[:, :, 1 : 1 + nr]
+            inv_l = sol_o[:, :, 1 + nr : 1 + 2 * nr].reshape(b_sz, n_o, nr, nr)
+            inv_u = sol_o[:, :, 1 + 2 * nr : 1 + 3 * nr].reshape(b_sz, n_o, nr, nr)
+
+        D_new = D_t[:, 0::2].clone()
+        rhs_new = rhs_t[:, 0::2].clone()
+        L_new = D_new.new_zeros(D_new.shape)
+        U_new = D_new.new_zeros(D_new.shape)
+        L_e = L_t[:, 0::2]
+        U_e = U_t[:, 0::2]
+
+        n_left = min(n_e - 1, n_o)
+        if n_left > 0:
+            le_s = L_e[:, 1 : 1 + n_left].reshape(b_sz * n_left, nr, nr)
+            iu_s = inv_u[:, :n_left].reshape(b_sz * n_left, nr, nr)
+            il_s = inv_l[:, :n_left].reshape(b_sz * n_left, nr, nr)
+            ir_s = inv_r[:, :n_left].reshape(b_sz * n_left, nr, 1)
+            D_new[:, 1 : 1 + n_left] = D_new[:, 1 : 1 + n_left] - unwrap(
+                bk.bmm(wrap(le_s), wrap(iu_s))
+            ).reshape(b_sz, n_left, nr, nr)
+            rhs_new[:, 1 : 1 + n_left] = rhs_new[:, 1 : 1 + n_left] - unwrap(
+                bk.bmm(wrap(le_s), wrap(ir_s))
+            ).reshape(b_sz, n_left, nr)
+            L_new[:, 1 : 1 + n_left] = -unwrap(bk.bmm(wrap(le_s), wrap(il_s))).reshape(
+                b_sz, n_left, nr, nr
+            )
+        else:
+            le_s = None
+
+        n_right = n_o
+        if n_right > 0:
+            ue_s = U_e[:, :n_right].reshape(b_sz * n_right, nr, nr)
+            il_r = inv_l[:, :n_right].reshape(b_sz * n_right, nr, nr)
+            iu_r = inv_u[:, :n_right].reshape(b_sz * n_right, nr, nr)
+            ir_r = inv_r[:, :n_right].reshape(b_sz * n_right, nr, 1)
+            D_new[:, :n_right] = D_new[:, :n_right] - unwrap(
+                bk.bmm(wrap(ue_s), wrap(il_r))
+            ).reshape(b_sz, n_right, nr, nr)
+            rhs_new[:, :n_right] = rhs_new[:, :n_right] - unwrap(
+                bk.bmm(wrap(ue_s), wrap(ir_r))
+            ).reshape(b_sz, n_right, nr)
+            U_new[:, :n_right] = -unwrap(bk.bmm(wrap(ue_s), wrap(iu_r))).reshape(
+                b_sz, n_right, nr, nr
+            )
+        else:
+            ue_s = None
+
+        lam_even, child_factors = self._factor_solve_batched(D_new, L_new, U_new, rhs_new, wrap)
+
+        lam_odd = inv_r - unwrap(
+            bk.bmm(
+                wrap(inv_l.reshape(b_sz * n_o, nr, nr)),
+                wrap(lam_even[:, :n_o].reshape(b_sz * n_o, nr, 1)),
+            )
+        ).reshape(b_sz, n_o, nr)
+        n_u_back = min(n_o, n_e - 1)
+        if n_u_back > 0:
+            lam_odd[:, :n_u_back] = lam_odd[:, :n_u_back] - unwrap(
+                bk.bmm(
+                    wrap(inv_u[:, :n_u_back].reshape(b_sz * n_u_back, nr, nr)),
+                    wrap(lam_even[:, 1 : 1 + n_u_back].reshape(b_sz * n_u_back, nr, 1)),
+                )
+            ).reshape(b_sz, n_u_back, nr)
+
+        lam_full = rhs_t.new_zeros((b_sz, n, nr))
+        lam_full[:, 0::2] = lam_even
+        lam_full[:, 1::2] = lam_odd
+        level_rec = (
+            "node",
+            b_sz,
+            n,
+            nr,
+            n_o,
+            n_e,
+            n_left,
+            n_right,
+            n_u_back,
+            inv_d,
+            inv_l.reshape(b_sz * n_o, nr, nr),
+            inv_u.reshape(b_sz * n_o, nr, nr),
+            inv_u[:, :n_u_back].reshape(b_sz * n_u_back, nr, nr) if n_u_back > 0 else None,
+            le_s,
+            ue_s,
+        )
+        child_factors.append(level_rec)
+        return lam_full, child_factors
+
+    def _solve_with_factors_batched(
+        self,
+        factors: list[Any],
+        rhs_t: Any,
+        wrap: Any,
+    ) -> Any:
+        """Pure-``bmm`` IR correction solve reusing saved FP32 BCR Schur inverses."""
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        top = factors[-1]
+        if top[0] == "leaf":
+            inv_d0 = top[1]
+            return (
+                unwrap(bk.bmm(wrap(inv_d0), wrap(rhs_t[:, 0].unsqueeze(-1))))
+                .squeeze(-1)
+                .unsqueeze(1)
+            )
+        (
+            _,
+            b_sz,
+            n,
+            nr,
+            n_o,
+            _n_e,
+            n_left,
+            n_right,
+            n_u_back,
+            inv_d,
+            inv_l_flat,
+            _inv_u_flat,
+            inv_u_back_flat,
+            le_s,
+            ue_s,
+        ) = top
+        r_o = rhs_t[:, 1::2].reshape(b_sz * n_o, nr, 1)
+        inv_r = unwrap(bk.bmm(wrap(inv_d), wrap(r_o))).reshape(b_sz, n_o, nr)
+        rhs_new = rhs_t[:, 0::2].clone()
+        if n_left > 0 and le_s is not None:
+            ir_s = inv_r[:, :n_left].reshape(b_sz * n_left, nr, 1)
+            rhs_new[:, 1 : 1 + n_left] = rhs_new[:, 1 : 1 + n_left] - unwrap(
+                bk.bmm(wrap(le_s), wrap(ir_s))
+            ).reshape(b_sz, n_left, nr)
+        if n_right > 0 and ue_s is not None:
+            ir_r = inv_r[:, :n_right].reshape(b_sz * n_right, nr, 1)
+            rhs_new[:, :n_right] = rhs_new[:, :n_right] - unwrap(
+                bk.bmm(wrap(ue_s), wrap(ir_r))
+            ).reshape(b_sz, n_right, nr)
+        lam_even = self._solve_with_factors_batched(factors[:-1], rhs_new, wrap)
+        lam_odd = inv_r - unwrap(
+            bk.bmm(
+                wrap(inv_l_flat),
+                wrap(lam_even[:, :n_o].reshape(b_sz * n_o, nr, 1)),
+            )
+        ).reshape(b_sz, n_o, nr)
+        if n_u_back > 0 and inv_u_back_flat is not None:
+            lam_odd[:, :n_u_back] = lam_odd[:, :n_u_back] - unwrap(
+                bk.bmm(
+                    wrap(inv_u_back_flat),
+                    wrap(lam_even[:, 1 : 1 + n_u_back].reshape(b_sz * n_u_back, nr, 1)),
+                )
+            ).reshape(b_sz, n_u_back, nr)
+        lam_full = rhs_t.new_zeros((b_sz, n, nr))
+        lam_full[:, 0::2] = lam_even
+        lam_full[:, 1::2] = lam_odd
+        return lam_full
+
+    def _reduce_batched_core(
+        self,
+        D_t: Any,
+        L_t: Any,
+        U_t: Any,
+        rhs_t: Any,
+        wrap: Any,
+    ) -> Any:
+        """Recursive vectorized ``O(log n)`` BCR over contiguous ``(B, n, nr, nr)`` tensors."""
         bk = self._backend
         unwrap = _BpOps.unwrap
         b_sz = int(D_t.shape[0])
@@ -384,7 +785,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 b_sz, n_right, nr, nr
             )
 
-        lam_even = self.reduce_batched(D_new, L_new, U_new, rhs_new, wrap)
+        lam_even = self._reduce_batched_core(D_new, L_new, U_new, rhs_new, wrap)
 
         # Vectorized back-substitution for ALL odd blocks at this level
         lam_odd = inv_r - unwrap(
@@ -635,7 +1036,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         rhs_t_parts: list[Any] = [wrap(g_term.unsqueeze(-1)), wrap(e_in_term.transpose(-1, -2))]
         if has_term:
             rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
-        sol_term = SymmetricLdltSolver.solve(q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)))
+        sol_term = self._solve_ldlt_with_precision(
+            q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)), wrap
+        )
         hinv_g_term = sol_term[:, :, 0]
         hinv_in_term = sol_term[:, :, 1 : 1 + nx]
         hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
@@ -789,8 +1192,8 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         if has_init:
             rhs_all[:, 0] = unwrap(nodes[0].r_init)
 
-        # Cache per-bucket factorized inverses for parallel primal recovery
-        bucket_cache: list[tuple[int, list[int], Any, Any, Any]] = []
+        # Cache per-bucket factorized inverses + index tensors for parallel primal recovery
+        bucket_cache: list[tuple[int, list[int], Any, Any, Any, tuple[Any, ...]]] = []
         for nu_k, idxs in sorted(buckets.items()):
             cnt = len(idxs)
             b_cnt = batch * cnt
@@ -859,7 +1262,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                     dim=-1,
                 )
             )
-            sol_b = SymmetricLdltSolver.solve(h_b, rhs_b)
+            sol_b = self._solve_ldlt_with_precision(h_b, rhs_b, wrap)
             hinv_g_b = sol_b[:, :, 0]
             hinv_in_b = sol_b[:, :, 1 : 1 + nx]
             hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
@@ -879,24 +1282,18 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             )
             u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
 
-            for pos, t in enumerate(idxs):
-                out_i = offset + t
-                d_all[:, out_i] = d_all[:, out_i] + d_out_b[:, pos]
-                rhs_all[:, out_i] = rhs_all[:, out_i] - r_out_b[:, pos]
-                if t == 0:
-                    if has_init:
-                        d_all[:, 0] = d_all[:, 0] + d_in_b[:, pos]
-                        rhs_all[:, 0] = rhs_all[:, 0] - r_in_b[:, pos]
-                        u_all[:, 0] = u_dst_b[:, pos]
-                        l_all[:, 1] = l_src_b[:, pos]
-                else:
-                    in_i = offset + t - 1
-                    d_all[:, in_i] = d_all[:, in_i] + d_in_b[:, pos]
-                    rhs_all[:, in_i] = rhs_all[:, in_i] - r_in_b[:, pos]
-                    u_all[:, in_i] = u_dst_b[:, pos]
-                    l_all[:, out_i] = l_src_b[:, pos]
+            idx_tuple = self._get_bucket_indices(q0, idxs, offset=offset, has_init=has_init)
+            out_t, l_dst_t, l_sel_t, in_dst_t, in_sel_t, _, _ = idx_tuple
+            d_all.index_add_(1, out_t, d_out_b)
+            rhs_all.index_add_(1, out_t, -r_out_b)
+            if l_dst_t is not None and l_sel_t is not None:
+                l_all.index_copy_(1, l_dst_t, l_src_b.index_select(1, l_sel_t))
+            if in_dst_t is not None and in_sel_t is not None:
+                d_all.index_add_(1, in_dst_t, d_in_b.index_select(1, in_sel_t))
+                rhs_all.index_add_(1, in_dst_t, -r_in_b.index_select(1, in_sel_t))
+                u_all.index_copy_(1, in_dst_t, u_dst_b.index_select(1, in_sel_t))
 
-            bucket_cache.append((nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b))
+            bucket_cache.append((nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b, idx_tuple))
 
         # Terminal node (single (B, nx, nx) fused LDL^T solve)
         q_term = unwrap(nodes[horizon].Q) + primal_reg * eye_x
@@ -905,7 +1302,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         rhs_t_parts: list[Any] = [wrap(g_term.unsqueeze(-1)), wrap(e_in_term.transpose(-1, -2))]
         if has_term:
             rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
-        sol_term = SymmetricLdltSolver.solve(q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)))
+        sol_term = self._solve_ldlt_with_precision(
+            q_term, unwrap(bk.cat(tuple(rhs_t_parts), dim=-1)), wrap
+        )
         hinv_g_term = sol_term[:, :, 0]
         hinv_in_term = sol_term[:, :, 1 : 1 + nx]
         hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
@@ -928,25 +1327,20 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         self._last_plan = self._build_bcr_plan(m_blocks)
         lam_all = self.reduce_batched(d_all, l_all, u_all, rhs_all, wrap)
 
-        # Parallel primal recovery per exact `nu` bucket
+        # Parallel primal recovery per exact `nu` bucket (vectorized gather, zero scatter loops!)
         node_steps: list[tuple[Any, Any]] = [(None, None)] * (horizon + 1)
-        for nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b in bucket_cache:
+        for nu_k, idxs, hinv_g_b, hinv_in_b, hinv_out_b, idx_tuple in bucket_cache:
             cnt = len(idxs)
             b_cnt = batch * cnt
             ny_k = nx + nu_k
-            lam_in_list = [
-                wrap(
-                    (
-                        lam_all[:, 0]
-                        if (t == 0 and has_init)
-                        else (q0.new_zeros((batch, nx)) if t == 0 else lam_all[:, offset + t - 1])
-                    ).unsqueeze(1)
-                )
-                for t in idxs
-            ]
-            lam_out_list = [wrap(lam_all[:, offset + t].unsqueeze(1)) for t in idxs]
-            lam_in_b = unwrap(bk.cat(tuple(lam_in_list), dim=1)).reshape(b_cnt, nx, 1)
-            lam_out_b = unwrap(bk.cat(tuple(lam_out_list), dim=1)).reshape(b_cnt, nx, 1)
+            out_t, _, _, _, _, in_gather_t, has_zero_no_init = idx_tuple
+            lam_in_sel = lam_all.index_select(1, in_gather_t)
+            if has_zero_no_init:
+                zero_pos = idxs.index(0)
+                lam_in_sel = lam_in_sel.clone()
+                lam_in_sel[:, zero_pos] = 0.0
+            lam_in_b = lam_in_sel.reshape(b_cnt, nx, 1)
+            lam_out_b = lam_all.index_select(1, out_t).reshape(b_cnt, nx, 1)
             dy_b = (
                 -hinv_g_b
                 - unwrap(bk.bmm(wrap(hinv_in_b), wrap(lam_in_b))).squeeze(-1)
@@ -1187,14 +1581,20 @@ class HybridRiccatiBceBackwardPass(BackwardPassBlockElimination, ContractBase):
       each chunk independently to recover all ``(dx_t, du_t, dlam_e)``.
     """
 
-    def __init__(self, backend: BlockLinalgBackend, *, num_chunks: int = 4) -> None:
+    def __init__(
+        self,
+        backend: BlockLinalgBackend,
+        *,
+        num_chunks: int = 4,
+        precision_mode: str = "mixed_fp32_ir",
+    ) -> None:
         super().__init__()
         if num_chunks < 1:
             raise ValueError(f"num_chunks must be >= 1, got {num_chunks}")
         self._backend = backend
         self._num_chunks = int(num_chunks)
         self._riccati = RiccatiBackwardPass(backend)
-        self._bce = BlockCyclicElimination(backend)
+        self._bce = BlockCyclicElimination(backend, precision_mode=precision_mode)
         self._last_plan: ExecutionPlan | None = None
         self._last_stage_levels: tuple[int, int, int] = (0, 0, 0)
 
@@ -1603,16 +2003,24 @@ class BackwardPassFactory(ContractBase):
     def build(
         backend: BlockLinalgBackend,
         plan: Any,
+        *,
+        precision_mode: str | None = None,
     ) -> BackwardPassBlockElimination:
         """Build the backward-pass solver selected by ``plan.backward_mode`` / ``num_chunks``."""
         mode = getattr(plan, "backward_mode", None)
         num_chunks = int(getattr(plan, "num_chunks", 1))
+        pm = (
+            precision_mode
+            if precision_mode is not None
+            else str(getattr(plan, "precision_mode", "mixed_fp32_ir"))
+        )
+        bfm = str(getattr(plan, "bcr_fusion_mode", "batched_ops"))
         if mode == "riccati":
             return RiccatiBackwardPass(backend)
         if mode in ("bce", "bucketed_runs"):
-            return BlockCyclicElimination(backend)
+            return BlockCyclicElimination(backend, precision_mode=pm, bcr_fusion_mode=bfm)
         if mode == "hybrid":
-            return HybridRiccatiBceBackwardPass(backend, num_chunks=num_chunks)
+            return HybridRiccatiBceBackwardPass(backend, num_chunks=num_chunks, precision_mode=pm)
         raise ValueError(
             f"Unsupported backward_mode {mode!r}; "
             "expected one of ('riccati', 'hybrid', 'bce', 'bucketed_runs')."

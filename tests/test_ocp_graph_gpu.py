@@ -303,7 +303,7 @@ def test_coupled_heterogeneous_ocp_graph_joint_solve_rtx4090() -> None:
     # Solve jointly through sealed library API (NullSpaceProjection + BlockCyclicElimination)
     bk = TorchCudaBlockLinalgBackend()
     nsp = NullSpaceProjection(reg=0.0)
-    bce = BlockCyclicElimination(bk)
+    bce = BlockCyclicElimination(bk, precision_mode="fp64")
     ns, el, li, lt = LqOptimizer.solve_coupled_blocks(
         bk,
         graph,

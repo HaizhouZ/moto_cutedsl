@@ -270,7 +270,7 @@ def test_nullspace_projection_with_block_cyclic_elimination_rtx4090() -> None:
     bk = TorchCudaBlockLinalgBackend()
     nodes, edges, H, g, A_eq, rhs_eq, dy_ref, dlam_ref = _build_lqr_with_dense_ref()
     nsp = NullSpaceProjection(reg=0.0)
-    bce = BlockCyclicElimination(bk)
+    bce = BlockCyclicElimination(bk, precision_mode="fp64")
 
     ns, el, li, _ = nsp.solve_step(
         bk, nodes, edges, primal_reg=0.0, dual_reg=0.0, backward_pass=bce
@@ -317,7 +317,7 @@ def test_end_to_end_lq_optimizer_nullspace_with_bce_rtx4090() -> None:
     """Verify ``LqOptimizer`` + ``nullspace_ipm`` + ``BlockCyclicElimination`` converges."""
     assert torch.cuda.is_available()
     bk = TorchCudaBlockLinalgBackend()
-    bce = BlockCyclicElimination(bk)
+    bce = BlockCyclicElimination(bk, precision_mode="fp64")
     form, ref_spec = build_batched_double_integrator_formulation(
         batch_size=4, horizon=10, dt=0.1, u_max=2.0
     )

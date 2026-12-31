@@ -206,11 +206,13 @@ class LqOptimizer(Optimizer, ContractBase):
         kernel: SqpIpmKernel | None = None,
         backward_pass: BackwardPassBlockElimination | None = None,
         autotune: bool = False,
+        precision_mode: str = "mixed_fp32_ir",
     ) -> None:
         super().__init__()
         spec.validate()
         self._spec = spec
         self._formulation = formulation
+        self._precision_mode = precision_mode
         self._constraint_handling = (
             constraint_handling
             if constraint_handling is not None
@@ -396,7 +398,9 @@ class LqOptimizer(Optimizer, ContractBase):
                     HardwareSpec(), self._formulation, batch_size=self._spec.batch_size
                 ).plan
             )
-            self._backward_pass = BackwardPassFactory.build(bk, plan)
+            self._backward_pass = BackwardPassFactory.build(
+                bk, plan, precision_mode=self._precision_mode
+            )
         return self._backward_pass.solve_blocks(
             nodes,
             edges,

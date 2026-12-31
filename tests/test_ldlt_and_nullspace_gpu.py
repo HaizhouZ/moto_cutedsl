@@ -150,11 +150,13 @@ def test_fused_symmetric_ldlt_kernel_and_graph_replay_rtx4090() -> None:
     assert torch.cuda.is_available()
     device = torch.device("cuda")
     ldlt_op = SymmetricLdltKernel(FusedPipelineSpec())
-    compiled_cache: dict[tuple[int, int, int], Any] = {}
+    compiled_cache: dict[tuple[str, int, int, int], Any] = {}
 
     def _run_fused_ldlt(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        if a.dtype != torch.float64 or b.dtype != torch.float64:
-            raise ValueError(f"SymmetricLdltKernel requires float64, got {a.dtype}/{b.dtype}")
+        if a.dtype not in (torch.float64, torch.float32) or b.dtype != a.dtype:
+            raise ValueError(
+                f"SymmetricLdltKernel requires matching float64/float32, got {a.dtype}/{b.dtype}"
+            )
         batch, n = int(a.shape[0]), int(a.shape[-1])
         if n > 64:
             raise ValueError(f"SymmetricLdltKernel requires n <= 64, got {n}")
@@ -168,19 +170,19 @@ def test_fused_symmetric_ldlt_kernel_and_graph_replay_rtx4090() -> None:
         cu_stream = cuda_drv.CUstream(int(t_stream.cuda_stream))
         dl_a = from_dlpack(a_flat, assumed_align=16)
         dl_rhs = from_dlpack(rhs_flat, assumed_align=16)
-        key = (batch, n, num_rhs)
+        dt_tag = "f32" if a.dtype == torch.float32 else "f64"
+        key = (dt_tag, batch, n, num_rhs)
         if key not in compiled_cache:
-            compiled_cache[key] = cute.compile(
-                ldlt_op.launch, dl_a, dl_rhs, batch, n, num_rhs, cu_stream
-            )
+            fn = ldlt_op.launch_f32 if a.dtype == torch.float32 else ldlt_op.launch
+            compiled_cache[key] = cute.compile(fn, dl_a, dl_rhs, batch, n, num_rhs, cu_stream)
         compiled_cache[key](dl_a, dl_rhs, batch, n, num_rhs, cu_stream)
         return rhs_buf.squeeze(-1) if b_vec else rhs_buf
 
     # 1. Fail-closed checks
-    with pytest.raises(ValueError, match="float64"):
+    with pytest.raises(ValueError, match="float64/float32"):
         _run_fused_ldlt(
-            torch.eye(4, dtype=torch.float32, device=device).unsqueeze(0),
-            torch.ones((1, 4), dtype=torch.float32, device=device),
+            torch.eye(4, dtype=torch.float16, device=device).unsqueeze(0),
+            torch.ones((1, 4), dtype=torch.float16, device=device),
         )
     with pytest.raises(ValueError, match="n <= 64"):
         _run_fused_ldlt(
@@ -320,8 +322,11 @@ def test_fused_symmetric_ldlt_kernel_and_graph_replay_rtx4090() -> None:
             p1_ms = 0.0
             for mode_name, solver in (
                 ("P=1(R)", RiccatiBackwardPass(bk_ns)),
-                ("P=8(H)", HybridRiccatiBceBackwardPass(bk_ns, num_chunks=8)),
-                ("BCE", BlockCyclicElimination(bk_ns)),
+                (
+                    "P=8(H)",
+                    HybridRiccatiBceBackwardPass(bk_ns, num_chunks=8, precision_mode="fp64"),
+                ),
+                ("BCE", BlockCyclicElimination(bk_ns, precision_mode="fp64")),
             ):
                 # Warmup compile on default stream
                 ns_w, _, _, _ = solver.solve_blocks(nodes_h, edges_h)

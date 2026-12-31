@@ -74,6 +74,8 @@ class TileSchedulePlan(ContractBase):
     use_fused_ldlt: bool = False
     symbolic_parallel_mode: str = "auto"
     ldlt_mode: str = "single_cta"
+    precision_mode: str = "mixed_fp32_ir"
+    bcr_fusion_mode: str = "batched_ops"
 
 
 @dataclass(frozen=True)
@@ -410,6 +412,22 @@ class ScheduleOptimizer(ContractBase):
                         if (ldlt_smem_need <= static_smem_cap and not use_multi)
                         else "blocked_panel"
                     )
+                    # BcrLevelElimKernel (block=64) solves 3*nx columns in 1 wave only when
+                    # 3*nx <= 64 (otherwise multi-pass serial latency loses to batched_ops).
+                    bcr_smem_f32 = (nx * nx + 2 * nx) * 4
+                    bcr_single_wave = (3 * nx) <= 64
+                    bcr_hbm_saved = float(nx * nx * 4 * 2)
+                    bcr_launch_gain = (5.0 * launch_s) - (bcr_hbm_saved / bw_bytes_s)
+                    bcr_fusion_mode = (
+                        "fused_level"
+                        if (
+                            bcr_smem_f32 <= static_smem_cap
+                            and bcr_single_wave
+                            and bcr_launch_gain > 0.0
+                            and bw_mode in ("bce", "bucketed_runs", "hybrid")
+                        )
+                        else "batched_ops"
+                    )
                     if est_ms < best_cost_ms:
                         best_cost_ms = est_ms
                         best = TileSchedulePlan(
@@ -441,6 +459,7 @@ class ScheduleOptimizer(ContractBase):
                             recurrence_mode=rec_mode,
                             use_fused_ldlt=fused_ldlt,
                             ldlt_mode=ldlt_mode,
+                            bcr_fusion_mode=bcr_fusion_mode,
                         )
 
         if best is None:
@@ -1046,6 +1065,8 @@ class ScheduleOptimizer(ContractBase):
 class ScheduleDefaults(ContractBase):
     """Out-of-the-box defaults calibrated on NVIDIA GeForce RTX 4090 ``CudaGraphRunner``."""
 
+    VALID_PRECISION_MODES: ClassVar[frozenset[str]] = frozenset({"mixed_fp32_ir", "fp64", "fp32"})
+    DEFAULT_PRECISION_MODE: str = "mixed_fp32_ir"
     DEFAULT_DTYPE: str = "float64"
     DEFAULT_MAX_RESIDUAL: float = 1e-8
 
@@ -1062,10 +1083,16 @@ class ScheduleDefaults(ContractBase):
         nu: int = 0,
         schur_cond: float = 1.0,
         dtype: str = "float64",
+        precision_mode: str = "mixed_fp32_ir",
         hw: HardwareSpec | None = None,
     ) -> TileSchedulePlan:
         """Return calibrated universal default ``TileSchedulePlan`` with zero tuning."""
-        return ScheduleOptimizer.default_plan(
+        if precision_mode not in ScheduleDefaults.VALID_PRECISION_MODES:
+            raise ValueError(
+                f"Unknown precision_mode={precision_mode!r}; "
+                f"expected one of {sorted(ScheduleDefaults.VALID_PRECISION_MODES)}."
+            )
+        p = ScheduleOptimizer.default_plan(
             hw,
             batch_size=batch_size,
             horizon=horizon,
@@ -1074,6 +1101,7 @@ class ScheduleDefaults(ContractBase):
             schur_cond=schur_cond,
             dtype=dtype,
         )
+        return dataclasses.replace(p, precision_mode=precision_mode)
 
 
 class ScheduleAutotuner(ContractBase):

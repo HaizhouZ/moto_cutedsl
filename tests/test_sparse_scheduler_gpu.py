@@ -150,7 +150,7 @@ def test_bcr_and_riccati_auto_schedule_rtx4090() -> None:
     nodes, edges, dy_ref, dlam_ref = _build_lqr_blocks(batch=4, horizon=horizon)
 
     bk = TorchCudaBlockLinalgBackend()
-    bce = BlockCyclicElimination(bk)
+    bce = BlockCyclicElimination(bk, precision_mode="fp64")
     bk.reset_counters()
     ns_b, el_b, li_b, _ = bce.solve_blocks(nodes, edges)
     bcr_solve_calls = bk.solve_calls

@@ -171,7 +171,7 @@ def test_vectorized_bce_and_hybrid_p_sweep_rtx4090() -> None:
         p1_ms = 0.0
         for p_val in p_vals:
             bk_p = _CountingBackend()
-            solver = HybridRiccatiBceBackwardPass(bk_p, num_chunks=p_val)
+            solver = HybridRiccatiBceBackwardPass(bk_p, num_chunks=p_val, precision_mode="fp64")
             # Warmup on default stream & collect exactness/ops stats
             ns_p, _, _, _ = solver.solve_blocks(nodes, edges)
             ops = bk_p.op_calls
