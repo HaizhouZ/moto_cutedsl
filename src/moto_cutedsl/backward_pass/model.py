@@ -271,11 +271,17 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     _fused_schur: Any = None
     _fused_backsub: Any = None
     _flat_bcr_runner: Any = None
+    _flat_bcr_rhs_runner: Any = None
 
     @classmethod
     def set_flat_bcr_runner(cls, fn: Any) -> None:
         """Register flat L2-resident strided BCR runner (or ``None``)."""
         cls._flat_bcr_runner = fn
+
+    @classmethod
+    def set_flat_bcr_rhs_runner(cls, fn: Any) -> None:
+        """Register RHS-only flat L2-resident BCR IR runner (or ``None``)."""
+        cls._flat_bcr_rhs_runner = fn
 
     @classmethod
     def set_fused_schur(cls, fn: Any) -> None:
@@ -513,6 +519,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
           (zero re-factorization, CUDA-Graph-capturable, ``syncs == 0``).
         """
         flat_runner = BlockCyclicElimination._flat_bcr_runner
+        flat_rhs_runner = BlockCyclicElimination._flat_bcr_rhs_runner
         if self._bcr_fusion_mode == "fused_schur" and flat_runner is not None:
             d32_c = D_t.float().contiguous()
             l32_c = L_t.float().contiguous()
@@ -525,12 +532,15 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             if self._ir_iters > 0:
                 for _ in range(self._ir_iters):
                     res = rhs_t - self._tridiag_matvec(D_t, L_t, U_t, x, wrap)
-                    dx32 = flat_runner(
-                        D_t.float().contiguous(),
-                        L_t.float().contiguous(),
-                        U_t.float().contiguous(),
-                        res.float().contiguous(),
-                    )
+                    if flat_rhs_runner is not None:
+                        dx32 = flat_rhs_runner(res.float().contiguous())
+                    else:
+                        dx32 = flat_runner(
+                            D_t.float().contiguous(),
+                            L_t.float().contiguous(),
+                            U_t.float().contiguous(),
+                            res.float().contiguous(),
+                        )
                     x = x + dx32.to(D_t.dtype)
             return x
         if self._precision_mode == "fp64" or not callable(getattr(D_t, "float", None)):

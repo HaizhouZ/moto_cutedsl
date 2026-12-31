@@ -10,6 +10,8 @@ from moto_cutedsl.optimizers.fused.kernel import (
     BlockedLdltKernel as BlockedLdltKernel,
     FlatBcrBackSubKernel as FlatBcrBackSubKernel,
     FlatBcrMergeKernel as FlatBcrMergeKernel,
+    FlatBcrRhsFwdKernel as FlatBcrRhsFwdKernel,
+    FlatBcrRhsMergeKernel as FlatBcrRhsMergeKernel,
     FlatBcrSchurKernel as FlatBcrSchurKernel,
     FusedBcrBackSubKernel as FusedBcrBackSubKernel,
     FusedBcrSchurKernel as FusedBcrSchurKernel,
