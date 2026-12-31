@@ -272,6 +272,12 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     _fused_backsub: Any = None
     _flat_bcr_runner: Any = None
     _flat_bcr_rhs_runner: Any = None
+    _fused_condense_schur: Any = None
+
+    @classmethod
+    def set_fused_condense_schur(cls, fn: Any) -> None:
+        """Register on-chip fused ``BucketedCondenseSchurKernel`` runner (or ``None``)."""
+        cls._fused_condense_schur = fn
 
     @classmethod
     def set_flat_bcr_runner(cls, fn: Any) -> None:
@@ -1349,49 +1355,125 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                     bk.cat(tuple(wrap(unwrap(edges[t].J_u).unsqueeze(1)) for t in idxs), dim=1)
                 ).reshape(b_cnt, nx, nu_k)
 
-                top_b = unwrap(bk.cat((wrap(q_b), wrap(m_b)), dim=-1))
-                bot_b = unwrap(bk.cat((wrap(m_b.transpose(-1, -2)), wrap(r_b)), dim=-1))
-                h_b = unwrap(bk.cat((wrap(top_b), wrap(bot_b)), dim=-2))
-                g_b = unwrap(bk.cat((wrap(g_x_b), wrap(g_u_b)), dim=-1))
-                e_out_b = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1))
-                e_in_b = unwrap(
-                    bk.cat((wrap(e_in_x_b), wrap(q0.new_zeros((b_cnt, nx, nu_k)))), dim=-1)
-                )
+                fused_cs = BlockCyclicElimination._fused_condense_schur
+                if (
+                    fused_cs is not None
+                    and self._precision_mode in ("fp32", "mixed_fp32_ir")
+                    and (nx + nu_k) <= 64
+                ):
+                    orig_dt = q0.dtype
+                    (
+                        hg32,
+                        hi32,
+                        ho32,
+                        do32,
+                        ro32,
+                        ls32,
+                        di32,
+                        ri32,
+                        ud32,
+                    ) = fused_cs(
+                        q_b.float().contiguous(),
+                        r_b.float().contiguous(),
+                        m_b.float().contiguous(),
+                        g_x_b.float().contiguous(),
+                        g_u_b.float().contiguous(),
+                        jsrc_b.float().contiguous(),
+                        ju_b.float().contiguous(),
+                        e_in_x_b.float().contiguous(),
+                        b_cnt,
+                        nx,
+                        nu_k,
+                    )
+                    hinv_g_b = hg32.to(orig_dt)
+                    hinv_in_b = hi32.to(orig_dt)
+                    hinv_out_b = ho32.to(orig_dt)
+                    d_out_b = do32.to(orig_dt).reshape(batch, cnt, nx, nx)
+                    r_out_b = ro32.to(orig_dt).reshape(batch, cnt, nx)
+                    l_src_b = ls32.to(orig_dt).reshape(batch, cnt, nx, nx)
+                    d_in_b = di32.to(orig_dt).reshape(batch, cnt, nx, nx)
+                    r_in_b = ri32.to(orig_dt).reshape(batch, cnt, nx)
+                    u_dst_b = ud32.to(orig_dt).reshape(batch, cnt, nx, nx)
+                else:
+                    top_b = unwrap(bk.cat((wrap(q_b), wrap(m_b)), dim=-1))
+                    bot_b = unwrap(bk.cat((wrap(m_b.transpose(-1, -2)), wrap(r_b)), dim=-1))
+                    h_b = unwrap(bk.cat((wrap(top_b), wrap(bot_b)), dim=-2))
+                    g_b = unwrap(bk.cat((wrap(g_x_b), wrap(g_u_b)), dim=-1))
+                    e_out_b = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1))
+                    e_in_b = unwrap(
+                        bk.cat((wrap(e_in_x_b), wrap(q0.new_zeros((b_cnt, nx, nu_k)))), dim=-1)
+                    )
+                    rhs_b = unwrap(
+                        bk.cat(
+                            (
+                                wrap(g_b.unsqueeze(-1)),
+                                wrap(e_in_b.transpose(-1, -2)),
+                                wrap(e_out_b.transpose(-1, -2)),
+                            ),
+                            dim=-1,
+                        )
+                    )
+                    sol_b = self._solve_ldlt_with_precision(h_b, rhs_b, wrap)
+                    hinv_g_b = sol_b[:, :, 0]
+                    hinv_in_b = sol_b[:, :, 1 : 1 + nx]
+                    hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
+                    d_out_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_out_b))).reshape(
+                        batch, cnt, nx, nx
+                    )
+                    r_out_b = (
+                        unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_g_b.unsqueeze(-1))))
+                        .squeeze(-1)
+                        .reshape(batch, cnt, nx)
+                    )
+                    l_src_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_in_b))).reshape(
+                        batch, cnt, nx, nx
+                    )
+                    d_in_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_in_b))).reshape(
+                        batch, cnt, nx, nx
+                    )
+                    r_in_b = (
+                        unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_g_b.unsqueeze(-1))))
+                        .squeeze(-1)
+                        .reshape(batch, cnt, nx)
+                    )
+                    u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(
+                        batch, cnt, nx, nx
+                    )
             else:
                 h_b = q_b
                 g_b = g_x_b
                 e_out_b = jsrc_b
                 e_in_b = e_in_x_b
-
-            rhs_b = unwrap(
-                bk.cat(
-                    (
-                        wrap(g_b.unsqueeze(-1)),
-                        wrap(e_in_b.transpose(-1, -2)),
-                        wrap(e_out_b.transpose(-1, -2)),
-                    ),
-                    dim=-1,
+                rhs_b = unwrap(
+                    bk.cat(
+                        (
+                            wrap(g_b.unsqueeze(-1)),
+                            wrap(e_in_b.transpose(-1, -2)),
+                            wrap(e_out_b.transpose(-1, -2)),
+                        ),
+                        dim=-1,
+                    )
                 )
-            )
-            sol_b = self._solve_ldlt_with_precision(h_b, rhs_b, wrap)
-            hinv_g_b = sol_b[:, :, 0]
-            hinv_in_b = sol_b[:, :, 1 : 1 + nx]
-            hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
-
-            d_out_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
-            r_out_b = (
-                unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_g_b.unsqueeze(-1))))
-                .squeeze(-1)
-                .reshape(batch, cnt, nx)
-            )
-            l_src_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
-            d_in_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
-            r_in_b = (
-                unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_g_b.unsqueeze(-1))))
-                .squeeze(-1)
-                .reshape(batch, cnt, nx)
-            )
-            u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
+                sol_b = self._solve_ldlt_with_precision(h_b, rhs_b, wrap)
+                hinv_g_b = sol_b[:, :, 0]
+                hinv_in_b = sol_b[:, :, 1 : 1 + nx]
+                hinv_out_b = sol_b[:, :, 1 + nx : 1 + 2 * nx]
+                d_out_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_out_b))).reshape(
+                    batch, cnt, nx, nx
+                )
+                r_out_b = (
+                    unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_g_b.unsqueeze(-1))))
+                    .squeeze(-1)
+                    .reshape(batch, cnt, nx)
+                )
+                l_src_b = unwrap(bk.bmm(wrap(e_out_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
+                d_in_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_in_b))).reshape(batch, cnt, nx, nx)
+                r_in_b = (
+                    unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_g_b.unsqueeze(-1))))
+                    .squeeze(-1)
+                    .reshape(batch, cnt, nx)
+                )
+                u_dst_b = unwrap(bk.bmm(wrap(e_in_b), wrap(hinv_out_b))).reshape(batch, cnt, nx, nx)
 
             idx_tuple = self._get_bucket_indices(q0, idxs, offset=offset, has_init=has_init)
             out_t, l_dst_t, l_sel_t, in_dst_t, in_sel_t, _, _ = idx_tuple
