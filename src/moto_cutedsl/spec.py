@@ -1129,11 +1129,17 @@ class SymmetricLdltSolver(ContractBase):
     """
 
     _fused_solver: Callable[[Any, Any], Any] | None = None
+    _blocked_solver: Callable[[Any, Any], Any] | None = None
 
     @classmethod
     def set_fused_solver(cls, fn: Callable[[Any, Any], Any] | None) -> None:
         """Register or clear the compiled CuTe DSL fused ``LDL^T`` launcher."""
         cls._fused_solver = fn
+
+    @classmethod
+    def set_blocked_solver(cls, fn: Callable[[Any, Any], Any] | None) -> None:
+        """Register or clear the compiled CuTe DSL blocked-panel ``LDL^T`` launcher (``n > 64``)."""
+        cls._blocked_solver = fn
 
     @classmethod
     def using_fused_solver(cls) -> bool:
@@ -1187,8 +1193,13 @@ class SymmetricLdltSolver(ContractBase):
     @staticmethod
     def solve(a: Any, b: Any) -> Any:
         """Factor symmetric ``A`` via ``LDL^T`` and solve ``A x = b`` (no LU fallback)."""
+        n = int(a.shape[-1])
+        if n > 64:
+            bfn = SymmetricLdltSolver._blocked_solver
+            if bfn is not None:
+                return bfn(a, b)
         fn = SymmetricLdltSolver._fused_solver
-        if fn is not None:
+        if fn is not None and n <= 64:
             return fn(a, b)
         l_mat, d_vec = SymmetricLdltSolver.factor(a)
         return SymmetricLdltSolver.solve_with_factors(l_mat, d_vec, b)

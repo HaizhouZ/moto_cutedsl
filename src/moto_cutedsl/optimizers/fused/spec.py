@@ -407,10 +407,16 @@ class ScheduleOptimizer(ContractBase):
                     # Mild penalty for oversized panel SMEM vs occupancy
                     est_ms = est_ms / math.log2(1.0 + float(occ))
                     static_smem_cap = min(hw.smem_bytes, 48 * 1024)
+                    # SymmetricLdltKernel static SMEM caps at n=64; larger n uses BlockedLdltKernel.
+                    ldlt_static_max_n = 64
                     ldlt_smem_need = (nx * nx + 2 * nx) * elem_bytes
                     ldlt_mode = (
                         "single_cta"
-                        if (ldlt_smem_need <= static_smem_cap and not use_multi)
+                        if (
+                            nx <= ldlt_static_max_n
+                            and ldlt_smem_need <= static_smem_cap
+                            and not use_multi
+                        )
                         else "blocked_panel"
                     )
                     # FusedBcrSchurKernel keeps D_o, L_o, U_o, r_o in SMEM (~3*n^2*4B <= 48 KB)
