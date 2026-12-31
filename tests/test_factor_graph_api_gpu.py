@@ -417,7 +417,7 @@ def test_mixed_per_constraint_handling_factor_graph_and_composite_gpu() -> None:
     assert c_tau.handling is h_tau
     assert [f.handling for f in g.factors] == [h_eq, h_fric, h_tau]
     assert g.constraint_handlers == {"dyn": h_eq, "fric": h_fric, "tau": h_tau}
-    with pytest.raises(ValueError, match="does not execute per-constraint mixed handling"):
+    with pytest.raises(ValueError, match="expects exactly 1 variable"):
         g.compile()
     with pytest.raises(TypeError, match="Equality constraint handling"):
         g.subject_to(x - torch.zeros(2) == 0, handling=h_fric)
@@ -463,7 +463,7 @@ def test_mixed_per_constraint_handling_factor_graph_and_composite_gpu() -> None:
     glob = FilterLineSearchGlobalization()
     from kCuteDSL.aot import CudaStream
 
-    res = glob.run(comp, max_iters=60, stream=CudaStream.create())
+    res = glob.run(comp, max_iters=60, stream=CudaStream.current())
     assert res.is_converged(), f"mixed handling failed: {res.metrics}"
     assert res.metrics.max_eq_res <= 1e-5
     assert res.metrics.max_ineq_viol <= 1e-5

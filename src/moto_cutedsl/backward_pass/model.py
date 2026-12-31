@@ -705,9 +705,98 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
 
     _flat_bucket_gather_f32: Any = None
     _block_thomas_runner: Any = None
+    _persistent_bcr_runner: Any = None
     _smem_ldlt_multi_rhs_runner: Any = None
+    _smem_ldlt_f64_runner: Any = None
     _smem_bucket_ldlt_runner: Any = None
     _fused_schur_scatter_runner: Any = None
+    _smem_bucket_factor_runner: Any = None
+    _smem_ldlt_factor_runner: Any = None
+    _smem_ldlt_rhs_f32_runner: Any = None
+    _ldlt_factor_f64_runner: Any = None
+    _ldlt_rhs_f64_runner: Any = None
+    _tbt_factor_f32_runner: Any = None
+    _tbt_rhs_f32_runner: Any = None
+    _tbt_factor_f64_runner: Any = None
+    _tbt_rhs_f64_runner: Any = None
+    _kkt_res_f64_runner: Any = None
+    _smem_bucket_factor_f64_runner: Any = None
+    _fused_schur_scatter_f64_runner: Any = None
+    _bce_assemble_rhs_f64_runner: Any = None
+    _bce_recover_primal_f64_runner: Any = None
+    _bce_assemble_rhs_f32_runner: Any = None
+    _bce_recover_primal_f32_runner: Any = None
+
+    @classmethod
+    def set_unified_runners(
+        cls,
+        *,
+        smem_bucket_factor: Any = None,
+        smem_ldlt_factor: Any = None,
+        smem_ldlt_rhs_f32: Any = None,
+        ldlt_factor_f64: Any = None,
+        ldlt_rhs_f64: Any = None,
+        tbt_factor_f32: Any = None,
+        tbt_rhs_f32: Any = None,
+        tbt_factor_f64: Any = None,
+        tbt_rhs_f64: Any = None,
+        kkt_res_f64: Any = None,
+        smem_bucket_factor_f64: Any = None,
+        fss_f64: Any = None,
+        bce_assemble_rhs_f64: Any = None,
+        bce_recover_primal_f64: Any = None,
+        bce_assemble_rhs_f32: Any = None,
+        bce_recover_primal_f32: Any = None,
+    ) -> None:
+        """Register/clear unified factor-reusing & KKT-IR runners shared across all solvers."""
+        cls._smem_bucket_factor_runner = smem_bucket_factor
+        cls._smem_ldlt_factor_runner = smem_ldlt_factor
+        cls._smem_ldlt_rhs_f32_runner = smem_ldlt_rhs_f32
+        cls._ldlt_factor_f64_runner = ldlt_factor_f64
+        cls._ldlt_rhs_f64_runner = ldlt_rhs_f64
+        cls._tbt_factor_f32_runner = tbt_factor_f32
+        cls._tbt_rhs_f32_runner = tbt_rhs_f32
+        cls._tbt_factor_f64_runner = tbt_factor_f64
+        cls._tbt_rhs_f64_runner = tbt_rhs_f64
+        cls._kkt_res_f64_runner = kkt_res_f64
+        cls._smem_bucket_factor_f64_runner = smem_bucket_factor_f64
+        cls._fused_schur_scatter_f64_runner = fss_f64
+        cls._bce_assemble_rhs_f64_runner = bce_assemble_rhs_f64
+        cls._bce_recover_primal_f64_runner = bce_recover_primal_f64
+        cls._bce_assemble_rhs_f32_runner = bce_assemble_rhs_f32
+        cls._bce_recover_primal_f32_runner = bce_recover_primal_f32
+
+    @classmethod
+    def snapshot_unified_runners(cls) -> dict[str, Any]:
+        """Snapshot currently registered unified runners for scoped restore."""
+        return {
+            "smem_bucket_factor": cls._smem_bucket_factor_runner,
+            "smem_ldlt_factor": cls._smem_ldlt_factor_runner,
+            "smem_ldlt_rhs_f32": cls._smem_ldlt_rhs_f32_runner,
+            "ldlt_factor_f64": cls._ldlt_factor_f64_runner,
+            "ldlt_rhs_f64": cls._ldlt_rhs_f64_runner,
+            "tbt_factor_f32": cls._tbt_factor_f32_runner,
+            "tbt_rhs_f32": cls._tbt_rhs_f32_runner,
+            "tbt_factor_f64": cls._tbt_factor_f64_runner,
+            "tbt_rhs_f64": cls._tbt_rhs_f64_runner,
+            "kkt_res_f64": cls._kkt_res_f64_runner,
+            "smem_bucket_factor_f64": cls._smem_bucket_factor_f64_runner,
+            "fss_f64": cls._fused_schur_scatter_f64_runner,
+            "bce_assemble_rhs_f64": cls._bce_assemble_rhs_f64_runner,
+            "bce_recover_primal_f64": cls._bce_recover_primal_f64_runner,
+            "bce_assemble_rhs_f32": cls._bce_assemble_rhs_f32_runner,
+            "bce_recover_primal_f32": cls._bce_recover_primal_f32_runner,
+        }
+
+    @classmethod
+    def set_persistent_bcr_runner(cls, fn: Any) -> None:
+        """Register 1-launch persistent SMEM ``AotPersistentBcrKernel`` runner (or ``None``)."""
+        cls._persistent_bcr_runner = fn
+
+    @classmethod
+    def set_smem_ldlt_f64_runner(cls, fn: Any) -> None:
+        """Register single-launch FP64 SMEM ``AotSymmetricLdltF64Kernel`` runner (or ``None``)."""
+        cls._smem_ldlt_f64_runner = fn
 
     @classmethod
     def set_fused_schur_scatter_runner(cls, fn: Any) -> None:
@@ -1766,11 +1855,25 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 dim=-1,
             )
         )
-        sol_s = SymmetricLdltSolver.solve(h_s, rhs_s)
+        ldlt_f64_runner = BlockCyclicElimination._smem_ldlt_f64_runner
+        ldlt_runner = BlockCyclicElimination._smem_ldlt_multi_rhs_runner
+        if ldlt_f64_runner is not None and ny <= 64:
+            sol_s = ldlt_f64_runner(h_s, rhs_s)
+            h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
+        elif self._precision_mode == "mixed_fp32_ir" and ldlt_runner is not None and 64 < ny <= 128:
+            sol_s_32 = ldlt_runner(h_s.float().contiguous(), rhs_s.float().contiguous())
+            sol_s = sol_s_32.to(h_s.dtype)
+            h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
+            for _ in range(self._ir_iters):
+                res_s = rhs_s - unwrap(bk.bmm(wrap(h_s), wrap(sol_s)))
+                sol_s = sol_s + unwrap(bk.bmm(wrap(h_s_inv), wrap(res_s)))
+            h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
+        else:
+            sol_s = SymmetricLdltSolver.solve(h_s, rhs_s)
+            h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
         hinv_g_s = sol_s[:, :, 0]
         hinv_in_s = sol_s[:, :, 1 : 1 + nx]
         hinv_out_s = sol_s[:, :, 1 + nx : 1 + 2 * nx]
-        h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
 
         q_term = unwrap(nodes[horizon].Q) + primal_reg * eye_x
         g_term = unwrap(nodes[horizon].q)
@@ -1844,7 +1947,51 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             l_all[:, t_idx] = hinv_in_term
 
         self._last_plan = self._build_bcr_plan(m_blocks)
-        if self._precision_mode == "mixed_fp32_ir":
+        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+        bt_runner = BlockCyclicElimination._block_thomas_runner
+        d_all_f32: Any = None
+        l_all_f32: Any = None
+        u_all_f32: Any = None
+        bcr_factors: Any = None
+        if (
+            self._precision_mode == "mixed_fp32_ir"
+            and pbcr_runner is not None
+            and nx <= 8
+            and m_blocks <= 32
+            and m_blocks * nx * nx <= 2048
+        ):
+            d_all_f32 = d_all.float().contiguous()
+            l_all_f32 = l_all.float().contiguous()
+            u_all_f32 = u_all.float().contiguous()
+            lam_f32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous())
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                dx32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, res_ir.float().contiguous())
+                lam_all = lam_all + dx32.to(d_all.dtype)
+            bcr_kind = "pbcr_f32_ir"
+        elif self._precision_mode == "mixed_fp32_ir" and bt_runner is not None and nx <= 128:
+            d_all_f32 = d_all.float().contiguous()
+            l_all_f32 = l_all.float().contiguous()
+            u_all_f32 = u_all.float().contiguous()
+            lam_f32 = bt_runner(
+                d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous(), batch, m_blocks, nx
+            )
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                dx32 = bt_runner(
+                    d_all_f32,
+                    l_all_f32,
+                    u_all_f32,
+                    res_ir.float().contiguous(),
+                    batch,
+                    m_blocks,
+                    nx,
+                )
+                lam_all = lam_all + dx32.to(d_all.dtype)
+            bcr_kind = "tbt_f32_ir"
+        elif self._precision_mode == "mixed_fp32_ir":
             lam_f32, bcr_factors = self._factor_solve_batched(
                 d_all.float(), l_all.float(), u_all.float(), rhs_all.float(), wrap
             )
@@ -1900,6 +2047,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             "d_all": d_all,
             "l_all": l_all,
             "u_all": u_all,
+            "d_all_f32": d_all_f32,
+            "l_all_f32": l_all_f32,
+            "u_all_f32": u_all_f32,
             "bcr_factors": bcr_factors,
             "wrap": wrap,
         }
@@ -2025,7 +2175,53 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             rhs_all[:, offset + horizon] = unwrap(nodes[horizon].r_term) - hinv_g_term
 
         bcr_factors = sf["bcr_factors"]
-        if sf["bcr_kind"] == "f32_ir":
+        if sf["bcr_kind"] == "pbcr_f32_ir":
+            pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+            assert pbcr_runner is not None
+            lam_all = pbcr_runner(
+                sf["d_all_f32"],
+                sf["l_all_f32"],
+                sf["u_all_f32"],
+                rhs_all.float().contiguous(),
+            ).to(rhs_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
+                )
+                dx32 = pbcr_runner(
+                    sf["d_all_f32"],
+                    sf["l_all_f32"],
+                    sf["u_all_f32"],
+                    res_ir.float().contiguous(),
+                )
+                lam_all = lam_all + dx32.to(rhs_all.dtype)
+        elif sf["bcr_kind"] == "tbt_f32_ir":
+            bt_runner = BlockCyclicElimination._block_thomas_runner
+            assert bt_runner is not None
+            lam_all = bt_runner(
+                sf["d_all_f32"],
+                sf["l_all_f32"],
+                sf["u_all_f32"],
+                rhs_all.float().contiguous(),
+                batch,
+                m_blocks,
+                nx,
+            ).to(rhs_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
+                )
+                dx32 = bt_runner(
+                    sf["d_all_f32"],
+                    sf["l_all_f32"],
+                    sf["u_all_f32"],
+                    res_ir.float().contiguous(),
+                    batch,
+                    m_blocks,
+                    nx,
+                )
+                lam_all = lam_all + dx32.to(rhs_all.dtype)
+        elif sf["bcr_kind"] == "f32_ir":
             lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all.float(), wrap).to(
                 rhs_all.dtype
             )
@@ -2056,6 +2252,1259 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             has_term,
             wrap,
         )
+
+    def factor_and_solve_stacked(
+        self,
+        q_mat: Any,
+        r_mat: Any,
+        m_mat: Any,
+        q_vec: Any,
+        r_vec: Any,
+        q_term: Any,
+        g_term: Any,
+        jsrc: Any,
+        ju: Any,
+        jdst: Any,
+        res_e: Any,
+        *,
+        r_init: Any = None,
+        r_term: Any = None,
+        primal_reg: float = 0.0,
+        dual_reg: float = 0.0,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[tuple[Any, Any, Any, Any], dict[str, Any]]:
+        """Zero-``cat`` pre-stacked BCE factorization + solve using AOT LDLT/TBT kernels."""
+        _ = stream
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        wrap: Any = type(q_mat) if hasattr(q_mat, "unwrap") else (lambda t: t)
+        qm_t = unwrap(q_mat)
+        batch, horizon, nx = int(qm_t.shape[0]), int(qm_t.shape[1]), int(qm_t.shape[2])
+        nu = int(unwrap(r_mat).shape[2])
+        dev = qm_t.device
+        bt = batch * horizon
+        ny = nx + nu
+        has_init = r_init is not None
+        has_term = r_term is not None
+        wide_max_n = BlockCyclicElimination._smem_wide_max_n
+        bkt_fac = BlockCyclicElimination._smem_bucket_factor_runner
+        ldlt_fac32 = BlockCyclicElimination._smem_ldlt_factor_runner
+        ldlt_rhs32 = BlockCyclicElimination._smem_ldlt_rhs_f32_runner
+        fss_runner = BlockCyclicElimination._fused_schur_scatter_runner
+        kkt_res_fn = BlockCyclicElimination._kkt_res_f64_runner
+        tbt_fac32 = BlockCyclicElimination._tbt_factor_f32_runner
+        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+
+        # Unified exact FP64 fast path when ny <= 64 & FP64 factor-reuse runners are installed:
+        # avoids FP32 sigma=z/s (~1e10) conditioning loss AND skips IR overhead (faster + 1e-13!).
+        ldlt_fac64_g = BlockCyclicElimination._ldlt_factor_f64_runner
+        ldlt_rhs64_g = BlockCyclicElimination._ldlt_rhs_f64_runner
+        tbt_fac64_g = BlockCyclicElimination._tbt_factor_f64_runner
+        tbt_rhs64_g = BlockCyclicElimination._tbt_rhs_f64_runner
+        bkt_fac64_g = BlockCyclicElimination._smem_bucket_factor_f64_runner
+        fss64_g = BlockCyclicElimination._fused_schur_scatter_f64_runner
+        asm_rhs64_g = BlockCyclicElimination._bce_assemble_rhs_f64_runner
+        rec_p64_g = BlockCyclicElimination._bce_recover_primal_f64_runner
+        prefer_fp64_uni = self._precision_mode == "fp64" or (
+            ny <= 64
+            and nx > 8
+            and ldlt_fac64_g is not None
+            and ldlt_rhs64_g is not None
+            and tbt_fac64_g is not None
+        )
+
+        # Fully fused FP64 Bucket+Schur+TBT+RHS+Recover fast path (ZERO cat, ZERO stage bmm!)
+        if (
+            prefer_fp64_uni
+            and not has_term
+            and ny <= 64
+            and nx <= 64
+            and bkt_fac64_g is not None
+            and fss64_g is not None
+            and ldlt_fac64_g is not None
+            and ldlt_rhs64_g is not None
+            and tbt_fac64_g is not None
+            and tbt_rhs64_g is not None
+            and asm_rhs64_g is not None
+            and rec_p64_g is not None
+        ):
+            return self._factor_and_solve_stacked_unified_f64(
+                qm_t,
+                unwrap(r_mat),
+                unwrap(m_mat),
+                unwrap(q_vec),
+                unwrap(r_vec),
+                unwrap(q_term),
+                unwrap(g_term),
+                unwrap(jsrc),
+                unwrap(ju),
+                unwrap(jdst),
+                unwrap(res_e),
+                unwrap(r_init) if has_init else None,
+                primal_reg=primal_reg,
+                dual_reg=dual_reg,
+                wrap=wrap,
+            )
+
+        # Unified mixed_fp32_ir fast path (SAME engine as unconstrained solve_stacked!)
+        if (
+            not prefer_fp64_uni
+            and self._precision_mode == "mixed_fp32_ir"
+            and not has_term
+            and ny <= wide_max_n
+            and nx <= 128
+            and nu <= 128
+            and bkt_fac is not None
+            and ldlt_fac32 is not None
+            and ldlt_rhs32 is not None
+            and fss_runner is not None
+            and kkt_res_fn is not None
+            and (tbt_fac32 is not None or pbcr_runner is not None)
+        ):
+            return self._factor_and_solve_stacked_unified_f32(
+                qm_t,
+                unwrap(r_mat),
+                unwrap(m_mat),
+                unwrap(q_vec),
+                unwrap(r_vec),
+                unwrap(q_term),
+                unwrap(g_term),
+                unwrap(jsrc),
+                unwrap(ju),
+                unwrap(jdst),
+                unwrap(res_e),
+                unwrap(r_init) if has_init else None,
+                primal_reg=primal_reg,
+                dual_reg=dual_reg,
+                wrap=wrap,
+            )
+
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+        eye_u = unwrap(bk.eye(nu, dtype="float64", device=dev)).unsqueeze(0)
+        eye_ny = unwrap(bk.eye(ny, dtype="float64", device=dev)).unsqueeze(0)
+        eye_x_b = eye_x.expand(batch, nx, nx)
+
+        qs = qm_t.reshape(bt, nx, nx) + primal_reg * eye_x
+        rs = unwrap(r_mat).reshape(bt, nu, nu) + primal_reg * eye_u
+        ms = unwrap(m_mat).reshape(bt, nx, nu)
+        top_s = unwrap(bk.cat((wrap(qs), wrap(ms)), dim=-1))
+        bot_s = unwrap(bk.cat((wrap(ms.transpose(-1, -2)), wrap(rs)), dim=-1))
+        h_s = unwrap(bk.cat((wrap(top_s), wrap(bot_s)), dim=-2))
+        g_s = unwrap(
+            bk.cat(
+                (wrap(unwrap(q_vec).reshape(bt, nx)), wrap(unwrap(r_vec).reshape(bt, nu))), dim=-1
+            )
+        )
+        e_out_s = unwrap(
+            bk.cat(
+                (wrap(unwrap(jsrc).reshape(bt, nx, nx)), wrap(unwrap(ju).reshape(bt, nx, nu))),
+                dim=-1,
+            )
+        )
+        jdst_t = unwrap(jdst)
+        e_in_x = qm_t.new_zeros((batch, horizon, nx, nx))
+        if has_init:
+            e_in_x[:, 0] = eye_x_b
+        if horizon > 1:
+            e_in_x[:, 1:] = jdst_t[:, : horizon - 1]
+        z_in_u = qm_t.new_zeros((bt, nx, nu))
+        e_in_s = unwrap(bk.cat((wrap(e_in_x.reshape(bt, nx, nx)), wrap(z_in_u)), dim=-1))
+
+        ldlt_fac64 = BlockCyclicElimination._ldlt_factor_f64_runner
+        ldlt_rhs64 = BlockCyclicElimination._ldlt_rhs_f64_runner
+        use_fac64 = (
+            prefer_fp64_uni and ldlt_fac64 is not None and ldlt_rhs64 is not None and ny <= 64
+        )
+        ld_h_f64: Any = None
+        inv_d_h_f64: Any = None
+        ld_qt_f64: Any = None
+        inv_d_qt_f64: Any = None
+        if use_fac64:
+            rhs_s = unwrap(
+                bk.cat(
+                    (
+                        wrap(g_s.unsqueeze(-1)),
+                        wrap(e_in_s.transpose(-1, -2)),
+                        wrap(e_out_s.transpose(-1, -2)),
+                    ),
+                    dim=-1,
+                )
+            )
+            assert ldlt_fac64 is not None
+            sol_s, ld_h_f64, inv_d_h_f64 = ldlt_fac64(h_s, rhs_s)
+            hinv_g_s = sol_s[:, :, 0]
+            hinv_in_s = sol_s[:, :, 1 : 1 + nx]
+            hinv_out_s = sol_s[:, :, 1 + nx : 1 + 2 * nx]
+            h_s_inv: Any = None
+        else:
+            rhs_s = unwrap(
+                bk.cat(
+                    (
+                        wrap(g_s.unsqueeze(-1)),
+                        wrap(e_in_s.transpose(-1, -2)),
+                        wrap(e_out_s.transpose(-1, -2)),
+                        wrap(eye_ny.expand(bt, ny, ny)),
+                    ),
+                    dim=-1,
+                )
+            )
+            ldlt_f64_runner = BlockCyclicElimination._smem_ldlt_f64_runner
+            smem_ldlt_runner = BlockCyclicElimination._smem_ldlt_multi_rhs_runner
+            if ldlt_f64_runner is not None and ny <= 64:
+                sol_s = ldlt_f64_runner(h_s, rhs_s)
+            elif (
+                self._precision_mode == "mixed_fp32_ir"
+                and smem_ldlt_runner is not None
+                and 64 < ny <= wide_max_n
+            ):
+                sol_s = smem_ldlt_runner(h_s.float().contiguous(), rhs_s.float().contiguous()).to(
+                    h_s.dtype
+                )
+                h_s_inv_est = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
+                ir_s_iters = max(1, self._ir_iters)
+                for _ in range(ir_s_iters):
+                    res_s = rhs_s - unwrap(bk.bmm(wrap(h_s), wrap(sol_s)))
+                    sol_s = sol_s + unwrap(bk.bmm(wrap(h_s_inv_est), wrap(res_s)))
+            else:
+                sol_s = SymmetricLdltSolver.solve(h_s, rhs_s)
+            hinv_g_s = sol_s[:, :, 0]
+            hinv_in_s = sol_s[:, :, 1 : 1 + nx]
+            hinv_out_s = sol_s[:, :, 1 + nx : 1 + 2 * nx]
+            h_s_inv = sol_s[:, :, 1 + 2 * nx : 1 + 2 * nx + ny]
+
+        qt_m = unwrap(q_term) + primal_reg * eye_x
+        gt_v = unwrap(g_term)
+        e_in_term = jdst_t[:, horizon - 1]
+        if use_fac64:
+            rhs_t_parts: list[Any] = [
+                wrap(gt_v.unsqueeze(-1)),
+                wrap(e_in_term.transpose(-1, -2)),
+            ]
+            if has_term:
+                rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
+            rhs_term = unwrap(bk.cat(tuple(rhs_t_parts), dim=-1))
+            assert ldlt_fac64 is not None
+            sol_term, ld_qt_f64, inv_d_qt_f64 = ldlt_fac64(qt_m, rhs_term)
+            hinv_g_term = sol_term[:, :, 0]
+            hinv_in_term = sol_term[:, :, 1 : 1 + nx]
+            q_term_inv: Any = None
+            hinv_out_term = sol_term[:, :, 1 + nx : 1 + 2 * nx] if has_term else None
+        else:
+            rhs_t_parts = [
+                wrap(gt_v.unsqueeze(-1)),
+                wrap(e_in_term.transpose(-1, -2)),
+                wrap(eye_x_b),
+            ]
+            if has_term:
+                rhs_t_parts.append(wrap(eye_x_b.transpose(-1, -2)))
+            rhs_term = unwrap(bk.cat(tuple(rhs_t_parts), dim=-1))
+            ldlt_f64_runner = BlockCyclicElimination._smem_ldlt_f64_runner
+            smem_ldlt_runner = BlockCyclicElimination._smem_ldlt_multi_rhs_runner
+            if ldlt_f64_runner is not None and nx <= 64:
+                sol_term = ldlt_f64_runner(qt_m, rhs_term)
+            elif (
+                self._precision_mode == "mixed_fp32_ir"
+                and smem_ldlt_runner is not None
+                and 64 < nx <= wide_max_n
+            ):
+                sol_term = smem_ldlt_runner(
+                    qt_m.float().contiguous(), rhs_term.float().contiguous()
+                ).to(qt_m.dtype)
+                qt_inv_est = sol_term[:, :, 1 + nx : 1 + 2 * nx]
+                ir_t_iters = max(1, self._ir_iters)
+                for _ in range(ir_t_iters):
+                    res_t = rhs_term - unwrap(bk.bmm(wrap(qt_m), wrap(sol_term)))
+                    sol_term = sol_term + unwrap(bk.bmm(wrap(qt_inv_est), wrap(res_t)))
+            else:
+                sol_term = self._solve_ldlt_with_precision(qt_m, rhs_term, wrap, skip_ir=False)
+            hinv_g_term = sol_term[:, :, 0]
+            hinv_in_term = sol_term[:, :, 1 : 1 + nx]
+            q_term_inv = sol_term[:, :, 1 + nx : 1 + 2 * nx]
+            hinv_out_term = sol_term[:, :, 1 + 2 * nx : 1 + 3 * nx] if has_term else None
+
+        d_out_s = unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_out_s))).reshape(batch, horizon, nx, nx)
+        r_out_s = (
+            unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        l_src_s = unwrap(bk.bmm(wrap(e_out_s), wrap(hinv_in_s))).reshape(batch, horizon, nx, nx)
+        d_in_s = unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_in_s))).reshape(batch, horizon, nx, nx)
+        r_in_s = (
+            unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        u_dst_s = unwrap(bk.bmm(wrap(e_in_s), wrap(hinv_out_s))).reshape(batch, horizon, nx, nx)
+
+        offset = 1 if has_init else 0
+        m_blocks = offset + horizon + (1 if has_term else 0)
+        d_all = qm_t.new_zeros((batch, m_blocks, nx, nx))
+        l_all = qm_t.new_zeros((batch, m_blocks, nx, nx))
+        u_all = qm_t.new_zeros((batch, m_blocks, nx, nx))
+        rhs_all = qm_t.new_zeros((batch, m_blocks, nx))
+        if dual_reg != 0.0:
+            d_all = d_all + (dual_reg * eye_x).unsqueeze(1)
+        d_all[:, offset : offset + horizon] = d_all[:, offset : offset + horizon] + d_out_s
+        rhs_all[:, offset : offset + horizon] = unwrap(res_e) - r_out_s
+        if horizon > 1:
+            d_all[:, offset : offset + horizon - 1] = (
+                d_all[:, offset : offset + horizon - 1] + d_in_s[:, 1:]
+            )
+            rhs_all[:, offset : offset + horizon - 1] = (
+                rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
+            )
+            u_all[:, offset : offset + horizon - 1] = u_dst_s[:, 1:]
+            l_all[:, offset + 1 : offset + horizon] = l_src_s[:, 1:]
+        if has_init:
+            d_all[:, 0] = d_all[:, 0] + d_in_s[:, 0]
+            rhs_all[:, 0] = unwrap(r_init) - r_in_s[:, 0]
+            u_all[:, 0] = u_dst_s[:, 0]
+            l_all[:, 1] = l_src_s[:, 0]
+
+        last_e = offset + horizon - 1
+        d_all[:, last_e] = d_all[:, last_e] + unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
+        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
+            bk.bmm(wrap(e_in_term), wrap(hinv_g_term.unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            u_all[:, last_e] = unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_out_term)))
+            t_idx = offset + horizon
+            d_all[:, t_idx] = d_all[:, t_idx] + hinv_out_term
+            rhs_all[:, t_idx] = unwrap(r_term) - hinv_g_term
+            l_all[:, t_idx] = hinv_in_term
+
+        self._last_plan = self._build_bcr_plan(m_blocks)
+        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+        bt_runner = BlockCyclicElimination._block_thomas_runner
+        tbt_fac64 = BlockCyclicElimination._tbt_factor_f64_runner
+        tbt_rhs64 = BlockCyclicElimination._tbt_rhs_f64_runner
+        d_all_f32: Any = None
+        l_all_f32: Any = None
+        u_all_f32: Any = None
+        bcr_factors: Any = None
+        tbt_f64_saved: Any = None
+        if (
+            self._precision_mode == "mixed_fp32_ir"
+            and pbcr_runner is not None
+            and nx <= 8
+            and m_blocks <= 32
+            and m_blocks * nx * nx <= 2048
+        ):
+            d_all_f32 = d_all.float().contiguous()
+            l_all_f32 = l_all.float().contiguous()
+            u_all_f32 = u_all.float().contiguous()
+            lam_f32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous())
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                dx32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, res_ir.float().contiguous())
+                lam_all = lam_all + dx32.to(d_all.dtype)
+            bcr_kind = "pbcr_f32_ir"
+        elif prefer_fp64_uni and tbt_fac64 is not None and nx <= 64:
+            lam_all, tbt_f64_saved = tbt_fac64(d_all, l_all, u_all, rhs_all)
+            bcr_kind = "tbt_f64"
+        elif self._precision_mode == "mixed_fp32_ir" and bt_runner is not None and nx <= 128:
+            d_all_f32 = d_all.float().contiguous()
+            l_all_f32 = l_all.float().contiguous()
+            u_all_f32 = u_all.float().contiguous()
+            lam_f32 = bt_runner(
+                d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous(), batch, m_blocks, nx
+            )
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                dx32 = bt_runner(
+                    d_all_f32,
+                    l_all_f32,
+                    u_all_f32,
+                    res_ir.float().contiguous(),
+                    batch,
+                    m_blocks,
+                    nx,
+                )
+                lam_all = lam_all + dx32.to(d_all.dtype)
+            bcr_kind = "tbt_f32_ir"
+        elif self._precision_mode == "mixed_fp32_ir":
+            lam_f32, bcr_factors = self._factor_solve_batched(
+                d_all.float(), l_all.float(), u_all.float(), rhs_all.float(), wrap
+            )
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
+                lam_all = lam_all + dx32.to(d_all.dtype)
+            bcr_kind = "f32_ir"
+        else:
+            lam_all, bcr_factors = self._factor_solve_batched(d_all, l_all, u_all, rhs_all, wrap)
+            bcr_kind = "exact"
+
+        lam_in_s = hinv_g_s.new_zeros((batch, horizon, nx))
+        if has_init:
+            lam_in_s[:, 0] = lam_all[:, 0]
+        if horizon > 1:
+            lam_in_s[:, 1:] = lam_all[:, offset : offset + horizon - 1]
+        lam_out_s = lam_all[:, offset : offset + horizon]
+        dy_s = (
+            -hinv_g_s
+            - unwrap(bk.bmm(wrap(hinv_in_s), wrap(lam_in_s.reshape(bt, nx, 1)))).squeeze(-1)
+            - unwrap(bk.bmm(wrap(hinv_out_s), wrap(lam_out_s.reshape(bt, nx, 1)))).squeeze(-1)
+        ).reshape(batch, horizon, ny)
+        dx_term = -hinv_g_term - unwrap(
+            bk.bmm(wrap(hinv_in_term), wrap(lam_all[:, last_e].unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            assert hinv_out_term is not None
+            dx_term = dx_term - unwrap(
+                bk.bmm(wrap(hinv_out_term), wrap(lam_all[:, offset + horizon].unsqueeze(-1)))
+            ).squeeze(-1)
+
+        saved: dict[str, Any] = {
+            "kind": "bce_stacked",
+            "bcr_kind": bcr_kind,
+            "nx": nx,
+            "nu": nu,
+            "horizon": horizon,
+            "batch": batch,
+            "has_init": has_init,
+            "has_term": has_term,
+            "offset": offset,
+            "m_blocks": m_blocks,
+            "last_e": last_e,
+            "h_s_inv": h_s_inv,
+            "q_term_inv": q_term_inv,
+            "e_in_s": e_in_s,
+            "e_out_s": e_out_s,
+            "e_in_term": e_in_term,
+            "hinv_in_s": hinv_in_s,
+            "hinv_out_s": hinv_out_s,
+            "hinv_in_term": hinv_in_term,
+            "hinv_out_term": hinv_out_term,
+            "d_all": d_all,
+            "l_all": l_all,
+            "u_all": u_all,
+            "d_all_f32": d_all_f32,
+            "l_all_f32": l_all_f32,
+            "u_all_f32": u_all_f32,
+            "bcr_factors": bcr_factors,
+            "ld_h_f64": ld_h_f64,
+            "inv_d_h_f64": inv_d_h_f64,
+            "ld_qt_f64": ld_qt_f64,
+            "inv_d_qt_f64": inv_d_qt_f64,
+            "tbt_f64_saved": tbt_f64_saved,
+            "tbt_rhs64_fn": tbt_rhs64,
+            "ldlt_rhs64_fn": ldlt_rhs64,
+            "wrap": wrap,
+        }
+        return (dy_s[:, :, :nx], dy_s[:, :, nx:ny], dx_term, lam_all), saved
+
+    def _factor_and_solve_stacked_unified_f64(
+        self,
+        q_mat: Any,
+        r_mat: Any,
+        m_mat: Any,
+        q_vec: Any,
+        r_vec: Any,
+        q_term: Any,
+        g_term: Any,
+        jsrc: Any,
+        ju: Any,
+        jdst: Any,
+        res_e: Any,
+        r_init: Any,
+        *,
+        primal_reg: float,
+        dual_reg: float,
+        wrap: Any,
+    ) -> tuple[tuple[Any, Any, Any, Any], dict[str, Any]]:
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        batch, horizon, nx = int(q_mat.shape[0]), int(q_mat.shape[1]), int(q_mat.shape[2])
+        nu = int(r_mat.shape[2])
+        bt = batch * horizon
+        ny = nx + nu
+        has_init = r_init is not None
+        offset = 1 if has_init else 0
+        m_blocks = offset + horizon
+        last_e = offset + horizon - 1
+        dev = q_mat.device
+        eye_x = unwrap(bk.eye(nx, dtype="float64", device=dev)).unsqueeze(0)
+
+        if primal_reg != 0.0:
+            eye_u = unwrap(bk.eye(nu, dtype="float64", device=dev)).unsqueeze(0)
+            q_b = (q_mat.reshape(bt, nx, nx) + primal_reg * eye_x).contiguous()
+            r_b = (r_mat.reshape(bt, nu, nu) + primal_reg * eye_u).contiguous()
+            qt_m = (q_term + primal_reg * eye_x).contiguous()
+        else:
+            q_b = q_mat.reshape(bt, nx, nx).contiguous()
+            r_b = r_mat.reshape(bt, nu, nu).contiguous()
+            qt_m = q_term.contiguous()
+        m_b = m_mat.reshape(bt, nx, nu).contiguous()
+        g_x_b = q_vec.reshape(bt, nx).contiguous()
+        g_u_b = r_vec.reshape(bt, nu).contiguous()
+        jsrc_c = jsrc.contiguous()
+        ju_c = ju.contiguous()
+        jsrc_b = jsrc_c.reshape(bt, nx, nx)
+        ju_b = ju_c.reshape(bt, nx, nu)
+        e_in_x = q_b.new_zeros((batch, horizon, nx, nx))
+        if has_init:
+            e_in_x[:, 0] = eye_x.expand(batch, nx, nx)
+        if horizon > 1:
+            e_in_x[:, 1:] = jdst[:, : horizon - 1]
+        e_in_x_c = e_in_x.contiguous()
+        e_in_x_b = e_in_x_c.reshape(bt, nx, nx)
+        e_in_term = jdst[:, horizon - 1].contiguous()
+        gt_v = g_term.contiguous()
+        ri_arg = r_init.contiguous() if has_init else q_b.new_zeros((batch, nx))
+
+        bkt_fac64 = BlockCyclicElimination._smem_bucket_factor_f64_runner
+        fss64 = BlockCyclicElimination._fused_schur_scatter_f64_runner
+        ldlt_fac64 = BlockCyclicElimination._ldlt_factor_f64_runner
+        ldlt_rhs64 = BlockCyclicElimination._ldlt_rhs_f64_runner
+        tbt_fac64 = BlockCyclicElimination._tbt_factor_f64_runner
+        tbt_rhs64 = BlockCyclicElimination._tbt_rhs_f64_runner
+        asm_rhs64 = BlockCyclicElimination._bce_assemble_rhs_f64_runner
+        rec_p64 = BlockCyclicElimination._bce_recover_primal_f64_runner
+
+        sol_f64, ld_h_f64, inv_d_h_f64 = bkt_fac64(
+            q_b, r_b, m_b, g_x_b, g_u_b, e_in_x_b, jsrc_b, ju_b, bt, nx, nu
+        )
+        hinv_g_s = sol_f64[:, :, 0].reshape(batch, horizon, ny).contiguous()
+        hinv_in_s = sol_f64[:, :, 1 : 1 + nx].reshape(batch, horizon, ny, nx).contiguous()
+        hinv_out_s = sol_f64[:, :, 1 + nx : 1 + 2 * nx].reshape(batch, horizon, ny, nx).contiguous()
+        if hinv_in_s.data_ptr() & 15:
+            hinv_in_s = hinv_in_s.clone()
+        if hinv_out_s.data_ptr() & 15:
+            hinv_out_s = hinv_out_s.clone()
+
+        rhs_term = unwrap(
+            bk.cat((wrap(gt_v.unsqueeze(-1)), wrap(e_in_term.transpose(-1, -2))), dim=-1)
+        ).contiguous()
+        sol_term, ld_qt_f64, inv_d_qt_f64 = ldlt_fac64(qt_m, rhs_term)
+        hinv_g_t = sol_term[:, :, 0].contiguous()
+        hinv_in_term = sol_term[:, :, 1 : 1 + nx].contiguous()
+        if hinv_in_term.data_ptr() & 15:
+            hinv_in_term = hinv_in_term.clone()
+
+        d_out_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        d_in_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        l_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        u_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        r_out_all = q_b.new_zeros((batch, m_blocks, nx))
+        r_in_all = q_b.new_zeros((batch, m_blocks, nx))
+        fss64(
+            jsrc_c,
+            ju_c,
+            e_in_x_c,
+            sol_f64.view(batch, horizon, ny, 1 + 2 * nx),
+            d_out_all,
+            r_out_all,
+            l_all,
+            d_in_all,
+            r_in_all,
+            u_all,
+        )
+        d_all = d_out_all + d_in_all
+        if dual_reg != 0.0:
+            d_all = d_all + (dual_reg * eye_x).unsqueeze(1)
+        d_all[:, last_e] = d_all[:, last_e] + unwrap(bk.bmm(wrap(e_in_term), wrap(hinv_in_term)))
+        rhs_all = asm_rhs64(
+            jsrc_c,
+            ju_c,
+            e_in_x_c,
+            e_in_term,
+            hinv_g_s,
+            hinv_g_t,
+            res_e.contiguous(),
+            ri_arg,
+            m_blocks,
+        )
+        lam_all, tbt_f64_saved = tbt_fac64(
+            d_all.contiguous(), l_all.contiguous(), u_all.contiguous(), rhs_all.contiguous()
+        )
+        dx, du, dx_term = rec_p64(
+            hinv_g_s, hinv_in_s, hinv_out_s, hinv_g_t, hinv_in_term, lam_all.contiguous(), nu
+        )
+        self._last_plan = self._build_bcr_plan(m_blocks)
+        saved: dict[str, Any] = {
+            "kind": "bce_stacked_unified_f64",
+            "nx": nx,
+            "nu": nu,
+            "horizon": horizon,
+            "batch": batch,
+            "has_init": has_init,
+            "m_blocks": m_blocks,
+            "ld_h_f64": ld_h_f64,
+            "inv_d_h_f64": inv_d_h_f64,
+            "ld_qt_f64": ld_qt_f64,
+            "inv_d_qt_f64": inv_d_qt_f64,
+            "tbt_f64_saved": tbt_f64_saved,
+            "jsrc": jsrc_c,
+            "ju": ju_c,
+            "e_in_x": e_in_x_c,
+            "e_in_term": e_in_term,
+            "hinv_in_s": hinv_in_s,
+            "hinv_out_s": hinv_out_s,
+            "hinv_in_term": hinv_in_term,
+            "zero_ri": ri_arg,
+            "ldlt_rhs64_fn": ldlt_rhs64,
+            "tbt_rhs64_fn": tbt_rhs64,
+            "asm_rhs64_fn": asm_rhs64,
+            "rec_p64_fn": rec_p64,
+        }
+        return (dx, du, dx_term, lam_all), saved
+
+    def _solve_unified_rhs_f32(
+        self,
+        saved: dict[str, Any],
+        q_vec: Any,
+        r_vec: Any,
+        g_term: Any,
+        res_e: Any,
+        r_init: Any,
+    ) -> tuple[Any, Any, Any, Any]:
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        wrap = saved["wrap"]
+        nx = saved["nx"]
+        nu = saved["nu"]
+        ny = nx + nu
+        horizon = saved["horizon"]
+        batch = saved["batch"]
+        bt = batch * horizon
+        has_init = saved["has_init"]
+        offset = saved["offset"]
+        m_blocks = saved["m_blocks"]
+        last_e = saved["last_e"]
+        ldlt_rhs32 = saved["ldlt_rhs32"]
+        g_s_f32 = unwrap(
+            bk.cat(
+                (
+                    wrap(unwrap(q_vec).float().reshape(bt, nx)),
+                    wrap(unwrap(r_vec).float().reshape(bt, nu)),
+                ),
+                dim=-1,
+            )
+        ).contiguous()
+        hinv_g_s = ldlt_rhs32(saved["ld_h"], saved["inv_d_h"], g_s_f32)
+        hinv_g_t = ldlt_rhs32(
+            saved["ld_qt"], saved["inv_d_qt"], unwrap(g_term).float().contiguous()
+        )
+        asm_rhs32 = saved.get("asm_rhs32")
+        if asm_rhs32 is not None:
+            ri_f32 = (
+                unwrap(r_init).float().contiguous()
+                if (has_init and r_init is not None)
+                else saved["zero_ri_f32"]
+            )
+            rhs_all = asm_rhs32(
+                saved["jsrc_f32"],
+                saved["ju_f32"],
+                saved["e_in_x_f32"],
+                saved["e_in_term_f32"],
+                hinv_g_s.view(batch, horizon, ny).contiguous(),
+                hinv_g_t.contiguous(),
+                unwrap(res_e).float().contiguous(),
+                ri_f32,
+                m_blocks,
+            )
+        else:
+            r_out_s = self._bmm_f32(saved["e_out_f32"], hinv_g_s.unsqueeze(-1), wrap).reshape(
+                batch, horizon, nx
+            )
+            r_in_s = self._bmm_f32(saved["e_in_f32"], hinv_g_s.unsqueeze(-1), wrap).reshape(
+                batch, horizon, nx
+            )
+            rhs_all = r_out_s.new_zeros((batch, m_blocks, nx))
+            rhs_all[:, offset : offset + horizon] = unwrap(res_e).float() - r_out_s
+            if horizon > 1:
+                rhs_all[:, offset : offset + horizon - 1] = (
+                    rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
+                )
+            if has_init and r_init is not None:
+                rhs_all[:, 0] = unwrap(r_init).float() - r_in_s[:, 0]
+            rhs_all[:, last_e] = rhs_all[:, last_e] - self._bmm_f32(
+                saved["e_in_term_f32"], hinv_g_t.unsqueeze(-1), wrap
+            ).squeeze(-1)
+        bkind = saved["bcr_kind"]
+        if bkind == "pbcr_f32":
+            lam_f32 = saved["pbcr_runner"](
+                saved["d_all_f32"], saved["l_all_f32"], saved["u_all_f32"], rhs_all.contiguous()
+            )
+        elif bkind == "tbt_factor_f32":
+            lam_f32 = saved["tbt_rhs32"](saved["tbt_saved"], rhs_all.contiguous())
+        else:
+            lam_f32 = self._solve_with_factors_batched(saved["bcr_factors"], rhs_all, wrap)
+        rec_p32 = saved.get("rec_p32")
+        if rec_p32 is not None:
+            dx_f, du_f, dx_t_f = rec_p32(
+                hinv_g_s.view(batch, horizon, ny).contiguous(),
+                saved["hinv_in_f32"].view(batch, horizon, ny, nx),
+                saved["hinv_out_f32"].view(batch, horizon, ny, nx),
+                hinv_g_t.contiguous(),
+                saved["hinv_in_term_f32"],
+                lam_f32.contiguous(),
+                nu,
+            )
+            return dx_f, du_f, dx_t_f, lam_f32
+        lam_in_s = lam_f32.new_zeros((batch, horizon, nx))
+        if has_init:
+            lam_in_s[:, 0] = lam_f32[:, 0]
+        if horizon > 1:
+            lam_in_s[:, 1:] = lam_f32[:, offset : offset + horizon - 1]
+        lam_out_s = lam_f32[:, offset : offset + horizon]
+        dy_s = (
+            -hinv_g_s
+            - self._bmm_f32(saved["hinv_in_f32"], lam_in_s.reshape(bt, nx, 1), wrap).squeeze(-1)
+            - self._bmm_f32(saved["hinv_out_f32"], lam_out_s.reshape(bt, nx, 1), wrap).squeeze(-1)
+        ).reshape(batch, horizon, ny)
+        dx_t = -hinv_g_t - self._bmm_f32(
+            saved["hinv_in_term_f32"], lam_f32[:, last_e].unsqueeze(-1), wrap
+        ).squeeze(-1)
+        return dy_s[:, :, :nx], dy_s[:, :, nx:ny], dx_t, lam_f32
+
+    def _factor_and_solve_stacked_unified_f32(
+        self,
+        q_mat: Any,
+        r_mat: Any,
+        m_mat: Any,
+        q_vec: Any,
+        r_vec: Any,
+        q_term: Any,
+        g_term: Any,
+        jsrc: Any,
+        ju: Any,
+        jdst: Any,
+        res_e: Any,
+        r_init: Any,
+        *,
+        primal_reg: float,
+        dual_reg: float,
+        wrap: Any,
+    ) -> tuple[tuple[Any, Any, Any, Any], dict[str, Any]]:
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        batch, horizon, nx = int(q_mat.shape[0]), int(q_mat.shape[1]), int(q_mat.shape[2])
+        nu = int(r_mat.shape[2])
+        bt = batch * horizon
+        ny = nx + nu
+        has_init = r_init is not None
+        offset = 1 if has_init else 0
+        m_blocks = offset + horizon
+        last_e = offset + horizon - 1
+        dev = q_mat.device
+        eye_x_f32 = unwrap(bk.eye(nx, dtype="float32", device=dev)).unsqueeze(0)
+        if primal_reg != 0.0:
+            eye_u_f32 = unwrap(bk.eye(nu, dtype="float32", device=dev)).unsqueeze(0)
+            q_b = (q_mat.float().reshape(bt, nx, nx) + primal_reg * eye_x_f32).contiguous()
+            r_b = (r_mat.float().reshape(bt, nu, nu) + primal_reg * eye_u_f32).contiguous()
+            qt_f32 = (q_term.float() + primal_reg * eye_x_f32).contiguous()
+        else:
+            q_b = q_mat.float().reshape(bt, nx, nx).contiguous()
+            r_b = r_mat.float().reshape(bt, nu, nu).contiguous()
+            qt_f32 = q_term.float().contiguous()
+        m_b = m_mat.float().reshape(bt, nx, nu).contiguous()
+        g_x_b = q_vec.float().reshape(bt, nx).contiguous()
+        g_u_b = r_vec.float().reshape(bt, nu).contiguous()
+        jsrc_b = jsrc.float().reshape(bt, nx, nx).contiguous()
+        ju_b = ju.float().reshape(bt, nx, nu).contiguous()
+        jdst_f32 = jdst.float()
+        e_in_x = q_b.new_zeros((batch, horizon, nx, nx))
+        if has_init:
+            e_in_x[:, 0] = eye_x_f32.expand(batch, nx, nx)
+        if horizon > 1:
+            e_in_x[:, 1:] = jdst_f32[:, : horizon - 1]
+        e_in_x_b = e_in_x.reshape(bt, nx, nx).contiguous()
+
+        bkt_fac = BlockCyclicElimination._smem_bucket_factor_runner
+        ldlt_fac32 = BlockCyclicElimination._smem_ldlt_factor_runner
+        ldlt_rhs32 = BlockCyclicElimination._smem_ldlt_rhs_f32_runner
+        fss_runner = BlockCyclicElimination._fused_schur_scatter_runner
+        kkt_res_fn = BlockCyclicElimination._kkt_res_f64_runner
+        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+        tbt_fac32 = BlockCyclicElimination._tbt_factor_f32_runner
+        tbt_rhs32 = BlockCyclicElimination._tbt_rhs_f32_runner
+        asm_rhs32 = BlockCyclicElimination._bce_assemble_rhs_f32_runner
+        rec_p32 = BlockCyclicElimination._bce_recover_primal_f32_runner
+
+        sol_f32, ld_h, inv_d_h = bkt_fac(
+            q_b, r_b, m_b, g_x_b, g_u_b, e_in_x_b, jsrc_b, ju_b, bt, nx, nu
+        )
+        hinv_g_s = sol_f32[:, :, 0]
+        hinv_in_f32 = sol_f32[:, :, 1 : 1 + nx].contiguous()
+        hinv_out_f32 = sol_f32[:, :, 1 + nx : 1 + 2 * nx].contiguous()
+        if hinv_in_f32.data_ptr() & 15:
+            hinv_in_f32 = hinv_in_f32.clone()
+        if hinv_out_f32.data_ptr() & 15:
+            hinv_out_f32 = hinv_out_f32.clone()
+
+        gt_f32 = g_term.float().contiguous()
+        e_in_term_f32 = jdst_f32[:, horizon - 1].contiguous()
+        rhs_t_f32 = unwrap(
+            bk.cat((wrap(gt_f32.unsqueeze(-1)), wrap(e_in_term_f32.transpose(-1, -2))), dim=-1)
+        ).contiguous()
+        sol_t_f32, ld_qt, inv_d_qt = ldlt_fac32(qt_f32, rhs_t_f32)
+        hinv_g_t = sol_t_f32[:, :, 0]
+        hinv_in_term_f32 = sol_t_f32[:, :, 1 : 1 + nx].contiguous()
+        if hinv_in_term_f32.data_ptr() & 15:
+            hinv_in_term_f32 = hinv_in_term_f32.clone()
+
+        d_out_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        d_in_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        l_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        u_all = q_b.new_zeros((batch, m_blocks, nx, nx))
+        r_out_all = q_b.new_zeros((batch, m_blocks, nx))
+        r_in_all = q_b.new_zeros((batch, m_blocks, nx))
+        node_t_key = ("node_t", horizon, str(dev))
+        node_t_i32 = getattr(self, "_unified_node_t_cache", {}).get(node_t_key)
+        if node_t_i32 is None:
+            cache = getattr(self, "_unified_node_t_cache", None)
+            if cache is None:
+                cache = {}
+                self._unified_node_t_cache = cache
+            node_t_i32 = q_b.new_zeros((horizon,)).int()
+            for t_i in range(horizon):
+                node_t_i32[t_i] = t_i
+            node_t_i32 = node_t_i32.contiguous()
+            cache[node_t_key] = node_t_i32
+        fss_runner(
+            jsrc_b,
+            ju_b,
+            e_in_x_b,
+            sol_f32,
+            node_t_i32,
+            d_out_all,
+            r_out_all,
+            l_all,
+            d_in_all,
+            r_in_all,
+            u_all,
+            batch,
+            horizon,
+            m_blocks,
+            offset,
+            int(has_init),
+            nx,
+            nu,
+        )
+        d_all = d_out_all + d_in_all
+        if dual_reg != 0.0:
+            d_all = d_all + (dual_reg * eye_x_f32).unsqueeze(1)
+        rhs_all = r_out_all + r_in_all
+        rhs_all[:, offset : offset + horizon] = (
+            rhs_all[:, offset : offset + horizon] + res_e.float()
+        )
+        if has_init:
+            rhs_all[:, 0] = rhs_all[:, 0] + r_init.float()
+        d_all[:, last_e] = d_all[:, last_e] + self._bmm_f32(e_in_term_f32, hinv_in_term_f32, wrap)
+        rhs_all[:, last_e] = rhs_all[:, last_e] - self._bmm_f32(
+            e_in_term_f32, hinv_g_t.unsqueeze(-1), wrap
+        ).squeeze(-1)
+
+        d_all_c = d_all.contiguous()
+        l_all_c = l_all.contiguous()
+        u_all_c = u_all.contiguous()
+        tbt_saved: Any = None
+        bcr_factors: Any = None
+        if pbcr_runner is not None and nx <= 8 and m_blocks <= 32 and m_blocks * nx * nx <= 2048:
+            lam_f32 = pbcr_runner(d_all_c, l_all_c, u_all_c, rhs_all.contiguous())
+            bcr_kind = "pbcr_f32"
+        elif tbt_fac32 is not None and nx <= 128:
+            lam_f32, tbt_saved = tbt_fac32(d_all_c, l_all_c, u_all_c, rhs_all.contiguous())
+            bcr_kind = "tbt_factor_f32"
+        else:
+            lam_f32, bcr_factors = self._factor_solve_batched(
+                d_all_c, l_all_c, u_all_c, rhs_all, wrap
+            )
+            bcr_kind = "f32_bcr"
+
+        if rec_p32 is not None:
+            dx_f, du_f, dx_t = rec_p32(
+                hinv_g_s.view(batch, horizon, ny).contiguous(),
+                hinv_in_f32.view(batch, horizon, ny, nx),
+                hinv_out_f32.view(batch, horizon, ny, nx),
+                hinv_g_t.contiguous(),
+                hinv_in_term_f32,
+                lam_f32.contiguous(),
+                nu,
+            )
+            f64_dt = q_mat.dtype
+            dx = dx_f.to(f64_dt).contiguous()
+            du = du_f.to(f64_dt).contiguous()
+            dx_term = dx_t.to(f64_dt).contiguous()
+            lam_all = lam_f32.to(f64_dt).contiguous()
+        else:
+            lam_in_s = lam_f32.new_zeros((batch, horizon, nx))
+            if has_init:
+                lam_in_s[:, 0] = lam_f32[:, 0]
+            if horizon > 1:
+                lam_in_s[:, 1:] = lam_f32[:, offset : offset + horizon - 1]
+            lam_out_s = lam_f32[:, offset : offset + horizon]
+            dy_s = (
+                -hinv_g_s
+                - self._bmm_f32(hinv_in_f32, lam_in_s.reshape(bt, nx, 1), wrap).squeeze(-1)
+                - self._bmm_f32(hinv_out_f32, lam_out_s.reshape(bt, nx, 1), wrap).squeeze(-1)
+            ).reshape(batch, horizon, ny)
+            dx_t = -hinv_g_t - self._bmm_f32(
+                hinv_in_term_f32, lam_f32[:, last_e].unsqueeze(-1), wrap
+            ).squeeze(-1)
+            f64_dt = q_mat.dtype
+            dx = dy_s[:, :, :nx].to(f64_dt).contiguous()
+            du = dy_s[:, :, nx:ny].to(f64_dt).contiguous()
+            dx_term = dx_t.to(f64_dt).contiguous()
+            lam_all = lam_f32.to(f64_dt).contiguous()
+
+        e_out_f32: Any = None
+        e_in_f32: Any = None
+        zero_ri_f32 = q_b.new_zeros((batch, nx))
+        if asm_rhs32 is None:
+            e_out_f32 = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1)).contiguous()
+            e_in_f32 = unwrap(
+                bk.cat((wrap(e_in_x_b), wrap(q_b.new_zeros((bt, nx, nu)))), dim=-1)
+            ).contiguous()
+        saved: dict[str, Any] = {
+            "kind": "bce_stacked_unified_f32",
+            "bcr_kind": bcr_kind,
+            "nx": nx,
+            "nu": nu,
+            "horizon": horizon,
+            "batch": batch,
+            "has_init": has_init,
+            "has_term": False,
+            "offset": offset,
+            "m_blocks": m_blocks,
+            "last_e": last_e,
+            "ld_h": ld_h,
+            "inv_d_h": inv_d_h,
+            "ld_qt": ld_qt,
+            "inv_d_qt": inv_d_qt,
+            "hinv_in_f32": hinv_in_f32,
+            "hinv_out_f32": hinv_out_f32,
+            "hinv_in_term_f32": hinv_in_term_f32,
+            "e_out_f32": e_out_f32,
+            "e_in_f32": e_in_f32,
+            "jsrc_f32": jsrc_b.view(batch, horizon, nx, nx),
+            "ju_f32": ju_b.view(batch, horizon, nx, nu),
+            "e_in_x_f32": e_in_x_b.view(batch, horizon, nx, nx),
+            "e_in_term_f32": e_in_term_f32,
+            "zero_ri_f32": zero_ri_f32,
+            "asm_rhs32": asm_rhs32,
+            "rec_p32": rec_p32,
+            "d_all_f32": d_all_c,
+            "l_all_f32": l_all_c,
+            "u_all_f32": u_all_c,
+            "tbt_saved": tbt_saved,
+            "bcr_factors": bcr_factors,
+            "ldlt_rhs32": ldlt_rhs32,
+            "tbt_rhs32": tbt_rhs32,
+            "pbcr_runner": pbcr_runner,
+            "kkt_res_fn": kkt_res_fn,
+            "q_mat": q_mat.contiguous(),
+            "r_mat": r_mat.contiguous(),
+            "m_mat": m_mat.contiguous(),
+            "q_term": q_term.contiguous(),
+            "jsrc": jsrc.contiguous(),
+            "ju": ju.contiguous(),
+            "jdst": jdst.contiguous(),
+            "primal_reg": primal_reg,
+            "dual_reg": dual_reg,
+            "wrap": wrap,
+        }
+        if self._ir_iters > 0:
+            r_init_arg = r_init.contiguous() if has_init else q_term.new_zeros((batch, nx))
+            r_term_arg = q_term.new_zeros((batch, nx))
+            for _ in range(self._ir_iters):
+                rqx, rru, rqt, rdyn, rri, _ = kkt_res_fn(
+                    saved["q_mat"],
+                    saved["r_mat"],
+                    saved["m_mat"],
+                    q_vec.contiguous(),
+                    r_vec.contiguous(),
+                    saved["q_term"],
+                    g_term.contiguous(),
+                    saved["jsrc"],
+                    saved["ju"],
+                    saved["jdst"],
+                    res_e.contiguous(),
+                    r_init_arg,
+                    r_term_arg,
+                    primal_reg,
+                    dual_reg,
+                    int(has_init),
+                    0,
+                    dx,
+                    du,
+                    dx_term,
+                    lam_all,
+                )
+                ddx, ddu, ddxt, dlam = self._solve_unified_rhs_f32(
+                    saved, rqx, rru, rqt, rdyn, rri if has_init else None
+                )
+                dx = (dx + ddx.to(f64_dt)).contiguous()
+                du = (du + ddu.to(f64_dt)).contiguous()
+                dx_term = (dx_term + ddxt.to(f64_dt)).contiguous()
+                lam_all = (lam_all + dlam.to(f64_dt)).contiguous()
+        return (dx, du, dx_term, lam_all), saved
+
+    def solve_stacked_with_factors(
+        self,
+        saved: dict[str, Any],
+        q_vec: Any,
+        r_vec: Any,
+        g_term: Any,
+        res_e: Any,
+        *,
+        r_init: Any = None,
+        r_term: Any = None,
+        stream: CuteStreamLike | None = None,
+    ) -> tuple[Any, Any, Any, Any]:
+        """Zero-``cat`` RHS-only BCE solve reusing saved FP64 stage inverses & TBT/BCR factors."""
+        _ = stream
+        if saved.get("kind") == "bce_stacked_unified_f64":
+            bk = self._backend
+            unwrap = _BpOps.unwrap
+            wrap: Any = type(q_vec) if hasattr(q_vec, "unwrap") else (lambda t: t)
+            nx = saved["nx"]
+            nu = saved["nu"]
+            ny = nx + nu
+            horizon = saved["horizon"]
+            batch = saved["batch"]
+            bt = batch * horizon
+            q_c = unwrap(q_vec).reshape(bt, nx)
+            r_c = unwrap(r_vec).reshape(bt, nu)
+            g_s = unwrap(bk.cat((wrap(q_c), wrap(r_c)), dim=-1)).contiguous()
+            gt_c = unwrap(g_term).contiguous()
+            re_c = unwrap(res_e).contiguous()
+            ri_c = (
+                unwrap(r_init).contiguous()
+                if (saved["has_init"] and r_init is not None)
+                else saved["zero_ri"]
+            )
+            ldlt_rhs64 = saved["ldlt_rhs64_fn"]
+            hinv_g_s = (
+                ldlt_rhs64(saved["ld_h_f64"], saved["inv_d_h_f64"], g_s)
+                .view(batch, horizon, ny)
+                .contiguous()
+            )
+            hinv_g_t = ldlt_rhs64(saved["ld_qt_f64"], saved["inv_d_qt_f64"], gt_c).contiguous()
+            rhs_all = saved["asm_rhs64_fn"](
+                saved["jsrc"],
+                saved["ju"],
+                saved["e_in_x"],
+                saved["e_in_term"],
+                hinv_g_s,
+                hinv_g_t,
+                re_c,
+                ri_c,
+                saved["m_blocks"],
+            )
+            lam_all = saved["tbt_rhs64_fn"](saved["tbt_f64_saved"], rhs_all.contiguous())
+            dx, du, dx_term = saved["rec_p64_fn"](
+                hinv_g_s,
+                saved["hinv_in_s"],
+                saved["hinv_out_s"],
+                hinv_g_t,
+                saved["hinv_in_term"],
+                lam_all.contiguous(),
+                nu,
+            )
+            return dx, du, dx_term, lam_all
+        if saved.get("kind") == "bce_stacked_unified_f32":
+            q_c = _BpOps.unwrap(q_vec).contiguous()
+            r_c = _BpOps.unwrap(r_vec).contiguous()
+            gt_c = _BpOps.unwrap(g_term).contiguous()
+            re_c = _BpOps.unwrap(res_e).contiguous()
+            ri_c = _BpOps.unwrap(r_init).contiguous() if r_init is not None else None
+            f64_dt = q_c.dtype
+            ddx0, ddu0, ddxt0, dlam0 = self._solve_unified_rhs_f32(
+                saved, q_c, r_c, gt_c, re_c, ri_c
+            )
+            dx = ddx0.to(f64_dt).contiguous()
+            du = ddu0.to(f64_dt).contiguous()
+            dx_term = ddxt0.to(f64_dt).contiguous()
+            lam_all = dlam0.to(f64_dt).contiguous()
+            if self._ir_iters > 0:
+                b_sz = saved["batch"]
+                nx_u = saved["nx"]
+                r_init_arg = ri_c if ri_c is not None else gt_c.new_zeros((b_sz, nx_u))
+                r_term_arg = gt_c.new_zeros((b_sz, nx_u))
+                kkt_res_fn = saved["kkt_res_fn"]
+                for _ in range(self._ir_iters):
+                    rqx, rru, rqt, rdyn, rri, _ = kkt_res_fn(
+                        saved["q_mat"],
+                        saved["r_mat"],
+                        saved["m_mat"],
+                        q_c,
+                        r_c,
+                        saved["q_term"],
+                        gt_c,
+                        saved["jsrc"],
+                        saved["ju"],
+                        saved["jdst"],
+                        re_c,
+                        r_init_arg,
+                        r_term_arg,
+                        saved["primal_reg"],
+                        saved["dual_reg"],
+                        int(saved["has_init"]),
+                        0,
+                        dx,
+                        du,
+                        dx_term,
+                        lam_all,
+                    )
+                    ddx, ddu, ddxt, dlam = self._solve_unified_rhs_f32(
+                        saved, rqx, rru, rqt, rdyn, rri if saved["has_init"] else None
+                    )
+                    dx = (dx + ddx.to(f64_dt)).contiguous()
+                    du = (du + ddu.to(f64_dt)).contiguous()
+                    dx_term = (dx_term + ddxt.to(f64_dt)).contiguous()
+                    lam_all = (lam_all + dlam.to(f64_dt)).contiguous()
+            return dx, du, dx_term, lam_all
+        bk = self._backend
+        unwrap = _BpOps.unwrap
+        wrap = saved["wrap"]
+        nx = saved["nx"]
+        nu = saved["nu"]
+        ny = nx + nu
+        horizon = saved["horizon"]
+        batch = saved["batch"]
+        bt = batch * horizon
+        has_init = saved["has_init"]
+        has_term = saved["has_term"]
+        offset = saved["offset"]
+        m_blocks = saved["m_blocks"]
+        last_e = saved["last_e"]
+
+        res_e_t = unwrap(res_e)
+        g_s = unwrap(
+            bk.cat(
+                (wrap(unwrap(q_vec).reshape(bt, nx)), wrap(unwrap(r_vec).reshape(bt, nu))), dim=-1
+            )
+        )
+        gt_v = unwrap(g_term)
+        if saved.get("ld_h_f64") is not None and saved.get("ldlt_rhs64_fn") is not None:
+            ldlt_rhs64 = saved["ldlt_rhs64_fn"]
+            hinv_g_s = ldlt_rhs64(saved["ld_h_f64"], saved["inv_d_h_f64"], g_s.contiguous())
+            hinv_g_term = ldlt_rhs64(saved["ld_qt_f64"], saved["inv_d_qt_f64"], gt_v.contiguous())
+        else:
+            hinv_g_s = unwrap(bk.bmm(wrap(saved["h_s_inv"]), wrap(g_s.unsqueeze(-1)))).squeeze(-1)
+            hinv_g_term = unwrap(
+                bk.bmm(wrap(saved["q_term_inv"]), wrap(gt_v.unsqueeze(-1)))
+            ).squeeze(-1)
+        r_out_s = (
+            unwrap(bk.bmm(wrap(saved["e_out_s"]), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+        r_in_s = (
+            unwrap(bk.bmm(wrap(saved["e_in_s"]), wrap(hinv_g_s.unsqueeze(-1))))
+            .squeeze(-1)
+            .reshape(batch, horizon, nx)
+        )
+
+        rhs_all = res_e_t.new_zeros((batch, m_blocks, nx))
+        rhs_all[:, offset : offset + horizon] = res_e_t - r_out_s
+        if horizon > 1:
+            rhs_all[:, offset : offset + horizon - 1] = (
+                rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
+            )
+        if has_init:
+            rhs_all[:, 0] = unwrap(r_init) - r_in_s[:, 0]
+        rhs_all[:, last_e] = rhs_all[:, last_e] - unwrap(
+            bk.bmm(wrap(saved["e_in_term"]), wrap(hinv_g_term.unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            rhs_all[:, offset + horizon] = unwrap(r_term) - hinv_g_term
+
+        if saved["bcr_kind"] == "tbt_f64":
+            lam_all = saved["tbt_rhs64_fn"](saved["tbt_f64_saved"], rhs_all.contiguous())
+        elif saved["bcr_kind"] == "pbcr_f32_ir":
+            pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+            assert pbcr_runner is not None
+            lam_all = pbcr_runner(
+                saved["d_all_f32"],
+                saved["l_all_f32"],
+                saved["u_all_f32"],
+                rhs_all.float().contiguous(),
+            ).to(rhs_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    saved["d_all"], saved["l_all"], saved["u_all"], lam_all, wrap
+                )
+                dx32 = pbcr_runner(
+                    saved["d_all_f32"],
+                    saved["l_all_f32"],
+                    saved["u_all_f32"],
+                    res_ir.float().contiguous(),
+                )
+                lam_all = lam_all + dx32.to(rhs_all.dtype)
+        elif saved["bcr_kind"] == "tbt_f32_ir":
+            bt_runner = BlockCyclicElimination._block_thomas_runner
+            assert bt_runner is not None
+            lam_all = bt_runner(
+                saved["d_all_f32"],
+                saved["l_all_f32"],
+                saved["u_all_f32"],
+                rhs_all.float().contiguous(),
+                batch,
+                m_blocks,
+                nx,
+            ).to(rhs_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    saved["d_all"], saved["l_all"], saved["u_all"], lam_all, wrap
+                )
+                dx32 = bt_runner(
+                    saved["d_all_f32"],
+                    saved["l_all_f32"],
+                    saved["u_all_f32"],
+                    res_ir.float().contiguous(),
+                    batch,
+                    m_blocks,
+                    nx,
+                )
+                lam_all = lam_all + dx32.to(rhs_all.dtype)
+        elif saved["bcr_kind"] == "f32_ir":
+            bcr_factors = saved["bcr_factors"]
+            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all.float(), wrap).to(
+                rhs_all.dtype
+            )
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    saved["d_all"], saved["l_all"], saved["u_all"], lam_all, wrap
+                )
+                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
+                lam_all = lam_all + dx32.to(rhs_all.dtype)
+        else:
+            lam_all = self._solve_with_factors_batched(saved["bcr_factors"], rhs_all, wrap)
+
+        lam_in_s = hinv_g_s.new_zeros((batch, horizon, nx))
+        if has_init:
+            lam_in_s[:, 0] = lam_all[:, 0]
+        if horizon > 1:
+            lam_in_s[:, 1:] = lam_all[:, offset : offset + horizon - 1]
+        lam_out_s = lam_all[:, offset : offset + horizon]
+        dy_s = (
+            -hinv_g_s
+            - unwrap(bk.bmm(wrap(saved["hinv_in_s"]), wrap(lam_in_s.reshape(bt, nx, 1)))).squeeze(
+                -1
+            )
+            - unwrap(bk.bmm(wrap(saved["hinv_out_s"]), wrap(lam_out_s.reshape(bt, nx, 1)))).squeeze(
+                -1
+            )
+        ).reshape(batch, horizon, ny)
+        dx_term = -hinv_g_term - unwrap(
+            bk.bmm(wrap(saved["hinv_in_term"]), wrap(lam_all[:, last_e].unsqueeze(-1)))
+        ).squeeze(-1)
+        if has_term:
+            hinv_out_term = saved["hinv_out_term"]
+            assert hinv_out_term is not None
+            dx_term = dx_term - unwrap(
+                bk.bmm(wrap(hinv_out_term), wrap(lam_all[:, offset + horizon].unsqueeze(-1)))
+            ).squeeze(-1)
+        return dy_s[:, :, :nx], dy_s[:, :, nx:ny], dx_term, lam_all
 
     def _is_same_state_dim(self, nodes: list[NodeBlock]) -> tuple[bool, int]:
         nx = int(_BpOps.unwrap(nodes[0].Q).shape[1])

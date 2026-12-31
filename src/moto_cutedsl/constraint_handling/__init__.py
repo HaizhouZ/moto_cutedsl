@@ -22,6 +22,7 @@ from moto_cutedsl.constraint_handling.model import (
     PmmInequality,
     PmmParamUpdate,
     ProximalParamUpdate,
+    SocpConeHandling,
 )
 
 __all__ = [
@@ -44,4 +45,5 @@ __all__ = [
     "PmmInequality",
     "PmmParamUpdate",
     "ProximalParamUpdate",
+    "SocpConeHandling",
 ]

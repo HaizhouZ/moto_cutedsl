@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 from kCuteDSL.aot import AotCompiler, CudaGraphRunner, CudaStream
 from kCuteDSL.contracts import ContractBase
-from kCuteDSL.types import CuteStreamLike, CuteTensorLike
+from kCuteDSL.types import CuteStreamLike, CuteTensorLike, DType
 
 from moto_cutedsl.backward_pass import (
     BackwardPassFactory,
@@ -21,13 +21,21 @@ from moto_cutedsl.constraint_handling import (
     ConstraintHandlingSpec,
     EqualityHandling,
     InequalityHandling,
+    MehrotraBarrier,
 )
-from moto_cutedsl.globalization import MeritBacktrackGlobalization
-from moto_cutedsl.lqoc import SubBlockSolver
+from moto_cutedsl.globalization import (
+    FilterLineSearchGlobalization,
+    MeritBacktrackGlobalization,
+)
+from moto_cutedsl.lqoc import CompositeSubBlockSolver, SubBlockSolver
 from moto_cutedsl.model import (
     BackwardPassBlockElimination,
     BlockLinalgBackend,
+    BoundaryFunc,
     CompiledPipelineGuard,
+    ConstraintFunc,
+    CostFunc,
+    DynamicsFunc,
     EdgeBlock,
     Globalization,
     LQOCSubBlockSolver,
@@ -35,10 +43,14 @@ from moto_cutedsl.model import (
     OCPGraph,
     OCPGraphEdge,
     Optimizer,
+    ProblemEdge,
     ProblemFormulation,
+    ProblemNode,
     StateView,
     SymmetricLdltSolver,
+    TerminalCostFunc,
     VariableSpec,
+    ZeroOrderFunctions,
 )
 from moto_cutedsl.optimizers.fused import (
     AotBatchedGemmKernel,
@@ -375,6 +387,16 @@ class LqOptimizer(Optimizer, ContractBase):
     def backward_pass(self) -> BackwardPassBlockElimination | None:
         return self._backward_pass
 
+    def make_aot_bce_runners(self, stream_box: dict[str, Any]) -> tuple[Any, Any]:
+        """Build zero-alloc AOT ``SmemLdltF64`` + ``TwistedBt`` runners bound to ``stream_box``."""
+        fn: Any = getattr(self._lqoc, "make_aot_bce_runners", None)
+        if not callable(fn):
+            raise RuntimeError(
+                f"Underlying solver {type(self._lqoc).__name__} does not support AOT BCE runners."
+            )
+        pair: Any = fn(stream_box)
+        return pair[0], pair[1]
+
     def _stream(self, stream: CuteStreamLike | None) -> CuteStreamLike:
         if self._backend is not None:
             return self._backend.current_stream(stream)
@@ -450,11 +472,20 @@ class LqOptimizer(Optimizer, ContractBase):
             if self._globalization is not None
             else MeritBacktrackGlobalization()
         )
-        res = glob.run(
-            self._lqoc,
-            max_iters=self._spec.max_sqp_iters,
-            stream=cu_stream,
-        )
+        res: Any = None
+        if isinstance(self._backward_pass, BlockCyclicElimination):
+            with _AotBceRunnerScope(self._lqoc, cu_stream):
+                res = glob.run(
+                    self._lqoc,
+                    max_iters=self._spec.max_sqp_iters,
+                    stream=cu_stream,
+                )
+        else:
+            res = glob.run(
+                self._lqoc,
+                max_iters=self._spec.max_sqp_iters,
+                stream=cu_stream,
+            )
         assert isinstance(res, OptimizationResult)
         self._last_result = res
         self._steps = res.metrics.iterations
@@ -1080,6 +1111,25 @@ class FactorExpr(ContractBase):
         diff = self.__sub__(other) if not (isinstance(other, (int, float)) and other == 0) else self
         return FactorConstraint(expr=diff, kind="ge")
 
+    def __matmul__(self, other: object) -> FactorExpr:
+        if len(self._terms) != 1 or self._terms[0].kind != "lin":
+            return NotImplemented
+        target: Any = other[:] if isinstance(other, FactorVarSeq) else other
+        if not isinstance(target, (FactorVar, FactorVarSlice)):
+            return NotImplemented
+        t0 = self._terms[0]
+        return FactorExpr(
+            (
+                _FactorTerm(
+                    kind="pair",
+                    var_a=t0.var_a,
+                    var_b=target,
+                    data=t0.data,
+                    coeff=t0.coeff,
+                ),
+            )
+        )
+
 
 class _FactorRowExpr(ContractBase):
     """Intermediate row expression ``v.T @ M`` awaiting ``@ v2``."""
@@ -1390,6 +1440,8 @@ class FactorSolution(ContractBase):
         iterations: int = 1,
         max_eq_residual: float = 0.0,
         max_stat_residual: float = 0.0,
+        max_ineq_violation: float = 0.0,
+        max_compl_residual: float = 0.0,
     ) -> None:
         super().__init__()
         self._values = values
@@ -1405,6 +1457,16 @@ class FactorSolution(ContractBase):
         self._iterations = iterations
         self._max_eq_residual = max_eq_residual
         self._max_stat_residual = max_stat_residual
+        self._max_ineq_violation = max_ineq_violation
+        self._max_compl_residual = max_compl_residual
+
+    @property
+    def max_ineq_violation(self) -> float:
+        return self._max_ineq_violation
+
+    @property
+    def max_compl_residual(self) -> float:
+        return self._max_compl_residual
 
     @property
     def plan(self) -> ExecutionDispatchPlan:
@@ -1972,7 +2034,7 @@ class FactorGraph(ContractBase):
         autotune: bool = False,
         tuning_table: dict[str, dict[str, Any]] | None = None,
         stream: object = None,
-    ) -> CompiledFactorGraph:
+    ) -> CompiledFactorGraph | CompiledConstrainedGraph:
         """Zero-config compile: infer topology, select kernels via ``HardwareSpec``, AOT-compile."""
         target_hw = (
             HardwareSpec.from_dict(hw)
@@ -1982,6 +2044,15 @@ class FactorGraph(ContractBase):
         cfg = config if config is not None else SolverConfig()
         topology = self._infer_topology()
         _ = autotune
+        has_ineq = any(c.kind in ("le", "ge") for c in self._constraints)
+        has_per_constraint = any(c.handling is not None for c in self._constraints)
+        if topology != "symbolic_nlp" and (has_ineq or has_per_constraint):
+            return CompiledConstrainedGraph.compile(
+                self,
+                config=cfg,
+                hw=target_hw,
+                stream=stream,
+            )
         return CompiledFactorGraph(
             graph=self,
             topology=topology,
@@ -2205,6 +2276,10 @@ class CompiledFactorGraph(ContractBase):
     @property
     def last_hessian(self) -> Any:
         return self._last_hessian
+
+    @property
+    def last_result(self) -> OptimizationResult | None:
+        return None
 
     def _resolve_stream(self, stream: object) -> CudaStream:
         st = stream if stream is not None else self._stream
@@ -2955,8 +3030,1678 @@ class CompiledFactorGraph(ContractBase):
         raise ValueError(f"Unsupported topology {self._topology!r}.")
 
 
+class _GpuTensorHandle(ContractBase):
+    """Thin zero-torch ``CuteTensorLike`` handle wrapping a duck-typed device tensor."""
+
+    def __init__(self, tensor: Any) -> None:
+        super().__init__()
+        self._tensor = tensor
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(int(d) for d in self._tensor.shape)
+
+    def view(self, *args: Any) -> _GpuTensorHandle:
+        return _GpuTensorHandle(self._tensor.view(*args))
+
+    def __getitem__(self, idx: Any) -> Any:
+        sub: Any = self._tensor[idx]
+        if hasattr(sub, "shape") and hasattr(sub, "device"):
+            return _GpuTensorHandle(sub)
+        return sub
+
+    def __setitem__(self, idx: Any, value: Any) -> None:
+        self._tensor[idx] = value.unwrap() if isinstance(value, _GpuTensorHandle) else value
+
+    def __float__(self) -> float:
+        return float(self._tensor.item())
+
+    def unwrap(self) -> Any:
+        return self._tensor
+
+
+class _FgTensorOps(ContractBase):
+    """Pure duck-typed tensor broadcast and unwrap utilities (zero ``import torch``)."""
+
+    @staticmethod
+    def unwrap(handle: Any) -> Any:
+        fn = getattr(handle, "unwrap", None)
+        return fn() if callable(fn) else handle
+
+    @staticmethod
+    def write_back(dst: CuteTensorLike, val: Any) -> None:
+        raw = _FgTensorOps.unwrap(dst)
+        raw.copy_(val.to(dtype=raw.dtype, device=raw.device))
+
+    @staticmethod
+    def f64_dtype(ref: Any) -> Any:
+        return ref.double().dtype
+
+    @staticmethod
+    def to_f64(data: Any, ref: Any) -> Any:
+        raw = _FgTensorOps.unwrap(data)
+        f64 = _FgTensorOps.f64_dtype(ref)
+        if hasattr(raw, "to") and hasattr(raw, "shape"):
+            return raw.to(dtype=f64, device=ref.device)
+        if isinstance(raw, (int, float)):
+            return ref.new_full((1,), float(raw), dtype=f64, device=ref.device)
+        return ref.new_tensor(raw, dtype=f64, device=ref.device)
+
+    @staticmethod
+    def broadcast_mat_bt(
+        data: Any,
+        coeff: float,
+        batch: int,
+        horizon: int,
+        rows: int,
+        cols: int,
+        ref: Any,
+    ) -> Any:
+        """Broadcast matrix data to ``(B, T, rows, cols)`` in float64 on ``ref.device``."""
+        f64 = _FgTensorOps.f64_dtype(ref)
+        if data is None:
+            if rows != cols:
+                raise ValueError(
+                    f"Implicit identity term requires square shape, got ({rows}, {cols})."
+                )
+            eye = ref.new_zeros((rows, cols), dtype=f64, device=ref.device)
+            eye.fill_diagonal_(float(coeff))
+            return eye.unsqueeze(0).unsqueeze(0).expand(batch, horizon, rows, cols).contiguous()
+        t = _FgTensorOps.to_f64(data, ref) * float(coeff)
+        nd = len(t.shape)
+        if nd == 2:
+            if int(t.shape[0]) != rows or int(t.shape[1]) != cols:
+                raise ValueError(
+                    f"Expected matrix shape ({rows}, {cols}), got {tuple(int(d) for d in t.shape)}."
+                )
+            return t.unsqueeze(0).unsqueeze(0).expand(batch, horizon, rows, cols).contiguous()
+        if nd == 3:
+            if int(t.shape[1]) != rows or int(t.shape[2]) != cols:
+                raise ValueError(
+                    f"Expected (*, {rows}, {cols}), got {tuple(int(d) for d in t.shape)}."
+                )
+            d0 = int(t.shape[0])
+            if d0 == horizon:
+                return t.unsqueeze(0).expand(batch, horizon, rows, cols).contiguous()
+            if d0 == batch:
+                return t.unsqueeze(1).expand(batch, horizon, rows, cols).contiguous()
+            if d0 == batch * horizon:
+                return t.reshape(batch, horizon, rows, cols).contiguous()
+            raise ValueError(
+                f"Cannot broadcast 3D matrix {tuple(int(d) for d in t.shape)} "
+                f"to (B={batch}, T={horizon}, {rows}, {cols})."
+            )
+        if nd == 4:
+            if tuple(int(d) for d in t.shape) != (batch, horizon, rows, cols):
+                raise ValueError(
+                    f"Expected ({batch}, {horizon}, {rows}, {cols}), "
+                    f"got {tuple(int(d) for d in t.shape)}."
+                )
+            return t.contiguous()
+        raise ValueError(
+            f"Unsupported matrix rank {nd} for shape {tuple(int(d) for d in t.shape)}."
+        )
+
+    @staticmethod
+    def broadcast_vec_bt(
+        data: Any,
+        coeff: float,
+        batch: int,
+        horizon: int,
+        dim: int,
+        ref: Any,
+    ) -> Any:
+        """Broadcast vector/scalar data to ``(B, T, dim)`` in float64 on ``ref.device``."""
+        f64 = _FgTensorOps.f64_dtype(ref)
+        if isinstance(data, (int, float)):
+            return ref.new_full(
+                (batch, horizon, dim), float(data) * float(coeff), dtype=f64, device=ref.device
+            )
+        t = _FgTensorOps.to_f64(data, ref) * float(coeff)
+        if len(t.shape) == 0 or (len(t.shape) == 1 and int(t.shape[0]) == 1):
+            return t.reshape(1, 1, 1).expand(batch, horizon, dim).contiguous()
+        if len(t.shape) == 2 and int(t.shape[1]) == 1 and int(t.shape[0]) == dim:
+            t = t.squeeze(1)
+        nd = len(t.shape)
+        if nd == 1:
+            if int(t.shape[0]) != dim:
+                raise ValueError(f"Expected vector length {dim}, got {int(t.shape[0])}.")
+            return t.unsqueeze(0).unsqueeze(0).expand(batch, horizon, dim).contiguous()
+        if nd == 2:
+            d0, d1 = int(t.shape[0]), int(t.shape[1])
+            if d1 != dim:
+                raise ValueError(f"Expected (*, {dim}), got ({d0}, {d1}).")
+            if d0 == horizon:
+                return t.unsqueeze(0).expand(batch, horizon, dim).contiguous()
+            if d0 == batch:
+                return t.unsqueeze(1).expand(batch, horizon, dim).contiguous()
+            if d0 == batch * horizon:
+                return t.reshape(batch, horizon, dim).contiguous()
+            raise ValueError(
+                f"Cannot broadcast 2D vector ({d0}, {d1}) to (B={batch}, T={horizon}, {dim})."
+            )
+        if nd == 3:
+            if tuple(int(d) for d in t.shape) != (batch, horizon, dim):
+                raise ValueError(
+                    f"Expected ({batch}, {horizon}, {dim}), got {tuple(int(d) for d in t.shape)}."
+                )
+            return t.contiguous()
+        raise ValueError(
+            f"Unsupported vector rank {nd} for shape {tuple(int(d) for d in t.shape)}."
+        )
+
+    @staticmethod
+    def broadcast_mat_b(data: Any, coeff: float, batch: int, rows: int, cols: int, ref: Any) -> Any:
+        """Broadcast matrix data to ``(B, rows, cols)`` in float64 on ``ref.device``."""
+        f64 = _FgTensorOps.f64_dtype(ref)
+        if data is None:
+            if rows != cols:
+                raise ValueError(
+                    f"Implicit identity term requires square shape, got ({rows}, {cols})."
+                )
+            eye = ref.new_zeros((rows, cols), dtype=f64, device=ref.device)
+            eye.fill_diagonal_(float(coeff))
+            return eye.unsqueeze(0).expand(batch, rows, cols).contiguous()
+        t = _FgTensorOps.to_f64(data, ref) * float(coeff)
+        nd = len(t.shape)
+        if nd == 2:
+            if int(t.shape[0]) != rows or int(t.shape[1]) != cols:
+                raise ValueError(
+                    f"Expected matrix shape ({rows}, {cols}), got {tuple(int(d) for d in t.shape)}."
+                )
+            return t.unsqueeze(0).expand(batch, rows, cols).contiguous()
+        if nd == 3:
+            if tuple(int(d) for d in t.shape) != (batch, rows, cols):
+                raise ValueError(
+                    f"Expected ({batch}, {rows}, {cols}), got {tuple(int(d) for d in t.shape)}."
+                )
+            return t.contiguous()
+        raise ValueError(
+            f"Unsupported matrix rank {nd} for shape {tuple(int(d) for d in t.shape)}."
+        )
+
+    @staticmethod
+    def broadcast_vec_b(data: Any, coeff: float, batch: int, dim: int, ref: Any) -> Any:
+        """Broadcast vector/scalar data to ``(B, dim)`` in float64 on ``ref.device``."""
+        f64 = _FgTensorOps.f64_dtype(ref)
+        if isinstance(data, (int, float)):
+            return ref.new_full(
+                (batch, dim), float(data) * float(coeff), dtype=f64, device=ref.device
+            )
+        t = _FgTensorOps.to_f64(data, ref) * float(coeff)
+        if len(t.shape) == 0 or (len(t.shape) == 1 and int(t.shape[0]) == 1):
+            return t.reshape(1, 1).expand(batch, dim).contiguous()
+        if len(t.shape) == 2 and int(t.shape[1]) == 1 and int(t.shape[0]) == dim:
+            t = t.squeeze(1)
+        if len(t.shape) == 1:
+            if int(t.shape[0]) != dim:
+                raise ValueError(f"Expected vector length {dim}, got {int(t.shape[0])}.")
+            return t.unsqueeze(0).expand(batch, dim).contiguous()
+        if len(t.shape) == 2:
+            if tuple(int(d) for d in t.shape) != (batch, dim):
+                raise ValueError(
+                    f"Expected ({batch}, {dim}), got {tuple(int(d) for d in t.shape)}."
+                )
+            return t.contiguous()
+        raise ValueError(
+            f"Unsupported vector rank {len(t.shape)} for shape {tuple(int(d) for d in t.shape)}."
+        )
+
+    @staticmethod
+    def infer_rows(terms: tuple[Any, ...], fallback_dim: int) -> int:
+        """Infer constraint row count from affine and constant terms."""
+        for t in terms:
+            if t.kind == "aff" and t.data is not None:
+                sh = getattr(t.data, "shape", None)
+                if sh is not None and len(sh) >= 2:
+                    return int(sh[-2])
+        for t in terms:
+            if t.kind == "const" and not isinstance(t.data, (int, float)):
+                sh = getattr(t.data, "shape", None)
+                if sh is not None and len(sh) >= 1 and int(sh[-1]) > 1:
+                    return int(sh[-1])
+        return fallback_dim
+
+    @staticmethod
+    def find_ref_tensor(graph: Any) -> Any:
+        """Locate a CUDA/device tensor inside graph objectives or constraints."""
+        for expr in graph.objectives:
+            for t in expr.terms:
+                raw = _FgTensorOps.unwrap(t.data)
+                if raw is not None and hasattr(raw, "new_zeros") and hasattr(raw, "device"):
+                    return raw
+        for c in graph.constraints:
+            for t in c.expr.terms:
+                raw = _FgTensorOps.unwrap(t.data)
+                if raw is not None and hasattr(raw, "new_zeros") and hasattr(raw, "device"):
+                    return raw
+        raise ValueError(
+            "FactorGraph contains no tensor data; supply device tensors in objectives/constraints."
+        )
+
+    @staticmethod
+    def split_handling(
+        handling: Any, *, is_equality: bool
+    ) -> EqualityHandling | InequalityHandling:
+        """Extract the axis-specific handler from a handler or ``ConstraintHandlingSpec``."""
+        if isinstance(handling, ConstraintHandlingSpec):
+            return handling.equality if is_equality else handling.inequality
+        if is_equality and isinstance(handling, EqualityHandling):
+            return handling
+        if not is_equality and isinstance(handling, InequalityHandling):
+            return handling
+        expected = "EqualityHandling" if is_equality else "InequalityHandling"
+        raise TypeError(
+            f"Expected {expected} or ConstraintHandlingSpec, got {type(handling).__name__}."
+        )
+
+
+class _DuckIpmBlockBackend(ContractBase):
+    """Zero-torch duck-typed GPU ``BlockLinalgBackend`` for ``SubBlockSolver``."""
+
+    def __init__(self, ref_tensor: Any, stream: CudaStream | None) -> None:
+        super().__init__()
+        self._ref = ref_tensor
+        self._default_stream = stream
+
+    def _dtype_obj(self, dtype: str) -> Any:
+        if dtype == "float64":
+            return self._ref.double().dtype
+        if dtype == "float32":
+            return self._ref.float().dtype
+        raise ValueError(f"Unsupported dtype {dtype!r}; expected 'float32' or 'float64'.")
+
+    def _dev(self, device: object) -> object:
+        return device if device is not None else self._ref.device
+
+    def device_of(self, handle: CuteTensorLike) -> object:
+        return getattr(_FgTensorOps.unwrap(handle), "device", None)
+
+    def zeros(self, shape: tuple[int, ...], *, dtype: str, device: object) -> _GpuTensorHandle:
+        return _GpuTensorHandle(
+            self._ref.new_zeros(shape, dtype=self._dtype_obj(dtype), device=self._dev(device))
+        )
+
+    def ones(self, shape: tuple[int, ...], *, dtype: str, device: object) -> _GpuTensorHandle:
+        return _GpuTensorHandle(
+            self._ref.new_ones(shape, dtype=self._dtype_obj(dtype), device=self._dev(device))
+        )
+
+    def full(
+        self, shape: tuple[int, ...], value: float, *, dtype: str, device: object
+    ) -> _GpuTensorHandle:
+        return _GpuTensorHandle(
+            self._ref.new_full(
+                shape, float(value), dtype=self._dtype_obj(dtype), device=self._dev(device)
+            )
+        )
+
+    def eye(self, n: int, *, dtype: str, device: object) -> _GpuTensorHandle:
+        out = self._ref.new_zeros((n, n), dtype=self._dtype_obj(dtype), device=self._dev(device))
+        out.fill_diagonal_(1.0)
+        return _GpuTensorHandle(out)
+
+    def bmm(self, a: CuteTensorLike, b: CuteTensorLike) -> _GpuTensorHandle:
+        raw_a = _FgTensorOps.unwrap(a)
+        raw_b = _FgTensorOps.unwrap(b)
+        if len(raw_a.shape) == 3 and len(raw_b.shape) == 3:
+            return _GpuTensorHandle(raw_a.bmm(raw_b))
+        return _GpuTensorHandle(raw_a @ raw_b)
+
+    def solve(self, a: CuteTensorLike, b: CuteTensorLike) -> _GpuTensorHandle:
+        raw_a = _FgTensorOps.unwrap(a).contiguous()
+        raw_b = _FgTensorOps.unwrap(b).contiguous()
+        vec_rhs = len(raw_b.shape) == len(raw_a.shape) - 1
+        rhs_in = raw_b.unsqueeze(-1) if vec_rhs else raw_b
+        sol = raw_a.inverse() @ rhs_in
+        return _GpuTensorHandle(sol.squeeze(-1) if vec_rhs else sol)
+
+    def cat(self, tensors: tuple[CuteTensorLike, ...], dim: int) -> _GpuTensorHandle:
+        raw = [_FgTensorOps.unwrap(t) for t in tensors]
+        first = raw[0]
+        nd = len(first.shape)
+        ax = dim if dim >= 0 else nd + dim
+        sizes = [int(t.shape[ax]) for t in raw]
+        out_shape = [int(d) for d in first.shape]
+        out_shape[ax] = sum(sizes)
+        out = first.new_empty(tuple(out_shape))
+        pos = 0
+        for t, sz in zip(raw, sizes, strict=True):
+            slc = [slice(None)] * nd
+            slc[ax] = slice(pos, pos + sz)
+            out[tuple(slc)] = t
+            pos += sz
+        return _GpuTensorHandle(out)
+
+    def arange(self, start: int, end: int, *, device: object) -> _GpuTensorHandle:
+        i64_dt = self._ref.new_empty((1,)).long().dtype
+        return _GpuTensorHandle(
+            self._ref.new_tensor(list(range(start, end)), dtype=i64_dt, device=self._dev(device))
+        )
+
+    def current_stream(self, stream: CuteStreamLike | None) -> CudaStream:
+        if stream is None:
+            return (
+                self._default_stream if self._default_stream is not None else CudaStream.current()
+            )
+        if isinstance(stream, CudaStream):
+            return stream
+        return CudaStream.from_raw(stream)
+
+    def launch_hippo_update(
+        self,
+        kernel: object,
+        compiled_cache: object,
+        y: CuteTensorLike,
+        lam: CuteTensorLike,
+        s: CuteTensorLike,
+        z: CuteTensorLike,
+        mu: CuteTensorLike,
+        dy: CuteTensorLike,
+        dlam: CuteTensorLike,
+        ds: CuteTensorLike,
+        dz: CuteTensorLike,
+        alpha_p: CuteTensorLike,
+        alpha_d: CuteTensorLike,
+        comp_gap: CuteTensorLike,
+        batch_size: int,
+        ny: int,
+        ne: int,
+        ni: int,
+        stream: CuteStreamLike,
+    ) -> object:
+        """Execute exact in-place primal-dual IPM update on flat GPU buffers (zero sync)."""
+        _resolved_stream = self.current_stream(stream)
+        spec = getattr(kernel, "spec", None)
+        mu_min = float(getattr(spec, "mu_min", 1e-8))
+        mu_shrink = float(getattr(spec, "mu_shrink", 0.5))
+        barrier_factor = float(getattr(spec, "barrier_factor", 0.2))
+
+        ap_t = _FgTensorOps.unwrap(alpha_p).unsqueeze(-1)
+        ad_t = _FgTensorOps.unwrap(alpha_d).unsqueeze(-1)
+        if ny > 0:
+            y_v = _FgTensorOps.unwrap(y).view(batch_size, ny)
+            dy_v = _FgTensorOps.unwrap(dy).view(batch_size, ny)
+            y_v.add_(ap_t * dy_v)
+        if ne > 0:
+            lam_v = _FgTensorOps.unwrap(lam).view(batch_size, ne)
+            dlam_v = _FgTensorOps.unwrap(dlam).view(batch_size, ne)
+            lam_v.add_(ad_t * dlam_v)
+        if ni > 0:
+            s_v = _FgTensorOps.unwrap(s).view(batch_size, ni)
+            ds_v = _FgTensorOps.unwrap(ds).view(batch_size, ni)
+            s_v.copy_((s_v + ap_t * ds_v).clamp_min(1e-12))
+            z_v = _FgTensorOps.unwrap(z).view(batch_size, ni)
+            dz_v = _FgTensorOps.unwrap(dz).view(batch_size, ni)
+            z_v.copy_((z_v + ad_t * dz_v).clamp_min(1e-12))
+
+        mu_t = _FgTensorOps.unwrap(mu)
+        gap_t = _FgTensorOps.unwrap(comp_gap)
+        mu_next = (mu_t * mu_shrink).minimum(gap_t * barrier_factor).clamp_min(mu_min)
+        mu_t.copy_(mu_next)
+        return compiled_cache if compiled_cache is not None else _resolved_stream
+
+
+class _FgNodeStub(ZeroOrderFunctions, ContractBase):
+    """Minimal node topology descriptor for ``ProblemFormulation``."""
+
+    def __init__(self, nx: int, nu: int) -> None:
+        super().__init__()
+        self._x_spec = VariableSpec(name="x", shape=(nx,), dtype=DType.FLOAT64)
+        self._u_spec = VariableSpec(name="u", shape=(nu,), dtype=DType.FLOAT64)
+
+    def state_spec(self) -> VariableSpec:
+        return self._x_spec
+
+    def input_spec(self) -> VariableSpec:
+        return self._u_spec
+
+    def dynamics(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        params: CuteTensorLike,
+        out_next_state: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        raise NotImplementedError(
+            f"Use stage small-func contracts (state={state}, control={control}, "
+            f"params={params}, out={out_next_state}, stream={stream})."
+        )
+
+    def constraints(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        params: CuteTensorLike,
+        out_residual: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        raise NotImplementedError(
+            f"Use stage small-func contracts (state={state}, control={control}, "
+            f"params={params}, out={out_residual}, stream={stream})."
+        )
+
+    def cost(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        params: CuteTensorLike,
+        out_cost: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        raise NotImplementedError(
+            f"Use stage small-func contracts (state={state}, control={control}, "
+            f"params={params}, out={out_cost}, stream={stream})."
+        )
+
+
+class _FgLinearDyn(DynamicsFunc, ContractBase):
+    """Affine stage dynamics ``x' = A x + B u + d``."""
+
+    def __init__(self, a_mat: Any, b_mat: Any, d_vec: Any) -> None:
+        super().__init__()
+        self._a = a_mat
+        self._b = b_mat
+        self._d = d_vec
+
+    def eval_and_linearize(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        out_next_state: CuteTensorLike,
+        out_jac_state: CuteTensorLike,
+        out_jac_control: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        if isinstance(stream, CudaStream) and stream.handle < 0:
+            raise ValueError("_FgLinearDyn received invalid negative CudaStream handle.")
+        x = _FgTensorOps.unwrap(state)
+        u = _FgTensorOps.unwrap(control)
+        ax = self._a.bmm(x.unsqueeze(-1)).squeeze(-1)
+        bu = self._b.bmm(u.unsqueeze(-1)).squeeze(-1)
+        _FgTensorOps.write_back(out_next_state, ax + bu + self._d)
+        _FgTensorOps.write_back(out_jac_state, self._a)
+        _FgTensorOps.write_back(out_jac_control, self._b)
+
+
+class _FgQuadCost(CostFunc, ContractBase):
+    """Stage quadratic cost ``0.5 (x^T Q x + u^T R u) + x^T M u + q^T x + r^T u``."""
+
+    def __init__(self, q_mat: Any, r_mat: Any, m_mat: Any | None, q_vec: Any, r_vec: Any) -> None:
+        super().__init__()
+        self._q_mat = q_mat
+        self._r_mat = r_mat
+        self._m_mat = m_mat
+        self._q_vec = q_vec
+        self._r_vec = r_vec
+
+    def eval_quad(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        out_cost: CuteTensorLike,
+        out_grad_state: CuteTensorLike,
+        out_grad_control: CuteTensorLike,
+        out_hess_state: CuteTensorLike,
+        out_hess_control: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        if isinstance(stream, CudaStream) and stream.handle < 0:
+            raise ValueError("_FgQuadCost received invalid negative CudaStream handle.")
+        x = _FgTensorOps.unwrap(state)
+        u = _FgTensorOps.unwrap(control)
+        qx = self._q_mat.bmm(x.unsqueeze(-1)).squeeze(-1)
+        ru = self._r_mat.bmm(u.unsqueeze(-1)).squeeze(-1)
+        gx = qx + self._q_vec
+        gu = ru + self._r_vec
+        cost = (
+            0.5 * ((x * qx).sum(dim=1) + (u * ru).sum(dim=1))
+            + (self._q_vec * x).sum(dim=1)
+            + (self._r_vec * u).sum(dim=1)
+        )
+        if self._m_mat is not None:
+            mu = self._m_mat.bmm(u.unsqueeze(-1)).squeeze(-1)
+            mtx = self._m_mat.transpose(-1, -2).bmm(x.unsqueeze(-1)).squeeze(-1)
+            gx = gx + mu
+            gu = gu + mtx
+            cost = cost + (x * mu).sum(dim=1)
+        _FgTensorOps.write_back(out_cost, cost)
+        _FgTensorOps.write_back(out_grad_state, gx)
+        _FgTensorOps.write_back(out_grad_control, gu)
+        _FgTensorOps.write_back(out_hess_state, self._q_mat)
+        _FgTensorOps.write_back(out_hess_control, self._r_mat)
+
+
+class _FgTermCost(TerminalCostFunc, ContractBase):
+    """Terminal quadratic cost ``0.5 x_T^T Q_T x_T + q_T^T x_T``."""
+
+    def __init__(self, q_mat: Any, q_vec: Any) -> None:
+        super().__init__()
+        self._q_mat = q_mat
+        self._q_vec = q_vec
+
+    def eval_quad(
+        self,
+        state: CuteTensorLike,
+        out_cost: CuteTensorLike,
+        out_grad: CuteTensorLike,
+        out_hess: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        if isinstance(stream, CudaStream) and stream.handle < 0:
+            raise ValueError("_FgTermCost received invalid negative CudaStream handle.")
+        x = _FgTensorOps.unwrap(state)
+        qx = self._q_mat.bmm(x.unsqueeze(-1)).squeeze(-1)
+        _FgTensorOps.write_back(out_cost, 0.5 * (x * qx).sum(dim=1) + (self._q_vec * x).sum(dim=1))
+        _FgTensorOps.write_back(out_grad, qx + self._q_vec)
+        _FgTensorOps.write_back(out_hess, self._q_mat)
+
+
+class _FgInitBoundary(BoundaryFunc, ContractBase):
+    """Initial or terminal state anchor ``x = x_target``."""
+
+    def __init__(self, target_tensor: Any) -> None:
+        super().__init__()
+        self._target = _GpuTensorHandle(target_tensor)
+
+    def target(self) -> CuteTensorLike:
+        return self._target
+
+
+class _FgLinearIneq(ConstraintFunc, ContractBase):
+    """Stacked stage affine inequality ``C_x x + C_u u + b <= 0``."""
+
+    def __init__(self, name: str, c_x: Any, c_u: Any, b_vec: Any) -> None:
+        super().__init__()
+        self._name = name
+        self._c_x = c_x
+        self._c_u = c_u
+        self._b = b_vec
+        self._ni = int(b_vec.shape[1])
+
+    def residual_spec(self) -> VariableSpec:
+        return VariableSpec(name=self._name, shape=(self._ni,), dtype=DType.FLOAT64)
+
+    def eval_and_linearize(
+        self,
+        state: CuteTensorLike,
+        control: CuteTensorLike,
+        out_residual: CuteTensorLike,
+        out_jac_state: CuteTensorLike,
+        out_jac_control: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        if isinstance(stream, CudaStream) and stream.handle < 0:
+            raise ValueError("_FgLinearIneq received invalid negative CudaStream handle.")
+        x = _FgTensorOps.unwrap(state)
+        u = _FgTensorOps.unwrap(control)
+        cx_x = self._c_x.bmm(x.unsqueeze(-1)).squeeze(-1)
+        cu_u = self._c_u.bmm(u.unsqueeze(-1)).squeeze(-1)
+        _FgTensorOps.write_back(out_residual, cx_x + cu_u + self._b)
+        _FgTensorOps.write_back(out_jac_state, self._c_x)
+        _FgTensorOps.write_back(out_jac_control, self._c_u)
+
+
+class _CrossBlockInjector(ContractBase):
+    """Injects cross-Hessian ``M_t`` into built ``NodeBlock`` objects."""
+
+    @staticmethod
+    def inject(nodes: list[Any], m_seq: Any) -> list[Any]:
+        if m_seq is None:
+            return nodes
+
+        horizon = int(m_seq.shape[1])
+        out: list[Any] = []
+        for idx, nd in enumerate(nodes):
+            if idx < horizon:
+                out.append(
+                    NodeBlock(
+                        node_name=nd.node_name,
+                        x=nd.x,
+                        u=nd.u,
+                        s=nd.s,
+                        z=nd.z,
+                        Q=nd.Q,
+                        R=nd.R,
+                        M=m_seq[:, idx],
+                        q=nd.q,
+                        r=nd.r,
+                        c_ineq=nd.c_ineq,
+                        C_x=nd.C_x,
+                        C_u=nd.C_u,
+                        cost=nd.cost,
+                        has_init_anchor=nd.has_init_anchor,
+                        r_init=nd.r_init,
+                        has_term_anchor=nd.has_term_anchor,
+                        r_term=nd.r_term,
+                    )
+                )
+            else:
+                out.append(nd)
+        return out
+
+
+class _FgSubBlockSolver(SubBlockSolver, ContractBase):
+    """``SubBlockSolver`` carrying exact stage cross-Hessian ``M`` blocks."""
+
+    def __init__(self, *args: Any, cross_hessian: Any = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cross_hessian = cross_hessian
+
+    def build_blocks(
+        self,
+        y_handle: CuteTensorLike,
+        lam_handle: CuteTensorLike | None,
+        s_handle: CuteTensorLike | None,
+        z_handle: CuteTensorLike | None,
+        *,
+        stream: CuteStreamLike,
+    ) -> tuple[list[Any], list[Any], Any, Any]:
+        nodes, edges, lam_init, lam_term = super().build_blocks(
+            y_handle, lam_handle, s_handle, z_handle, stream=stream
+        )
+        return _CrossBlockInjector.inject(nodes, self._cross_hessian), edges, lam_init, lam_term
+
+
+class _FgCompositeSubBlockSolver(CompositeSubBlockSolver, ContractBase):
+    """``CompositeSubBlockSolver`` carrying exact stage cross-Hessian ``M`` blocks."""
+
+    def __init__(self, *args: Any, cross_hessian: Any = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cross_hessian = cross_hessian
+
+    def build_blocks(
+        self,
+        y_handle: CuteTensorLike,
+        lam_handle: CuteTensorLike | None,
+        s_handle: CuteTensorLike | None,
+        z_handle: CuteTensorLike | None,
+        *,
+        stream: CuteStreamLike,
+    ) -> tuple[list[Any], list[Any], Any, Any]:
+        nodes, edges, lam_init, lam_term = super().build_blocks(
+            y_handle, lam_handle, s_handle, z_handle, stream=stream
+        )
+        return _CrossBlockInjector.inject(nodes, self._cross_hessian), edges, lam_init, lam_term
+
+
+class _OcpGraphParser(ContractBase):
+    """Parses vectorized multi-stage OCP ``FactorGraph`` into ``ProblemFormulation``."""
+
+    @staticmethod
+    def _is_seq_match(ref: Any, seq_name: str) -> bool:
+        return hasattr(ref, "seq_name") and ref.seq_name == seq_name
+
+    @staticmethod
+    def _is_term_var(ref: Any, seq_x: Any, horizon: int) -> bool:
+        if hasattr(ref, "seq_name"):
+            return (
+                ref.seq_name == seq_x.name
+                and int(ref.start) == horizon
+                and int(ref.stop) == horizon + 1
+            )
+        term_item = seq_x[horizon]
+        return hasattr(ref, "index") and ref.index == term_item.index
+
+    @staticmethod
+    def _is_init_var(ref: Any, seq_x: Any) -> bool:
+        if hasattr(ref, "seq_name"):
+            return ref.seq_name == seq_x.name and int(ref.start) == 0 and int(ref.stop) == 1
+        init_item = seq_x[0]
+        return hasattr(ref, "index") and ref.index == init_item.index
+
+    @staticmethod
+    def parse(
+        graph: Any,
+        backend: _DuckIpmBlockBackend,
+        ref: Any,
+    ) -> dict[str, Any]:
+        seqs = list(graph.declared_seqs.values())
+        if len(seqs) != 2:
+            raise ValueError(
+                f"Vectorized constrained OCP FactorGraph expects 2 sequences (x, u), "
+                f"got {len(seqs)}: {list(graph.declared_seqs.keys())}."
+            )
+        s0, s1 = seqs[0], seqs[1]
+        if len(s0) == len(s1) + 1:
+            seq_x, seq_u = s0, s1
+        elif len(s1) == len(s0) + 1:
+            seq_x, seq_u = s1, s0
+        else:
+            raise ValueError(
+                f"State/control sequence lengths must satisfy len(x) == len(u) + 1, "
+                f"got {s0.name}={len(s0)}, {s1.name}={len(s1)}."
+            )
+
+        batch = int(graph.batch_size)
+        horizon = len(seq_u)
+        nx = int(seq_x.dim)
+        nu = int(seq_u.dim)
+        f64 = _FgTensorOps.f64_dtype(ref)
+
+        q_mat = ref.new_zeros((batch, horizon, nx, nx), dtype=f64, device=ref.device)
+        r_mat = ref.new_zeros((batch, horizon, nu, nu), dtype=f64, device=ref.device)
+        m_mat: Any = None
+        q_vec = ref.new_zeros((batch, horizon, nx), dtype=f64, device=ref.device)
+        r_vec = ref.new_zeros((batch, horizon, nu), dtype=f64, device=ref.device)
+        q_term = ref.new_zeros((batch, nx, nx), dtype=f64, device=ref.device)
+        g_term = ref.new_zeros((batch, nx), dtype=f64, device=ref.device)
+        has_term_cost = False
+
+        for expr in graph.objectives:
+            for t in expr.terms:
+                va = t.var_a
+                vb = t.var_b
+                if t.kind == "quad":
+                    scale = 2.0 * float(t.coeff)
+                    if _OcpGraphParser._is_term_var(va, seq_x, horizon):
+                        q_term = q_term + _FgTensorOps.broadcast_mat_b(
+                            t.data, scale, batch, nx, nx, ref
+                        )
+                        has_term_cost = True
+                    elif _OcpGraphParser._is_seq_match(va, seq_x.name):
+                        q_mat = q_mat + _FgTensorOps.broadcast_mat_bt(
+                            t.data, scale, batch, horizon, nx, nx, ref
+                        )
+                    elif _OcpGraphParser._is_seq_match(va, seq_u.name):
+                        r_mat = r_mat + _FgTensorOps.broadcast_mat_bt(
+                            t.data, scale, batch, horizon, nu, nu, ref
+                        )
+                    else:
+                        raise ValueError(f"Unsupported quadratic term target: {va!r}.")
+                elif t.kind == "pair":
+                    if _OcpGraphParser._is_seq_match(
+                        va, seq_x.name
+                    ) and _OcpGraphParser._is_seq_match(vb, seq_u.name):
+                        m_add = _FgTensorOps.broadcast_mat_bt(
+                            t.data, float(t.coeff), batch, horizon, nx, nu, ref
+                        )
+                    elif _OcpGraphParser._is_seq_match(
+                        va, seq_u.name
+                    ) and _OcpGraphParser._is_seq_match(vb, seq_x.name):
+                        m_add = _FgTensorOps.broadcast_mat_bt(
+                            t.data, float(t.coeff), batch, horizon, nu, nx, ref
+                        ).transpose(-1, -2)
+                    else:
+                        raise ValueError(f"Unsupported cross term variables: ({va!r}, {vb!r}).")
+                    m_mat = m_add if m_mat is None else (m_mat + m_add)
+                elif t.kind in ("lin", "aff"):
+                    if _OcpGraphParser._is_term_var(va, seq_x, horizon):
+                        g_term = g_term + _FgTensorOps.broadcast_vec_b(
+                            t.data, float(t.coeff), batch, nx, ref
+                        )
+                        has_term_cost = True
+                    elif _OcpGraphParser._is_seq_match(va, seq_x.name):
+                        q_vec = q_vec + _FgTensorOps.broadcast_vec_bt(
+                            t.data, float(t.coeff), batch, horizon, nx, ref
+                        )
+                    elif _OcpGraphParser._is_seq_match(va, seq_u.name):
+                        r_vec = r_vec + _FgTensorOps.broadcast_vec_bt(
+                            t.data, float(t.coeff), batch, horizon, nu, ref
+                        )
+                    else:
+                        raise ValueError(f"Unsupported linear objective target: {va!r}.")
+                else:
+                    raise ValueError(f"Unsupported objective term kind {t.kind!r}.")
+
+        q_mat = 0.5 * (q_mat + q_mat.transpose(-1, -2))
+        r_mat = 0.5 * (r_mat + r_mat.transpose(-1, -2))
+        q_term = 0.5 * (q_term + q_term.transpose(-1, -2))
+
+        x0_target: Any = None
+        c_init_name: str | None = None
+        c_dyn_name: str | None = None
+        j_src: Any = None
+        j_u: Any = None
+        j_dst: Any = None
+        d_dyn: Any = None
+
+        ineq_meta: list[dict[str, Any]] = []
+        constraint_handlers: dict[str, Any] = {}
+        constraint_slices: dict[str, slice] = {}
+        ineq_cx_parts: list[Any] = []
+        ineq_cu_parts: list[Any] = []
+        ineq_b_parts: list[Any] = []
+        ineq_off = 0
+
+        for c in graph.constraints:
+            terms = c.expr.terms
+            if c.kind == "eq":
+                if any(_OcpGraphParser._is_init_var(t.var_a, seq_x) for t in terms):
+                    if c_init_name is not None:
+                        raise ValueError("Multiple initial-state anchor constraints declared.")
+                    coeff_x = 0.0
+                    rhs_sum = ref.new_zeros((batch, nx), dtype=f64, device=ref.device)
+                    for t in terms:
+                        if t.kind == "aff" and _OcpGraphParser._is_init_var(t.var_a, seq_x):
+                            if t.data is not None:
+                                raise ValueError(
+                                    f"Initial anchor {c.name!r} must be x[0] == x0 (no matrix)."
+                                )
+                            coeff_x += float(t.coeff)
+                        elif t.kind == "const":
+                            rhs_sum = rhs_sum + _FgTensorOps.broadcast_vec_b(
+                                t.data, float(t.coeff), batch, nx, ref
+                            )
+                        else:
+                            raise ValueError(f"Unsupported term {t.kind!r} in anchor {c.name!r}.")
+                    if abs(coeff_x) < 1e-12:
+                        raise ValueError(f"Anchor {c.name!r} has zero coefficient on x[0].")
+                    x0_target = -rhs_sum / coeff_x
+                    c_init_name = c.name
+                    if c.handling is not None:
+                        constraint_handlers[f"{c.name}"] = _FgTensorOps.split_handling(
+                            c.handling, is_equality=True
+                        )
+                    continue
+
+                if c_dyn_name is not None:
+                    raise ValueError("Multiple stage dynamics equality constraints declared.")
+                js = ref.new_zeros((batch, horizon, nx, nx), dtype=f64, device=ref.device)
+                ju = ref.new_zeros((batch, horizon, nx, nu), dtype=f64, device=ref.device)
+                jd = ref.new_zeros((batch, horizon, nx, nx), dtype=f64, device=ref.device)
+                dv = ref.new_zeros((batch, horizon, nx), dtype=f64, device=ref.device)
+                saw_dst = False
+                for t in terms:
+                    if t.kind == "const":
+                        dv = dv + _FgTensorOps.broadcast_vec_bt(
+                            t.data, float(t.coeff), batch, horizon, nx, ref
+                        )
+                    elif t.kind == "aff" and hasattr(t.var_a, "seq_name"):
+                        va = t.var_a
+                        if va.seq_name == seq_x.name and int(va.start) == 1:
+                            saw_dst = True
+                            jd = jd + _FgTensorOps.broadcast_mat_bt(
+                                t.data, float(t.coeff), batch, horizon, nx, nx, ref
+                            )
+                        elif va.seq_name == seq_x.name and int(va.start) == 0:
+                            js = js + _FgTensorOps.broadcast_mat_bt(
+                                t.data, float(t.coeff), batch, horizon, nx, nx, ref
+                            )
+                        elif va.seq_name == seq_u.name and int(va.start) == 0:
+                            ju = ju + _FgTensorOps.broadcast_mat_bt(
+                                t.data, float(t.coeff), batch, horizon, nx, nu, ref
+                            )
+                        else:
+                            raise ValueError(
+                                f"Unsupported slice {va!r} in dynamics constraint {c.name!r}."
+                            )
+                    else:
+                        raise ValueError(f"Unsupported term {t.kind!r} in dynamics {c.name!r}.")
+                if not saw_dst:
+                    raise ValueError(
+                        f"Dynamics constraint {c.name!r} must reference next state "
+                        f"{seq_x.name}[1:]."
+                    )
+                j_src, j_u, j_dst, d_dyn = js, ju, jd, dv
+                c_dyn_name = c.name
+                if c.handling is not None:
+                    constraint_handlers[c.name] = _FgTensorOps.split_handling(
+                        c.handling, is_equality=True
+                    )
+                continue
+
+            if c.kind in ("le", "ge"):
+                sign = 1.0 if c.kind == "le" else -1.0
+                m_i = _FgTensorOps.infer_rows(terms, max(nx, nu))
+                cx_i = ref.new_zeros((batch, horizon, m_i, nx), dtype=f64, device=ref.device)
+                cu_i = ref.new_zeros((batch, horizon, m_i, nu), dtype=f64, device=ref.device)
+                b_i = ref.new_zeros((batch, horizon, m_i), dtype=f64, device=ref.device)
+                for t in terms:
+                    eff_c = float(t.coeff) * sign
+                    if t.kind == "const":
+                        b_i = b_i + _FgTensorOps.broadcast_vec_bt(
+                            t.data, eff_c, batch, horizon, m_i, ref
+                        )
+                    elif t.kind == "aff" and hasattr(t.var_a, "seq_name"):
+                        va = t.var_a
+                        if va.seq_name == seq_x.name and int(va.start) == 0:
+                            cx_i = cx_i + _FgTensorOps.broadcast_mat_bt(
+                                t.data, eff_c, batch, horizon, m_i, nx, ref
+                            )
+                        elif va.seq_name == seq_u.name and int(va.start) == 0:
+                            cu_i = cu_i + _FgTensorOps.broadcast_mat_bt(
+                                t.data, eff_c, batch, horizon, m_i, nu, ref
+                            )
+                        else:
+                            raise ValueError(
+                                f"Unsupported state/control slice {va!r} in inequality {c.name!r}; "
+                                f"stage inequalities must act on {seq_x.name}[:-1] and/or "
+                                f"{seq_u.name}."
+                            )
+                    else:
+                        raise ValueError(f"Unsupported term {t.kind!r} in inequality {c.name!r}.")
+                sl = slice(ineq_off, ineq_off + m_i)
+                ineq_off += m_i
+                ineq_cx_parts.append(cx_i)
+                ineq_cu_parts.append(cu_i)
+                ineq_b_parts.append(b_i)
+                constraint_slices[c.name] = sl
+                if c.handling is not None:
+                    constraint_handlers[c.name] = _FgTensorOps.split_handling(
+                        c.handling, is_equality=False
+                    )
+                ineq_meta.append(
+                    {
+                        "name": c.name,
+                        "slice": sl,
+                        "sign": sign,
+                        "c_x": cx_i,
+                        "c_u": cu_i,
+                        "b": b_i,
+                    }
+                )
+                continue
+
+            raise ValueError(f"Unsupported constraint kind {c.kind!r} on {c.name!r}.")
+
+        if c_dyn_name is None or j_src is None or j_u is None or j_dst is None or d_dyn is None:
+            raise ValueError(
+                "Vectorized constrained OCP FactorGraph requires a stage dynamics equality "
+                f"relating {seq_x.name}[:-1], {seq_u.name}, and {seq_x.name}[1:]."
+            )
+        if ineq_off <= 0:
+            raise ValueError(
+                "compile_constrained_factor_graph requires at least one inequality constraint "
+                "(<= or >=)."
+            )
+
+        # Normalize J_src x + J_u u + J_dst x' + d = 0 into x' = A x + B u + d_eff
+        neg_eye = ref.new_zeros((nx, nx), dtype=f64, device=ref.device)
+        neg_eye.fill_diagonal_(-1.0)
+        is_neg_eye = bool(
+            float((j_dst - neg_eye.unsqueeze(0).unsqueeze(0)).abs().max().item()) <= 1e-12
+        )
+        if is_neg_eye:
+            a_eff, b_eff, d_eff = j_src, j_u, d_dyn
+        else:
+            bt = batch * horizon
+            jd_flat = j_dst.reshape(bt, nx, nx)
+            rhs_flat = _FgTensorOps.unwrap(
+                backend.cat(
+                    (
+                        _GpuTensorHandle(-j_src.reshape(bt, nx, nx)),
+                        _GpuTensorHandle(-j_u.reshape(bt, nx, nu)),
+                        _GpuTensorHandle(-d_dyn.reshape(bt, nx, 1)),
+                    ),
+                    dim=2,
+                )
+            )
+            solved = _FgTensorOps.unwrap(
+                backend.solve(_GpuTensorHandle(jd_flat), _GpuTensorHandle(rhs_flat))
+            )
+            a_eff = solved[:, :, :nx].reshape(batch, horizon, nx, nx).contiguous()
+            b_eff = solved[:, :, nx : nx + nu].reshape(batch, horizon, nx, nu).contiguous()
+            d_eff = solved[:, :, nx + nu].reshape(batch, horizon, nx).contiguous()
+
+        c_x_all = _FgTensorOps.unwrap(
+            backend.cat(tuple(_GpuTensorHandle(p) for p in ineq_cx_parts), dim=2)
+        ).contiguous()
+        c_u_all = _FgTensorOps.unwrap(
+            backend.cat(tuple(_GpuTensorHandle(p) for p in ineq_cu_parts), dim=2)
+        ).contiguous()
+        b_all = _FgTensorOps.unwrap(
+            backend.cat(tuple(_GpuTensorHandle(p) for p in ineq_b_parts), dim=2)
+        ).contiguous()
+
+        stub = _FgNodeStub(nx, nu)
+        nodes: list[ProblemNode] = []
+        funcs_map: dict[str, ContractBase] = {}
+        for t in range(horizon):
+            name = f"stage_{t}"
+            nodes.append(
+                ProblemNode(name=name, state=stub.state_spec(), input=stub.input_spec(), funcs=stub)
+            )
+            funcs_map[f"{name}.dynamics"] = _FgLinearDyn(a_eff[:, t], b_eff[:, t], d_eff[:, t])
+            funcs_map[f"{name}.cost"] = _FgQuadCost(
+                q_mat[:, t],
+                r_mat[:, t],
+                (m_mat[:, t] if m_mat is not None else None),
+                q_vec[:, t],
+                r_vec[:, t],
+            )
+            funcs_map[f"{name}.constraints"] = _FgLinearIneq(
+                f"{name}_ineq", c_x_all[:, t], c_u_all[:, t], b_all[:, t]
+            )
+            if t == 0 and x0_target is not None:
+                funcs_map[f"{name}.boundary_init"] = _FgInitBoundary(x0_target)
+            if t == horizon - 1 and has_term_cost:
+                funcs_map[f"{name}.terminal_cost"] = _FgTermCost(q_term, g_term)
+        if x0_target is None:
+            zero_x0 = ref.new_zeros((batch, nx), dtype=f64, device=ref.device)
+            funcs_map["stage_0.boundary_init"] = _FgInitBoundary(zero_x0)
+
+        edges = tuple(
+            ProblemEdge(src=f"stage_{t}", dst=f"stage_{t + 1}") for t in range(horizon - 1)
+        )
+        form = ProblemFormulation(
+            name=graph.name,
+            nodes=tuple(nodes),
+            edges=edges,
+            funcs=funcs_map,
+            batch_size=batch,
+        )
+        return {
+            "mode": "ocp",
+            "formulation": form,
+            "batch": batch,
+            "horizon": horizon,
+            "nx": nx,
+            "nu": nu,
+            "ni_stage": ineq_off,
+            "eq_dim": horizon * nx + nx,
+            "cross_hessian": m_mat,
+            "constraint_handlers": constraint_handlers,
+            "constraint_slices": constraint_slices,
+            "seq_x": seq_x,
+            "seq_u": seq_u,
+            "c_init_name": c_init_name,
+            "x0_target": x0_target,
+            "c_dyn_name": c_dyn_name,
+            "j_src": j_src,
+            "j_u": j_u,
+            "j_dst": j_dst,
+            "d_dyn": d_dyn,
+            "ineq_meta": ineq_meta,
+        }
+
+
+class _QpGraphParser(ContractBase):
+    """Parses a single-stage constrained QP ``FactorGraph`` into a 1-stage formulation."""
+
+    @staticmethod
+    def parse(
+        graph: Any,
+        backend: _DuckIpmBlockBackend,
+        ref: Any,
+    ) -> dict[str, Any]:
+        if len(graph.declared_vars) != 1:
+            raise ValueError(
+                "Single-stage constrained QP parser expects exactly 1 variable, "
+                f"got {len(graph.declared_vars)}."
+            )
+        var_x = graph.declared_vars[0]
+        n = int(var_x.dim)
+        batch = int(graph.batch_size)
+        if batch == 1:
+            for expr in graph.objectives:
+                for t in expr.terms:
+                    sh = getattr(t.data, "shape", None)
+                    if t.kind == "quad" and sh is not None and len(sh) == 3:
+                        batch = int(sh[0])
+                        break
+
+        f64 = _FgTensorOps.f64_dtype(ref)
+        h_mat = ref.new_zeros((batch, n, n), dtype=f64, device=ref.device)
+        q_vec = ref.new_zeros((batch, n), dtype=f64, device=ref.device)
+        for expr in graph.objectives:
+            for t in expr.terms:
+                if t.kind == "quad":
+                    h_mat = h_mat + _FgTensorOps.broadcast_mat_b(
+                        t.data, 2.0 * float(t.coeff), batch, n, n, ref
+                    )
+                elif t.kind in ("lin", "aff"):
+                    q_vec = q_vec + _FgTensorOps.broadcast_vec_b(
+                        t.data, float(t.coeff), batch, n, ref
+                    )
+                else:
+                    raise ValueError(f"Unsupported QP objective term kind {t.kind!r}.")
+        h_mat = 0.5 * (h_mat + h_mat.transpose(-1, -2))
+
+        eq_meta: list[dict[str, Any]] = []
+        eq_a_parts: list[Any] = []
+        eq_b_parts: list[Any] = []
+        eq_off = 0
+
+        ineq_meta: list[dict[str, Any]] = []
+        ineq_c_parts: list[Any] = []
+        ineq_b_parts: list[Any] = []
+        ineq_off = 0
+
+        constraint_handlers: dict[str, Any] = {}
+        constraint_slices: dict[str, slice] = {}
+
+        for c in graph.constraints:
+            terms = c.expr.terms
+            if c.kind == "eq":
+                m_e = _FgTensorOps.infer_rows(terms, n)
+                a_i = ref.new_zeros((batch, m_e, n), dtype=f64, device=ref.device)
+                b_i = ref.new_zeros((batch, m_e), dtype=f64, device=ref.device)
+                for t in terms:
+                    if t.kind == "const":
+                        b_i = b_i + _FgTensorOps.broadcast_vec_b(
+                            t.data, float(t.coeff), batch, m_e, ref
+                        )
+                    elif t.kind == "aff":
+                        a_i = a_i + _FgTensorOps.broadcast_mat_b(
+                            t.data, float(t.coeff), batch, m_e, n, ref
+                        )
+                    else:
+                        raise ValueError(f"Unsupported term {t.kind!r} in equality {c.name!r}.")
+                sl_e = slice(eq_off, eq_off + m_e)
+                eq_off += m_e
+                eq_a_parts.append(a_i)
+                eq_b_parts.append(b_i)
+                if c.handling is not None:
+                    constraint_handlers[c.name] = _FgTensorOps.split_handling(
+                        c.handling, is_equality=True
+                    )
+                eq_meta.append({"name": c.name, "slice": sl_e, "a": a_i, "b": b_i})
+                continue
+
+            if c.kind in ("le", "ge"):
+                sign = 1.0 if c.kind == "le" else -1.0
+                m_i = _FgTensorOps.infer_rows(terms, n)
+                c_i = ref.new_zeros((batch, m_i, n), dtype=f64, device=ref.device)
+                b_i = ref.new_zeros((batch, m_i), dtype=f64, device=ref.device)
+                for t in terms:
+                    eff_c = float(t.coeff) * sign
+                    if t.kind == "const":
+                        b_i = b_i + _FgTensorOps.broadcast_vec_b(t.data, eff_c, batch, m_i, ref)
+                    elif t.kind == "aff":
+                        c_i = c_i + _FgTensorOps.broadcast_mat_b(t.data, eff_c, batch, m_i, n, ref)
+                    else:
+                        raise ValueError(f"Unsupported term {t.kind!r} in inequality {c.name!r}.")
+                sl = slice(ineq_off, ineq_off + m_i)
+                ineq_off += m_i
+                ineq_c_parts.append(c_i)
+                ineq_b_parts.append(b_i)
+                constraint_slices[c.name] = sl
+                if c.handling is not None:
+                    constraint_handlers[c.name] = _FgTensorOps.split_handling(
+                        c.handling, is_equality=False
+                    )
+                ineq_meta.append({"name": c.name, "slice": sl, "sign": sign, "c_u": c_i, "b": b_i})
+                continue
+
+            raise ValueError(f"Unsupported constraint kind {c.kind!r} on {c.name!r}.")
+
+        if ineq_off <= 0:
+            raise ValueError(
+                "compile_constrained_factor_graph requires at least one inequality constraint "
+                "(<= or >=)."
+            )
+
+        # Lift QP to a 1-stage ProblemFormulation where control u_0 carries decision variable x.
+        has_eq = eq_off > 0
+        if has_eq:
+            nx = eq_off
+            a_dyn = ref.new_zeros((batch, nx, nx), dtype=f64, device=ref.device)
+            b_dyn = _FgTensorOps.unwrap(
+                backend.cat(tuple(_GpuTensorHandle(p) for p in eq_a_parts), dim=1)
+            ).contiguous()
+            d_dyn = _FgTensorOps.unwrap(
+                backend.cat(tuple(_GpuTensorHandle(p) for p in eq_b_parts), dim=1)
+            ).contiguous()
+            eq_dim = 3 * nx
+        else:
+            nx = 1
+            a_dyn = ref.new_ones((batch, 1, 1), dtype=f64, device=ref.device)
+            b_dyn = ref.new_zeros((batch, 1, n), dtype=f64, device=ref.device)
+            d_dyn = ref.new_zeros((batch, 1), dtype=f64, device=ref.device)
+            eq_dim = 2
+
+        c_u_all = _FgTensorOps.unwrap(
+            backend.cat(tuple(_GpuTensorHandle(p) for p in ineq_c_parts), dim=1)
+        ).contiguous()
+        c_x_all = ref.new_zeros((batch, ineq_off, nx), dtype=f64, device=ref.device)
+        b_all = _FgTensorOps.unwrap(
+            backend.cat(tuple(_GpuTensorHandle(p) for p in ineq_b_parts), dim=1)
+        ).contiguous()
+
+        stub = _FgNodeStub(nx, n)
+        zero_q = ref.new_zeros((batch, nx, nx), dtype=f64, device=ref.device)
+        zero_qv = ref.new_zeros((batch, nx), dtype=f64, device=ref.device)
+        zero_x = ref.new_zeros((batch, nx), dtype=f64, device=ref.device)
+        funcs_map: dict[str, ContractBase] = {
+            "stage_0.dynamics": _FgLinearDyn(a_dyn, b_dyn, d_dyn),
+            "stage_0.cost": _FgQuadCost(zero_q, h_mat, None, zero_qv, q_vec),
+            "stage_0.constraints": _FgLinearIneq("stage_0_ineq", c_x_all, c_u_all, b_all),
+            "stage_0.boundary_init": _FgInitBoundary(zero_x),
+        }
+        if has_eq:
+            funcs_map["stage_0.boundary_term"] = _FgInitBoundary(zero_x)
+        form = ProblemFormulation(
+            name=graph.name,
+            nodes=(
+                ProblemNode(
+                    name="stage_0",
+                    state=stub.state_spec(),
+                    input=stub.input_spec(),
+                    funcs=stub,
+                ),
+            ),
+            edges=(),
+            funcs=funcs_map,
+            batch_size=batch,
+        )
+        return {
+            "mode": "qp",
+            "formulation": form,
+            "batch": batch,
+            "horizon": 1,
+            "nx": nx,
+            "nu": n,
+            "ni_stage": ineq_off,
+            "eq_dim": eq_dim,
+            "has_eq": has_eq,
+            "cross_hessian": None,
+            "constraint_handlers": constraint_handlers,
+            "constraint_slices": constraint_slices,
+            "var_x": var_x,
+            "eq_meta": eq_meta,
+            "ineq_meta": ineq_meta,
+        }
+
+
+class _AotBceRunnerScope(ContractBase):
+    """Scoped installer/restorer for ALL 6 hardware-dispatch AOT runners."""
+
+    def __init__(self, solver: Any, stream: CuteStreamLike | int | None) -> None:
+        super().__init__()
+        self._solver = solver
+        self._stream = stream
+        self._prev: tuple[Any, ...] = ()
+        self._installed = False
+
+    def __enter__(self) -> _AotBceRunnerScope:
+        prev_ldlt_f64 = getattr(BlockCyclicElimination, "_smem_ldlt_f64_runner", None)
+        prev_smem = getattr(BlockCyclicElimination, "_smem_ldlt_multi_rhs_runner", None)
+        prev_tbt = getattr(BlockCyclicElimination, "_block_thomas_runner", None)
+        prev_pbcr = getattr(BlockCyclicElimination, "_persistent_bcr_runner", None)
+        prev_fss = getattr(BlockCyclicElimination, "_fused_schur_scatter_runner", None)
+        prev_blk = getattr(SymmetricLdltSolver, "_blocked_solver", None)
+        prev_uni = BlockCyclicElimination.snapshot_unified_runners()
+        self._prev = (prev_ldlt_f64, prev_smem, prev_tbt, prev_pbcr, prev_fss, prev_blk, prev_uni)
+        hw_fn: Any = getattr(self._solver, "make_aot_hardware_runners", None)
+        bce_fn: Any = getattr(self._solver, "make_aot_bce_runners", None)
+        if prev_ldlt_f64 is None and (callable(hw_fn) or callable(bce_fn)):
+            st = (
+                CudaStream.current()
+                if self._stream is None
+                else (
+                    self._stream
+                    if isinstance(self._stream, CudaStream)
+                    else CudaStream.from_raw(self._stream)
+                )
+            )
+            stream_box: dict[str, Any] = {"st": st}
+            if callable(hw_fn):
+                runners: Any = hw_fn(stream_box)
+                BlockCyclicElimination.set_smem_ldlt_f64_runner(runners["ldlt_f64"])
+                BlockCyclicElimination.set_smem_ldlt_multi_rhs_runner(runners["smem_ldlt_f32"])
+                BlockCyclicElimination.set_block_thomas_runner(runners["tbt_f32"])
+                BlockCyclicElimination.set_persistent_bcr_runner(runners["pbcr_f32"])
+                BlockCyclicElimination.set_fused_schur_scatter_runner(runners["fss_f32"])
+                SymmetricLdltSolver.set_blocked_solver(runners["blocked_ldlt"])
+                BlockCyclicElimination.set_unified_runners(
+                    smem_bucket_factor=runners.get("smem_bucket_factor"),
+                    smem_ldlt_factor=runners.get("smem_ldlt_factor"),
+                    smem_ldlt_rhs_f32=runners.get("smem_ldlt_rhs_f32"),
+                    ldlt_factor_f64=runners.get("ldlt_factor_f64"),
+                    ldlt_rhs_f64=runners.get("ldlt_rhs_f64"),
+                    tbt_factor_f32=runners.get("tbt_factor_f32"),
+                    tbt_rhs_f32=runners.get("tbt_rhs_f32"),
+                    tbt_factor_f64=runners.get("tbt_factor_f64"),
+                    tbt_rhs_f64=runners.get("tbt_rhs_f64"),
+                    kkt_res_f64=runners.get("kkt_res_f64"),
+                    smem_bucket_factor_f64=runners.get("smem_bucket_factor_f64"),
+                    fss_f64=runners.get("fss_f64"),
+                    bce_assemble_rhs_f64=runners.get("bce_assemble_rhs_f64"),
+                    bce_recover_primal_f64=runners.get("bce_recover_primal_f64"),
+                    bce_assemble_rhs_f32=runners.get("bce_assemble_rhs_f32"),
+                    bce_recover_primal_f32=runners.get("bce_recover_primal_f32"),
+                )
+            else:
+                pair: Any = bce_fn(stream_box)
+                BlockCyclicElimination.set_smem_ldlt_f64_runner(pair[0])
+                BlockCyclicElimination.set_block_thomas_runner(pair[1])
+            self._installed = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        _ = (exc_type, exc, tb)
+        if self._installed:
+            BlockCyclicElimination.set_smem_ldlt_f64_runner(self._prev[0])
+            BlockCyclicElimination.set_smem_ldlt_multi_rhs_runner(self._prev[1])
+            BlockCyclicElimination.set_block_thomas_runner(self._prev[2])
+            BlockCyclicElimination.set_persistent_bcr_runner(self._prev[3])
+            BlockCyclicElimination.set_fused_schur_scatter_runner(self._prev[4])
+            SymmetricLdltSolver.set_blocked_solver(self._prev[5])
+            BlockCyclicElimination.set_unified_runners(**self._prev[6])
+            self._installed = False
+        return False
+
+
+class CompiledConstrainedGraph(ContractBase):
+    """Compiled constrained ``FactorGraph`` backed by ``SubBlockSolver`` / ``Composite``."""
+
+    def __init__(
+        self,
+        *,
+        graph: Any,
+        config: Any,
+        hw: HardwareSpec,
+        parsed: dict[str, Any],
+        solver: SubBlockSolver | CompositeSubBlockSolver,
+        globalization: Any,
+        backend: _DuckIpmBlockBackend,
+        plan: ExecutionDispatchPlan,
+        default_stream: CudaStream | None,
+        solution_cls: type[Any],
+    ) -> None:
+        super().__init__()
+        self._graph = graph
+        self._config = config
+        self._hw = hw
+        self._parsed = parsed
+        self._solver = solver
+        self._globalization = globalization
+        self._backend = backend
+        self._plan = plan
+        self._default_stream = default_stream
+        self._solution_cls = solution_cls
+        self._last_result: OptimizationResult | None = None
+
+    @property
+    def plan(self) -> ExecutionDispatchPlan:
+        return self._plan
+
+    @property
+    def config(self) -> Any:
+        return self._config
+
+    @property
+    def hardware(self) -> HardwareSpec:
+        return self._hw
+
+    @property
+    def solver(self) -> SubBlockSolver | CompositeSubBlockSolver:
+        return self._solver
+
+    @property
+    def last_result(self) -> OptimizationResult | None:
+        return self._last_result
+
+    @property
+    def last_hessian(self) -> Any:
+        return None
+
+    @property
+    def topology(self) -> str:
+        return "constrained_ocp_ipm" if self._parsed["mode"] == "ocp" else "constrained_qp_ipm"
+
+    def _build_solution(self, res: OptimizationResult) -> Any:
+        p = self._parsed
+        b = int(p["batch"])
+        t_len = int(p["horizon"])
+        nx = int(p["nx"])
+        nu = int(p["nu"])
+        ni_s = int(p["ni_stage"])
+        y = _FgTensorOps.unwrap(res.primal).double()
+        lam = _FgTensorOps.unwrap(res.duals_eq).double()
+        z = _FgTensorOps.unwrap(res.duals_ineq).double()
+        n_states = (t_len + 1) * nx
+
+        values: dict[str, Any] = {}
+        duals: dict[str, Any] = {}
+        residuals: dict[str, Any] = {}
+        idx_map = {v.index: v.name for v in self._graph.declared_vars}
+
+        if p["mode"] == "ocp":
+            seq_x = p["seq_x"]
+            seq_u = p["seq_u"]
+            x_traj = y[:, :n_states].reshape(b, t_len + 1, nx)
+            u_traj = y[:, n_states:].reshape(b, t_len, nu)
+            values[seq_x.name] = x_traj
+            values[seq_u.name] = u_traj
+            for t in range(t_len + 1):
+                values[seq_x[t].name] = x_traj[:, t]
+            for t in range(t_len):
+                values[seq_u[t].name] = u_traj[:, t]
+
+            # Equality duals & residuals (stage 0: [init, dyn_0], stages >0: [dyn_t])
+            lam_dyn_parts: list[Any] = []
+            for idx, layout in enumerate(res.node_layouts):
+                if idx == 0 and p["c_init_name"] is not None:
+                    duals[p["c_init_name"]] = lam[:, :nx]
+                    residuals[p["c_init_name"]] = x_traj[:, 0] - p["x0_target"]
+                lam_dyn_parts.append(lam[:, layout.eq_slice].unsqueeze(1))
+            lam_dyn = _FgTensorOps.unwrap(
+                self._backend.cat(tuple(_GpuTensorHandle(pt) for pt in lam_dyn_parts), dim=1)
+            )
+            c_dyn_name = p["c_dyn_name"]
+            duals[c_dyn_name] = lam_dyn
+
+            bt = b * t_len
+            dyn_res = (
+                p["j_src"].reshape(bt, nx, nx).bmm(x_traj[:, :-1].reshape(bt, nx, 1)).squeeze(-1)
+                + p["j_u"].reshape(bt, nx, nu).bmm(u_traj.reshape(bt, nu, 1)).squeeze(-1)
+                + p["j_dst"].reshape(bt, nx, nx).bmm(x_traj[:, 1:].reshape(bt, nx, 1)).squeeze(-1)
+                + p["d_dyn"].reshape(bt, nx)
+            ).reshape(b, t_len, nx)
+            residuals[c_dyn_name] = dyn_res
+
+            z_3d = z.reshape(b, t_len, ni_s)
+            for meta in p["ineq_meta"]:
+                sl: slice = meta["slice"]
+                sgn = float(meta["sign"])
+                m_i = sl.stop - sl.start
+                duals[meta["name"]] = z_3d[:, :, sl]
+                c_res = (
+                    meta["c_x"]
+                    .reshape(bt, m_i, nx)
+                    .bmm(x_traj[:, :-1].reshape(bt, nx, 1))
+                    .squeeze(-1)
+                    + meta["c_u"].reshape(bt, m_i, nu).bmm(u_traj.reshape(bt, nu, 1)).squeeze(-1)
+                    + meta["b"].reshape(bt, m_i)
+                ).reshape(b, t_len, m_i)
+                residuals[meta["name"]] = c_res * sgn
+            x_out: Any = x_traj
+            u_out: Any = u_traj
+        else:
+            var_x = p["var_x"]
+            x_sol = y[:, n_states : n_states + nu]
+            values[var_x.name] = x_sol
+            if p["has_eq"]:
+                lam_eq_all = lam[:, nx : 2 * nx]
+                for meta in p["eq_meta"]:
+                    sl_e: slice = meta["slice"]
+                    duals[meta["name"]] = -lam_eq_all[:, sl_e]
+                    residuals[meta["name"]] = (
+                        meta["a"].bmm(x_sol.unsqueeze(-1)).squeeze(-1) + meta["b"]
+                    )
+            z_2d = z.reshape(b, ni_s)
+            for meta in p["ineq_meta"]:
+                sl_i: slice = meta["slice"]
+                sgn = float(meta["sign"])
+                duals[meta["name"]] = z_2d[:, sl_i]
+                c_res_q = meta["c_u"].bmm(x_sol.unsqueeze(-1)).squeeze(-1) + meta["b"]
+                residuals[meta["name"]] = c_res_q * sgn
+            x_out = x_sol
+            u_out = None
+
+        kwargs: dict[str, Any] = {
+            "values": values,
+            "index_map": idx_map,
+            "plan": self._plan,
+            "topology": self.topology,
+            "x": x_out,
+            "u": u_out,
+            "lam": duals,
+            "duals": duals,
+            "residuals": residuals,
+            "converged": res.is_converged(),
+            "iterations": int(res.metrics.iterations),
+            "max_eq_residual": float(res.metrics.max_eq_res),
+            "max_stat_residual": float(res.metrics.max_stat_res),
+        }
+        sig_vars = self._solution_cls.__init__.__code__.co_varnames
+        if "max_ineq_violation" in sig_vars:
+            kwargs["max_ineq_violation"] = float(res.metrics.max_ineq_viol)
+        if "max_compl_residual" in sig_vars:
+            kwargs["max_compl_residual"] = float(res.metrics.max_compl)
+        return self._solution_cls(**kwargs)
+
+    def solve(self, *, x0: Any = None, stream: CuteStreamLike | None = None) -> Any:
+        """Run globalization + mixed-constraint GPU solver and return ``FactorSolution``."""
+        if x0 is not None:
+            raise ValueError(
+                "CompiledConstrainedGraph does not accept warm-start x0 override; "
+                "encode initial state via graph constraint xs[0] == x0."
+            )
+        st = self._backend.current_stream(stream if stream is not None else self._default_stream)
+        res: Any = None
+        with _AotBceRunnerScope(self._solver, st):
+            res = self._globalization.run(
+                self._solver,
+                max_iters=int(self._config.max_iters),
+                stream=st,
+            )
+        assert isinstance(res, OptimizationResult)
+        self._last_result = res
+        return self._build_solution(res)
+
+    @classmethod
+    def compile(
+        cls,
+        graph: Any,
+        *,
+        config: Any,
+        hw: HardwareSpec,
+        stream: object = None,
+        solution_cls: type[Any] | None = None,
+    ) -> CompiledConstrainedGraph:
+        """Compile a constrained ``FactorGraph`` (OCP chain or QP) to a GPU IPM/PMM solver."""
+        resolved_solution_cls: type[Any] = FactorSolution if solution_cls is None else solution_cls
+        ref = _FgTensorOps.find_ref_tensor(graph)
+        default_stream: CudaStream | None
+        if stream is None:
+            default_stream = None
+        elif isinstance(stream, CudaStream):
+            default_stream = stream
+        else:
+            default_stream = CudaStream.from_raw(stream)
+
+        backend = _DuckIpmBlockBackend(ref, default_stream)
+        if len(graph.declared_seqs) >= 1:
+            parsed = _OcpGraphParser.parse(graph, backend, ref)
+        else:
+            parsed = _QpGraphParser.parse(graph, backend, ref)
+
+        batch = int(parsed["batch"])
+        horizon = int(parsed["horizon"])
+        nx = int(parsed["nx"])
+        nu = int(parsed["nu"])
+        ni_stage = int(parsed["ni_stage"])
+        eq_dim = int(parsed["eq_dim"])
+
+        spec = SqpIpmSpec(
+            batch_size=batch,
+            horizon=horizon,
+            state_dim=nx,
+            input_dim=nu,
+            eq_dim=eq_dim,
+            ineq_dim=horizon * ni_stage,
+            max_sqp_iters=int(config.max_iters),
+            mu_init=0.5,
+            eq_tol=float(config.eq_tol),
+            ineq_tol=float(config.tol),
+            stat_tol=float(config.stat_tol),
+        )
+        ch_map: dict[str, Any] = parsed["constraint_handlers"]
+        c_slices: dict[str, slice] = parsed["constraint_slices"]
+        has_socp = any(getattr(h, "kind", lambda: "")() == "socp_cone" for h in ch_map.values())
+        eff_prec = "fp64" if (has_socp or parsed["mode"] == "qp") else str(config.precision_mode)
+        BlockCyclicElimination.configure_hardware(sms=hw.sms, max_smem_optin=hw.max_smem_optin)
+        bp = BlockCyclicElimination(backend, precision_mode=eff_prec, ir_iters=int(config.ir_iters))
+        cross_h = parsed["cross_hessian"]
+        form: ProblemFormulation = parsed["formulation"]
+
+        if ch_map:
+            solver: SubBlockSolver | CompositeSubBlockSolver = (
+                _FgCompositeSubBlockSolver(
+                    spec,
+                    form,
+                    backend=backend,
+                    backward_pass=bp,
+                    constraint_handlers=ch_map,
+                    constraint_slices=c_slices,
+                    cross_hessian=cross_h,
+                )
+                if cross_h is not None
+                else CompositeSubBlockSolver(
+                    spec,
+                    form,
+                    backend=backend,
+                    backward_pass=bp,
+                    constraint_handlers=ch_map,
+                    constraint_slices=c_slices,
+                )
+            )
+        else:
+            ch = (
+                config.constraint_handling
+                if config.constraint_handling is not None
+                else ConstraintHandlingSpec.nullspace_ipm(barrier=MehrotraBarrier())
+            )
+            solver = (
+                _FgSubBlockSolver(
+                    spec,
+                    form,
+                    backend=backend,
+                    constraint_handling=ch,
+                    backward_pass=bp,
+                    cross_hessian=cross_h,
+                )
+                if cross_h is not None
+                else SubBlockSolver(
+                    spec,
+                    form,
+                    backend=backend,
+                    constraint_handling=ch,
+                    backward_pass=bp,
+                )
+            )
+
+        glob = (
+            config.globalization
+            if config.globalization is not None
+            else FilterLineSearchGlobalization()
+        )
+        plan = ScheduleOptimizer.plan_dispatch(
+            batch,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            dtype="float32" if eff_prec == "mixed_fp32_ir" else "float64",
+            hw=hw,
+        )
+        return cls(
+            graph=graph,
+            config=config,
+            hw=hw,
+            parsed=parsed,
+            solver=solver,
+            globalization=glob,
+            backend=backend,
+            plan=plan,
+            default_stream=default_stream,
+            solution_cls=resolved_solution_cls,
+        )
+
+
 __all__ = [
     "BranchlessGpuStateMachine",
+    "CompiledConstrainedGraph",
     "CompiledFactorGraph",
     "FactorConstraint",
     "FactorExpr",

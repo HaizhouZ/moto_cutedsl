@@ -246,13 +246,16 @@ def test_mehrotra_factor_reuse_parity_zero_refactor_and_speedup() -> None:
             _, sf = bp_bench.factor_and_solve_blocks(nodes_a, edges)
             bp_bench.solve_blocks_with_factors(sf, nodes_b, edges)
 
-    def _bench(fn: object, iters: int = 30) -> float:
+    def _capture(fn: object) -> CudaGraphRunner:
         r = CudaGraphRunner(stream=stream)
         torch.cuda.synchronize()
         r.capture(fn)  # type: ignore[arg-type]
         for _ in range(5):
             r.replay(sync=False)
         torch.cuda.synchronize()
+        return r
+
+    def _time_graph(r: CudaGraphRunner, iters: int = 30) -> float:
         ev0 = torch.cuda.Event(enable_timing=True)
         ev1 = torch.cuda.Event(enable_timing=True)
         ev0.record(t_stream)
@@ -262,8 +265,16 @@ def test_mehrotra_factor_reuse_parity_zero_refactor_and_speedup() -> None:
         torch.cuda.synchronize()
         return float(ev0.elapsed_time(ev1)) / iters
 
-    ms_2x = _bench(_cap_2x)
-    ms_reuse = _bench(_cap_reuse)
+    r_2x = _capture(_cap_2x)
+    r_reuse = _capture(_cap_reuse)
+    # Interleave 3 rounds and take min to eliminate transient cross-worker GPU spikes.
+    t_2x_samples: list[float] = []
+    t_reuse_samples: list[float] = []
+    for _ in range(3):
+        t_2x_samples.append(_time_graph(r_2x))
+        t_reuse_samples.append(_time_graph(r_reuse))
+    ms_2x = min(t_2x_samples)
+    ms_reuse = min(t_reuse_samples)
     print(
         f"[iter-61 Mehrotra BCE_fp64 B=4,T=32,nx=8,nu=4] "
         f"2x={ms_2x:.3f} ms vs reuse={ms_reuse:.3f} ms ({ms_2x / ms_reuse:.2f}x)"

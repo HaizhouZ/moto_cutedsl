@@ -1275,9 +1275,9 @@ class ScheduleOptimizer(ContractBase):
         # Layer 2: Block-tridiagonal chain solver
         # TwistedBT (P=2) saturates SMs at 2*B >= sms/2 (on 128-SM 4090: B>=32; on 16-SM Orin: B>=4)
         bt_batch_thresh = max(1, target_hw.sms // 4)
-        if m_blocks * nx * nx <= 2048 and dtype == "float32":
+        if nx <= 8 and m_blocks * nx * nx <= 2048 and dtype == "float32":
             chain_solver = "persistent_bcr"
-            reasons.append(f"chain_1node_smem(M*n^2={m_blocks * nx * nx}<=2048)")
+            reasons.append(f"chain_1node_smem(nx={nx}<=8,M*n^2={m_blocks * nx * nx}<=2048)")
         elif (
             dtype == "float32"
             and nx <= narrow_max

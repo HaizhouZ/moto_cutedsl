@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from moto_cutedsl.solver.model import (
     BranchlessGpuStateMachine,
+    CompiledConstrainedGraph,
     CompiledFactorGraph,
     FactorConstraint,
     FactorExpr,
@@ -21,6 +22,7 @@ from moto_cutedsl.solver.model import (
 
 __all__ = [
     "BranchlessGpuStateMachine",
+    "CompiledConstrainedGraph",
     "CompiledFactorGraph",
     "FactorConstraint",
     "FactorExpr",

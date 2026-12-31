@@ -202,7 +202,16 @@ PMM augmented-Lagrangian + proximal primal regularization for inequalities.
 - `implicit_pdipm(cls, *, barrier: BarrierUpdate | None = None) -> ConstraintHandlingSpec`
 - `piqp(cls, *, param_update: PiqpParamUpdate | None = None, rho_init: float = 1e-4, delta_init: float = 1e-4, mu_min: float = 1e-8) -> ConstraintHandlingSpec`
 
-Peer `ParamUpdate` / `BarrierUpdate` classes exported at top-level `moto_cutedsl`: `BarrierUpdate`, `MonotoneBarrier`, `AdaptiveLoqoBarrier`, `MehrotraBarrier`, `GondzioBarrier`, `PmmParamUpdate`, `PiqpParamUpdate`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality`, `PiqpInequality`.
+Peer `ParamUpdate` / `BarrierUpdate` classes exported at top-level `moto_cutedsl`: `BarrierUpdate`, `MonotoneBarrier`, `AdaptiveLoqoBarrier`, `MehrotraBarrier`, `GondzioBarrier`, `PmmParamUpdate`, `PiqpParamUpdate`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality`, `PiqpInequality`, `SocpConeHandling`.
+
+### `class SocpConeHandling(InequalityHandling, ContractBase)`
+
+Native Second-Order (Lorentz) cone handler (`s = (s_0, s_1)` with `||s_1||_2 <= s_0`) using exact Jordan algebra, Nesterov-Todd scaling, singularity-free spectral closed form for `(W^2 + rho*I)^{-1}`, and branchless eigenvalue step sizes (`step_size_cone`).
+
+- `cone_dims(self) -> tuple[int, ...]`, `num_cones(self) -> int`, `total_dim(self) -> int`
+- `jordan_prod`, `jordan_inv`, `lorentz_det`, `nt_scaling`, `step_size_cone`, `cone_step_sizes`
+- `condense_cone_block`, `condense_cone_rhs_only`, `recover_cone_block`
+- `cone_affine_rhs`, `cone_mehrotra_rhs`, `cone_barrier_rhs`
 
 ## `moto_cutedsl.functions`
 
@@ -321,7 +330,7 @@ Pure device-side barrier/positivity helpers (auto-frozen after ``__init__``).
 
 ## `moto_cutedsl.optimizers.fused.kernel`
 
-**16 canonical CuTe DSL kernels** and **10 shape-inferring `Aot*Kernel` adapters** (`enforced_modules = ["src/moto_cutedsl"]`).
+**63 `@aot_kernel` classes** in `optimizers/fused/kernel.py` (`24` canonical core + `39` shape-inferring `Aot*Kernel` adapters, incl. `AotFusedSocp{Condense,CondenseRhsOnly,RecoverFtb}F64Kernel` and `17` unified factor-reusing / fused Schur-scatter / RHS-assembly / primal-recovery / KKT-IR kernels), **2** in `optimizers/sqp/kernel.py` (`SqpIpmKernel`, `AotSqpIpmF64Kernel`), and **1** in `symbolic/kernel.py` (**66 total `@aot_kernel` classes**, `enforced_modules = ["src/moto_cutedsl"]`).
 
 ### Canonical Kernels (16)
 
@@ -341,13 +350,19 @@ Pure device-side barrier/positivity helpers (auto-frozen after ``__init__``).
 - `BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec])` — On-chip fused condense + Schur + scatter
 - `BucketedRecoveryKernel(CuteKernel[FusedPipelineSpec])` — Fused FP32 primal/dual recovery
 - `PersistentHeteroLdltF32Kernel(CuteKernel[FusedPipelineSpec])` — Persistent `atomicAdd` LPT refill kernel for heterogeneous multi-robot batches
+- `FusedIpmStationarityF32Kernel` / `FusedIpmStationarityF64Kernel` — Fused stage + terminal IPM stationarity residuals (1 launch)
+- `FusedIpmCondenseF32Kernel` / `FusedIpmCondenseF64Kernel` — Fused IPM Hessian/RHS condensation (1 launch)
+- `FusedIpmCondenseRhsOnlyF32Kernel` / `FusedIpmCondenseRhsOnlyF64Kernel` — RHS-only IPM condensation for Mehrotra/Gondzio corrector reuse (0 Hessian reads/writes)
+- `FusedIpmRecoverFtbF32Kernel` / `FusedIpmRecoverFtbF64Kernel` — Fused `(ds, dz)` recovery + fraction-to-boundary reduction
 
-### Zero-Config `AotCompiler` Adapters (10)
+### Zero-Config `AotCompiler` Adapters (19)
 
-- `AotSmemLdltNarrowKernel`, `AotSmemLdltWideKernel`
+- `AotSmemLdltNarrowKernel`, `AotSmemLdltWideKernel`, `AotSymmetricLdltF64Kernel`
 - `AotSmemBucketNarrowKernel`, `AotSmemBucketWideKernel`
 - `AotPersistentBcrKernel`, `AotTwistedBtKernel`, `AotHeteroLdltKernel`
 - `AotFusedSchurScatterKernel`, `AotFlatBucketGatherKernel`, `AotBatchedGemmKernel`
+- `AotFusedIpmStationarityKernel`, `AotFusedIpmCondenseKernel`, `AotFusedIpmCondenseRhsOnlyKernel`, `AotFusedIpmRecoverFtbKernel`
+- `AotFusedIpmStationarityF64Kernel`, `AotFusedIpmCondenseF64Kernel`, `AotFusedIpmCondenseRhsOnlyF64Kernel`, `AotFusedIpmRecoverFtbF64Kernel`
 
 ## `moto_cutedsl.optimizers.fused.model`
 
@@ -684,7 +699,16 @@ Unified top-level ``Optimizer`` driven by ``ConstraintHandlingSpec`` + ``Globali
 - `last_proj_res(self) -> float`
 - `run_captured(cuda_stream: CudaStream, capture_fn: Callable[[CudaStream], None], *, iters: int, warmup_iters: int=2, on_before_replay: Callable[[], None] | None=None, on_after_replay: Callable[[], float] | None=None) -> tuple[int, int, float]`
 - `run_compiled(stage_func: object, cuda_stream: CudaStream, capture_fn: Callable[[CudaStream], None], *, iters: int, warmup_iters: int=2, on_before_replay: Callable[[], None] | None=None, on_after_replay: Callable[[], float] | None=None) -> tuple[int, int, float]`
+- `make_aot_bce_runners(self, stream_box: dict[str, Any]) -> tuple[Any, Any]` — Build zero-alloc `AotSymmetricLdltF64Kernel` + `AotTwistedBtKernel` runners bound to `stream_box`
 - `solve_coupled_blocks(backend: BlockLinalgBackend, graph: OCPGraph, coupling_edge: OCPGraphEdge, nodes: list[NodeBlock], edges: list[EdgeBlock], *, equality: EqualityHandling | None=None, backward_pass: BackwardPassBlockElimination | None=None, primal_reg: float=0.0, dual_reg: float=0.0) -> tuple[list[tuple[Any, Any]], list[Any], Any, Any]`
+
+### `class CompiledConstrainedGraph(ContractBase)`
+
+Compiled constrained `FactorGraph` (multi-stage OCP chains & single-stage QPs) supporting mixed per-constraint `handling=` including native 3D Lorentz `SocpConeHandling`, automatically wiring `AotSymmetricLdltF64Kernel` + `AotTwistedBtKernel` via `_AotBceRunnerScope`.
+
+- `compile(cls, graph: Any, *, config: Any, hw: HardwareSpec, stream: object=None, solution_cls: type[Any] | None=None) -> CompiledConstrainedGraph`
+- `solve(self, *, x0: Any=None, stream: CuteStreamLike | None=None) -> FactorSolution`
+- Properties: `topology`, `plan`, `config`, `hardware`, `solver`, `last_result`, `last_hessian`
 
 ## `moto_cutedsl.spec`
 

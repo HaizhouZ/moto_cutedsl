@@ -47,4 +47,8 @@ def _flush_gc_around_cuda_tests(request: pytest.FixtureRequest) -> Iterator[None
         gc.collect()
     yield
     if is_gpu:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.set_stream(torch.cuda.default_stream())
         gc.collect()

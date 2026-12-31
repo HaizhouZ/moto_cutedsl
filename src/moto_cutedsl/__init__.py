@@ -21,6 +21,7 @@ from moto_cutedsl.constraint_handling import (
     PmmEquality,
     PmmInequality,
     PmmParamUpdate,
+    SocpConeHandling,
 )
 from moto_cutedsl.globalization import (
     FilterLineSearchGlobalization,
@@ -58,6 +59,7 @@ from moto_cutedsl.rollout import (
     SimultaneousStepRollout,
 )
 from moto_cutedsl.solver import (
+    CompiledConstrainedGraph,
     CompiledFactorGraph,
     FactorConstraint,
     FactorExpr,
@@ -75,6 +77,7 @@ from moto_cutedsl.solver import (
 __all__ = [
     "AdaptiveLoqoBarrier",
     "BarrierUpdate",
+    "CompiledConstrainedGraph",
     "CompiledFactorGraph",
     "ConstraintExpr",
     "ConstraintHandlingSpec",
@@ -119,6 +122,7 @@ __all__ = [
     "ScheduleDefaults",
     "ScheduleOptimizer",
     "SimultaneousStepRollout",
+    "SocpConeHandling",
     "SolverConfig",
     "StackedBucketInput",
     "StackedChainInput",

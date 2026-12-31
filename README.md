@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 
-Agentic-optimized batched trajectory optimization & dense KKT solver collection built on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), zero-config declarative Moto-style **`FactorGraph`** (`sym`/`syms`/`add_node`/`minimize`/`subject_to`/`compile().solve()`), lazy multiple-inheritance **CasADi `SX`** compatibility (zero `.sx()`!), per-factor `hessian="gauss_newton" | "exact"`, **`SolverConfig`**, and **16 canonical CuTe DSL GPU kernels + 10 `Aot*Kernel` adapters** (`SYNCS=0` CUDA Graph replay).
+Agentic-optimized batched trajectory optimization & dense KKT solver collection built on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), zero-config declarative Moto-style **`FactorGraph`** (`sym`/`syms`/`add_node`/`minimize`/`subject_to`/`compile().solve()`), mixed per-constraint `handling=` (including native 3D Lorentz **`SocpConeHandling`**), lazy multiple-inheritance **CasADi `SX`** compatibility (zero `.sx()`!), per-factor `hessian="gauss_newton" | "exact"`, **`SolverConfig`**, and **66 `@aot_kernel` CuTe DSL GPU kernels** (`63` fused incl. `17` unified factor-reusing/Schur/RHS/primal/KKT-IR + `3` FP64 3D SOCP + `2` SQP incl. `AotSqpIpmF64Kernel` + `1` symbolic; `SYNCS=0` CUDA Graph replay).
 
 ## Quick Start (Zero Config, Moto-Style Handle API)
 
@@ -44,6 +44,10 @@ For lower-level optimal control graph construction, `OCPBuilder` remains fully s
 
 | Scenario | Shape | `e2e_ms` | Throughput / Unit | Peak VRAM | Notes |
 |---|---|---:|---:|---:|---|
+| **Universal Stacked AOT (`Go2` all 9 presets)** | `B=32, T=8` (`Monotone`/`LOQO`/`Mehrotra`/`Gondzio`/`PMM`/`PIQP`) | **`0.207–0.475 ms`** | **`8.29×–13.42×` vs FP64** | — | Unified `AotSmemBucketFactorF64` + `AotFusedSchurScatterF64` + `AotTwistedBtFactor/RhsOnlyF64` |
+| **Native 3D SOCP (`Go2` / `G1`)** | `Go2 B=1..32, T=8` / `G1 B=1..32, T=16` | **`0.300–0.326 ms`** / **`0.853–1.229 ms`** | **`7–8 iters` (6/6 PASS)** | — | `2.1–2.3 ms` / `6.8–9.8 ms` total, `rv <= 2.3e-07` |
+| **`g1_29dof` (constrained IPM)** | `B=32, T=16, nx=70, nu=29` | **`6.256 ms`** | **`3.80×` vs `23.775 ms`** | — | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotTwistedBtFactor/RhsOnly` + `AotKktResidualF64` |
+| **`tiny_mpc` (constrained IPM)** | `B=128, T=16, nx=4, nu=2` | **`0.571 ms`** | **`4.5 µs/sys`** | — | `AotSmemBucketFactorNarrow` + `AotPersistentBcr` + `AotBceAssembleRhs/RecoverPrimalF32` |
 | **`g1_29dof`** (`solve_stacked`) | `B=128, T=100, nx=70, nu=29` | **`42.3 ms`** | **`23.7 Hz` (`0.330 ms/r`)** | **`5.34 GB`** | `SmemLdltF32Kernel` + `TwistedBlockThomas` (`P=2`) |
 | **`g1_dex_53dof`** (`solve_stacked`) | `B=128, T=100, nx=118, nu=53` | **`155.0 ms`** | **`6.5 Hz` (`1.211 ms/r`)** | **`15.19 GB`** | `3xTF32_M` MMA `m16n8k8` wide trailing TRSM |
 | **Dense FEM `3D_H8_Elast`** | `B=128, n=3000` (FP32) | **`143.2 ms`** | **`2.16×` vs `cuSOLVER`** | — | `BlockedLdltKernel` (`nb=128`), **`0` PyTorch nodes** |

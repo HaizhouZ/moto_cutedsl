@@ -135,7 +135,34 @@ Every `FactorGraph` is inspectable as a bipartite variable/factor graph:
 - Algorithms: `g.bfs(start)`, `g.dfs(start)`, `g.connected_components()`
 - Visualization: `g.to_mermaid()` (returns Mermaid flowchart markup)
 
-## 7. Vectorized OCP Chains & Heterogeneous Fleets
+## 7. Vectorized OCP Chains, Mixed Constraints & Native 3D SOCP
+
+- **Mixed per-constraint `FactorGraph` with native 3D Lorentz friction cones (`SocpConeHandling`)**:
+  ```python
+  from moto_cutedsl import (
+      FactorGraph,
+      GondzioBarrier,
+      ImplicitIpm,
+      MeritBacktrackGlobalization,
+      NullSpaceProjection,
+      SocpConeHandling,
+      SolverConfig,
+  )
+
+  g = FactorGraph("go2_socp_mixed", batch_size=batch)
+  xs = g.syms("x", T + 1, 12)
+  us = g.syms("u", T, 12)
+  g.minimize(0.5 * (xs[:-1].T @ Q @ xs[:-1]) + 0.5 * (us.T @ R @ us))
+  g.subject_to(xs[0] == x0, name="init")
+  g.subject_to(A @ xs[:-1] + B @ us - xs[1:] == 0, handling=NullSpaceProjection(), name="dyn")
+  # Exact radial friction cone sqrt(fx^2 + fy^2) <= mu * fz (c_socp @ u = (-mu*fz, -fx, -fy))
+  g.subject_to(c_socp @ us <= 0.0, handling=SocpConeHandling(cone_dims=(3, 3)), name="fric_socp")
+  g.subject_to(c_tau @ us + b_tau <= 0.0, handling=ImplicitIpm(barrier=GondzioBarrier(2)), name="tau")
+
+  cfg = SolverConfig(tol=1e-5, eq_tol=1e-5, stat_tol=1e-4, globalization=MeritBacktrackGlobalization())
+  sol = g.compile(config=cfg).solve()
+  ```
+  Constrained `FactorGraph` objects compile automatically to `CompiledConstrainedGraph`, and **both `CompiledConstrainedGraph.solve()` and `LqOptimizer.solve()`** auto-wire the universal pre-stacked AOT `SYNCS=0` pipeline (`AotFusedIpm*F64Kernel` + `AotSymmetricLdltF64Kernel` + `AotTwistedBtKernel`) across all presets (`Monotone`, `LOQO`, `Mehrotra`, `Gondzio(2)`, `PMM`, `PIQP`, `SOCP`, `Composite`).
 
 - **Vectorized OCP chain** (zero Python stage loops):
   ```python

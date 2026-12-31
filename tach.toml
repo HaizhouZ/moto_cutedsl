@@ -98,6 +98,7 @@ depends_on = [
     "moto_cutedsl.backward_pass",
     "moto_cutedsl.constraint_handling",
     "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.fused",
     "moto_cutedsl.optimizers.results",
     "moto_cutedsl.optimizers.sqp",
     "moto_cutedsl.rollout",
@@ -255,6 +256,7 @@ expose = [
     "PmmInequality",
     "PmmParamUpdate",
     "ProximalParamUpdate",
+    "SocpConeHandling",
 ]
 from = ["moto_cutedsl.constraint_handling"]
 
@@ -271,6 +273,7 @@ from = ["moto_cutedsl.globalization"]
 [[interfaces]]
 expose = [
     "BranchlessGpuStateMachine",
+    "CompiledConstrainedGraph",
     "CompiledFactorGraph",
     "FactorConstraint",
     "FactorExpr",

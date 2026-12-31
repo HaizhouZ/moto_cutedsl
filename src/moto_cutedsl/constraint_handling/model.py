@@ -381,6 +381,15 @@ class EqualityHandling(ContractBase):
     @abstractmethod
     def dual_reg(self, kkt_norm: float) -> float: ...
 
+    def supports_stacked_bce(self) -> bool:
+        """Whether this equality handler permits the fused stacked-BCE fast path."""
+        return False
+
+    def record_stacked_solve(self, proj_res: float = 0.0) -> None:
+        """Record metrics for a stacked-BCE solve executed on behalf of this handler."""
+        if proj_res < 0.0:
+            raise ValueError("proj_res must be non-negative.")
+
     @abstractmethod
     def solve_step(
         self,
@@ -487,6 +496,15 @@ class NullSpaceProjection(EqualityHandling, ContractBase):
 
     def kind(self) -> str:
         return "null_space_projection"
+
+    def supports_stacked_bce(self) -> bool:
+        return True
+
+    def record_stacked_solve(self, proj_res: float = 0.0) -> None:
+        if proj_res < 0.0:
+            raise ValueError("proj_res must be non-negative.")
+        self._reduced_nullspace_calls += 1
+        self._last_particular_res = float(proj_res)
 
     def dual_reg(self, kkt_norm: float) -> float:
         _ = kkt_norm
@@ -1284,6 +1302,9 @@ class PmmEquality(EqualityHandling, ContractBase):
     def kind(self) -> str:
         return "pmm_equality"
 
+    def supports_stacked_bce(self) -> bool:
+        return True
+
     def set_delta(self, value: float) -> None:
         self._delta = max(self._delta_min, float(value))
 
@@ -1570,6 +1591,557 @@ class ConstraintHandlingSpec(ContractBase):
         )
 
 
+class SocpConeHandling(InequalityHandling, ContractBase):
+    """Native Second-Order Cone (Lorentz cone ``Q^d``) IPM constraint handler.
+
+    Enforces ``c_cone + s = 0`` with ``s in Q^{d_1} x ... x Q^{d_m}`` and dual
+    variables ``z in Q^{d_1} x ... x Q^{d_m}`` via Nesterov-Todd scaling and
+    Euclidean Jordan algebra.
+    """
+
+    def __init__(
+        self,
+        *,
+        cone_dims: tuple[int, ...] = (3,),
+        barrier: BarrierUpdate | None = None,
+        fraction_to_boundary: FractionToBoundary | None = None,
+        reg: float = 1e-10,
+    ) -> None:
+        super().__init__()
+        if len(cone_dims) < 1:
+            raise ValueError("cone_dims must contain at least one cone dimension")
+        dims: list[int] = []
+        for idx, d in enumerate(cone_dims):
+            if d < 2:
+                raise ValueError(f"cone_dims[{idx}] must be >= 2, got {d}")
+            dims.append(int(d))
+        if reg <= 0.0:
+            raise ValueError(f"reg must be > 0, got {reg}")
+        self._cone_dims = tuple(dims)
+        self._total_dim = sum(self._cone_dims)
+        self._barrier = barrier if barrier is not None else MehrotraBarrier()
+        self._ftb = (
+            fraction_to_boundary if fraction_to_boundary is not None else FractionToBoundary()
+        )
+        self._reg = float(reg)
+
+    @staticmethod
+    def _unwrap(handle: Any) -> Any:
+        fn = getattr(handle, "unwrap", None)
+        return fn() if callable(fn) else handle
+
+    @staticmethod
+    def _negate_tail(u: Any) -> Any:
+        """Apply Lorentz involution ``J(u) = (u_0, -u_1)`` along the last dimension."""
+        out = u.clone()
+        out[..., 1:] = -out[..., 1:]
+        return out
+
+    @staticmethod
+    def _as_scalar_col(value: Any, ref: Any) -> Any:
+        """Broadcast a Python float or ``(...,)``/``(..., 1)`` tensor to ``(..., 1)``."""
+        if isinstance(value, (int, float)):
+            return float(value)
+        val_t = SocpConeHandling._unwrap(value)
+        if len(val_t.shape) < len(ref.shape):
+            return val_t.unsqueeze(-1)
+        return val_t
+
+    @staticmethod
+    def _subtract_scaled_identity(vec: Any, scale: Any) -> Any:
+        """Return ``vec - scale * e_0`` where ``e_0 = (1, 0, ..., 0)``."""
+        out = vec.clone()
+        out[..., :1] = out[..., :1] - SocpConeHandling._as_scalar_col(scale, vec)
+        return out
+
+    @staticmethod
+    def _build_nt_matrix(w0: Any, w1: Any, a: Any, d: int, sign: float) -> Any:
+        """Construct symmetric NT matrix ``[[w0, sign*w1^T], [sign*w1, I + a*w1*w1^T]]``."""
+        batch_shape = w0.shape[:-1]
+        mat = w0.new_zeros((*batch_shape, d, d))
+        sw1 = w1 if sign >= 0.0 else -w1
+        mat[..., 0:1, 0:1] = w0.unsqueeze(-1)
+        mat[..., 0:1, 1:] = sw1.unsqueeze(-2)
+        mat[..., 1:, 0:1] = sw1.unsqueeze(-1)
+        bottom = a.unsqueeze(-1) * (w1.unsqueeze(-1) @ w1.unsqueeze(-2))
+        bottom.diagonal(dim1=-2, dim2=-1).add_(1.0)
+        mat[..., 1:, 1:] = bottom
+        return mat
+
+    @staticmethod
+    def _build_reg_inv_matrix(w0: Any, w1: Any, eta: Any, rho_reg: float, d: int) -> Any:
+        """Exact singularity-free closed-form inverse ``(W^2 + rho_reg * I)^{-1}``.
+
+        Uses the spectral decomposition of the NT matrix ``W = eta * W_bar`` (whose
+        eigenvalues are ``eta * (w0 +- ||w1||)`` and ``eta`` with multiplicity ``d - 2``),
+        cancelling all factors of ``||w1||`` analytically so ``w1 = 0`` never divides by zero.
+        """
+        eta2 = eta * eta
+        n2 = (w1 * w1).sum(dim=-1, keepdim=True)
+        h0 = eta2 + rho_reg
+        denom = h0 * h0 + (4.0 * rho_reg) * eta2 * n2
+        denom_safe = denom.clamp_min(1e-30)
+        h0_safe = h0.clamp_min(1e-30)
+
+        c_even = (eta2 * (2.0 * w0 * w0 - 1.0) + rho_reg) / denom_safe
+        c_odd_coeff = (-2.0 * eta2 * w0) / denom_safe
+        c_odd_w1 = c_odd_coeff * w1
+        inv_h0 = 1.0 / h0_safe
+        c_quad = (2.0 * eta2 * (eta2 - rho_reg)) / (h0_safe * denom_safe)
+
+        batch_shape = w0.shape[:-1]
+        h_inv = w0.new_zeros((*batch_shape, d, d))
+        h_inv[..., 0:1, 0:1] = c_even.unsqueeze(-1)
+        h_inv[..., 0:1, 1:] = c_odd_w1.unsqueeze(-2)
+        h_inv[..., 1:, 0:1] = c_odd_w1.unsqueeze(-1)
+        bottom = c_quad.unsqueeze(-1) * (w1.unsqueeze(-1) @ w1.unsqueeze(-2))
+        bottom.diagonal(dim1=-2, dim2=-1).add_(inv_h0)
+        h_inv[..., 1:, 1:] = bottom
+        return h_inv
+
+    @staticmethod
+    def _build_reg_inv_w_matrix(w0: Any, w1: Any, eta: Any, rho_reg: float, d: int) -> Any:
+        """Exact singularity-free closed-form ``(W^2 + rho_reg * I)^{-1} @ W``."""
+        eta2 = eta * eta
+        n2 = (w1 * w1).sum(dim=-1, keepdim=True)
+        h0 = eta2 + rho_reg
+        denom = h0 * h0 + (4.0 * rho_reg) * eta2 * n2
+        denom_safe = denom.clamp_min(1e-30)
+        h0_safe = h0.clamp_min(1e-30)
+
+        g_even = (eta * w0 * h0) / denom_safe
+        g_odd_coeff = (eta * (rho_reg - eta2)) / denom_safe
+        g_odd_w1 = g_odd_coeff * w1
+        g0 = eta / h0_safe
+        g_quad = (eta / (h0_safe * denom_safe)) * ((h0 * h0) / (w0 + 1.0) - (4.0 * rho_reg) * eta2)
+
+        batch_shape = w0.shape[:-1]
+        g_mat = w0.new_zeros((*batch_shape, d, d))
+        g_mat[..., 0:1, 0:1] = g_even.unsqueeze(-1)
+        g_mat[..., 0:1, 1:] = g_odd_w1.unsqueeze(-2)
+        g_mat[..., 1:, 0:1] = g_odd_w1.unsqueeze(-1)
+        bottom = g_quad.unsqueeze(-1) * (w1.unsqueeze(-1) @ w1.unsqueeze(-2))
+        bottom.diagonal(dim1=-2, dim2=-1).add_(g0)
+        g_mat[..., 1:, 1:] = bottom
+        return g_mat
+
+    @staticmethod
+    def _apply_h_inv_w(w_t: Any, w_inv_t: Any, h_inv_t: Any, vec: Any) -> Any:
+        """Compute ``(W^2 + rho_reg * I)^{-1} W @ vec`` without squaring ``cond(W)``.
+
+        When ``H_inv == W_inv @ W_inv`` (``rho_reg == 0``), uses ``W_inv @ vec`` directly to avoid
+        catastrophic cancellation from forming ``W_inv^2 @ (W @ vec)``. Branchless and zero-sync.
+        """
+        w_inv2 = w_inv_t @ w_inv_t
+        diff = (h_inv_t - w_inv2).abs().amax(dim=(-2, -1))
+        scale = w_inv2.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+        is_unreg = (diff <= 1e-14 * scale).unsqueeze(-1)
+        unreg_term = (w_inv_t @ vec.unsqueeze(-1)).squeeze(-1)
+        reg_term = (h_inv_t @ (w_t @ vec.unsqueeze(-1))).squeeze(-1)
+        return unreg_term.where(is_unreg, reg_term)
+
+    @property
+    def cone_dims(self) -> tuple[int, ...]:
+        return self._cone_dims
+
+    @property
+    def total_dim(self) -> int:
+        return self._total_dim
+
+    @property
+    def num_cones(self) -> int:
+        return len(self._cone_dims)
+
+    @property
+    def barrier_update(self) -> BarrierUpdate:
+        return self._barrier
+
+    @property
+    def fraction_to_boundary(self) -> FractionToBoundary:
+        return self._ftb
+
+    def kind(self) -> str:
+        return "socp_cone"
+
+    def uses_mehrotra(self) -> bool:
+        return self._barrier.uses_mehrotra()
+
+    def mcc_steps(self) -> int:
+        return self._barrier.mcc_steps()
+
+    def primal_reg(self, kkt_norm: float) -> float:
+        if kkt_norm < 0.0:
+            raise ValueError(f"kkt_norm must be >= 0, got {kkt_norm}")
+        return self._reg
+
+    @staticmethod
+    def lorentz_det(u: Any) -> Any:
+        """Compute Lorentz determinant ``u_0^2 - ||u_1||_2^2`` along the last axis."""
+        u_t = SocpConeHandling._unwrap(u)
+        u0 = u_t[..., 0]
+        u1 = u_t[..., 1:]
+        return u0 * u0 - (u1 * u1).sum(dim=-1)
+
+    @staticmethod
+    def jordan_prod(u: Any, v: Any) -> Any:
+        """Euclidean Jordan product ``u o v = (u^T v, u_0 v_1 + v_0 u_1)``."""
+        u_t = SocpConeHandling._unwrap(u)
+        v_t = SocpConeHandling._unwrap(v)
+        u0 = u_t[..., :1]
+        u1 = u_t[..., 1:]
+        v0 = v_t[..., :1]
+        v1 = v_t[..., 1:]
+        out = u_t.new_zeros(u_t.shape)
+        out[..., :1] = u0 * v0 + (u1 * v1).sum(dim=-1, keepdim=True)
+        out[..., 1:] = u0 * v1 + v0 * u1
+        return out
+
+    @staticmethod
+    def jordan_inv(u: Any) -> Any:
+        """Euclidean Jordan inverse ``u^{-1} = J(u) / max(det(u), 1e-24)``."""
+        u_t = SocpConeHandling._unwrap(u)
+        u0 = u_t[..., :1]
+        u1 = u_t[..., 1:]
+        det = (u0 * u0 - (u1 * u1).sum(dim=-1, keepdim=True)).clamp_min(1e-24)
+        return SocpConeHandling._negate_tail(u_t) / det
+
+    @staticmethod
+    def nt_scaling(s: Any, z: Any) -> tuple[Any, Any, Any, Any]:
+        """Compute symmetric Nesterov-Todd scaling ``(W, W_inv, W_inv2, lam_nt)``.
+
+        Satisfies ``W @ z == W_inv @ s == lam_nt``, ``W @ W_inv == I``, and
+        ``W_inv2 == W_inv @ W_inv`` for strictly interior ``s, z in int(Q^d)``.
+        """
+        s_t = SocpConeHandling._unwrap(s)
+        z_t = SocpConeHandling._unwrap(z)
+        d = int(s_t.shape[-1])
+        if d < 2:
+            raise ValueError(f"cone dimension must be >= 2, got {d}")
+        if z_t.shape != s_t.shape:
+            raise ValueError(f"s and z shapes must match, got {s_t.shape} vs {z_t.shape}")
+
+        det_s = SocpConeHandling.lorentz_det(s_t).unsqueeze(-1).clamp_min(1e-24)
+        det_z = SocpConeHandling.lorentz_det(z_t).unsqueeze(-1).clamp_min(1e-24)
+        s_bar = s_t / det_s.sqrt()
+        z_bar = z_t / det_z.sqrt()
+
+        sz_bar = (s_bar * z_bar).sum(dim=-1, keepdim=True)
+        gamma = (0.5 * (1.0 + sz_bar)).clamp_min(1e-12).sqrt()
+        w_bar = (s_bar + SocpConeHandling._negate_tail(z_bar)) / (2.0 * gamma)
+        w0 = w_bar[..., :1]
+        w1 = w_bar[..., 1:]
+        a = 1.0 / (w0 + 1.0)
+
+        w_bar_mat = SocpConeHandling._build_nt_matrix(w0, w1, a, d, 1.0)
+        w_bar_inv_mat = SocpConeHandling._build_nt_matrix(w0, w1, a, d, -1.0)
+
+        eta = (det_s / det_z) ** 0.25
+        eta_mat = eta.unsqueeze(-1)
+        w_mat = eta_mat * w_bar_mat
+        w_inv_mat = w_bar_inv_mat / eta_mat
+        w_inv2_mat = w_inv_mat @ w_inv_mat
+        lam_nt = (w_mat @ z_t.unsqueeze(-1)).squeeze(-1)
+        return w_mat, w_inv_mat, w_inv2_mat, lam_nt
+
+    def step_size_cone(self, v: Any, dv: Any, tau: float | None = None) -> Any:
+        """Exact branchless eigenvalue fraction-to-boundary step size for ``v + alpha dv in Q^d``.
+
+        Maps ``v_bar = v / sqrt(det(v))`` to ``e_0 = (1, 0)`` via the Lorentz boost
+        ``P(v_bar^{-1/2})`` so boundary contact reduces linearly to
+        ``alpha * (||u_1||_2 - u_0) <= 1`` with zero quadratic cancellation.
+        """
+        tau_val = self._ftb.tau if tau is None else float(tau)
+        if not (0.0 < tau_val < 1.0):
+            raise ValueError(f"tau must be in (0, 1), got {tau_val}")
+
+        v_t = self._unwrap(v)
+        dv_t = self._unwrap(dv)
+        if dv_t.shape != v_t.shape:
+            raise ValueError(f"v and dv shapes must match, got {v_t.shape} vs {dv_t.shape}")
+
+        det_v = self.lorentz_det(v_t).unsqueeze(-1).clamp_min(1e-24)
+        inv_sqrt_det = 1.0 / det_v.sqrt()
+        v_bar = v_t * inv_sqrt_det
+        dv_hat = dv_t * inv_sqrt_det
+
+        v0 = v_bar[..., :1]
+        v1 = v_bar[..., 1:]
+        dv0 = dv_hat[..., :1]
+        dv1 = dv_hat[..., 1:]
+
+        dot_v1_dv1 = (v1 * dv1).sum(dim=-1, keepdim=True)
+        u0 = v0 * dv0 - dot_v1_dv1
+        u1 = dv1 + (dot_v1_dv1 / (v0 + 1.0) - dv0) * v1
+        u1_norm = (u1 * u1).sum(dim=-1, keepdim=True).clamp_min(0.0).sqrt()
+
+        lam_max = (u1_norm - u0).squeeze(-1)
+        ones = lam_max.new_ones(lam_max.shape)
+        alpha = (tau_val / lam_max.clamp_min(1e-12)).where(lam_max > 0.0, ones)
+        return alpha.clamp_max(1.0)
+
+    def _initial_single_cone(self, c_block: Any, eps: float) -> tuple[Any, Any]:
+        """Lift one cone block ``c_block`` into strictly interior ``(s, z)``."""
+        s1 = -c_block[..., 1:]
+        s1_norm = (s1 * s1).sum(dim=-1, keepdim=True).clamp_min(0.0).sqrt()
+        s0 = (-c_block[..., :1]).maximum(s1_norm + eps)
+        s = c_block.new_zeros(c_block.shape)
+        s[..., :1] = s0
+        s[..., 1:] = s1
+        z = c_block.new_zeros(c_block.shape)
+        z[..., :1] = 1.0
+        return s, z
+
+    def initial_cone_point(self, c_cone: Any, eps: float = 0.5) -> tuple[Any, Any]:
+        """Return strictly interior ``(s, z)`` with positive Lorentz determinants.
+
+        Supports both a single cone tensor ``(..., d)`` and a concatenated multi-cone
+        tensor ``(..., total_dim)`` matching ``self.cone_dims``.
+        """
+        if eps <= 0.0:
+            raise ValueError(f"eps must be > 0, got {eps}")
+        c_t = self._unwrap(c_cone)
+        last_dim = int(c_t.shape[-1])
+        if len(self._cone_dims) == 1 or last_dim != self._total_dim:
+            return self._initial_single_cone(c_t, float(eps))
+
+        s = c_t.new_zeros(c_t.shape)
+        z = c_t.new_zeros(c_t.shape)
+        offset = 0
+        for d in self._cone_dims:
+            s_k, z_k = self._initial_single_cone(c_t[..., offset : offset + d], float(eps))
+            s[..., offset : offset + d] = s_k
+            z[..., offset : offset + d] = z_k
+            offset += d
+        return s, z
+
+    def condense_cone_block(
+        self,
+        s_b: Any,
+        z_b: Any,
+        c_b: Any,
+        cx_b: Any,
+        cu_b: Any | None,
+        r_c_b: Any,
+        rho_reg: float = 0.0,
+    ) -> tuple[Any, Any | None, Any | None, Any, Any | None, Any, Any, Any, Any, Any]:
+        """Condense one Lorentz cone block into stage Hessian and gradient terms.
+
+        Follows the residual sign convention ``r_p = c_b + s_b`` so
+        ``ds = -r_p - C_x dx - C_u du`` and ``dz = H_inv @ (W @ r_nt - ds)`` where
+        ``H_inv = (W^2 + rho_reg * I)^{-1}`` (exact ``W_inv2`` when ``rho_reg == 0``).
+        """
+        if rho_reg < 0.0:
+            raise ValueError(f"rho_reg must be >= 0, got {rho_reg}")
+        s_t = self._unwrap(s_b)
+        z_t = self._unwrap(z_b)
+        c_t = self._unwrap(c_b)
+        cx_t = self._unwrap(cx_b)
+        r_c_t = self._unwrap(r_c_b)
+
+        w_mat, w_inv_mat, w_inv2_mat, lam_nt = self.nt_scaling(s_t, z_t)
+        r_nt = -self.jordan_prod(self.jordan_inv(lam_nt), r_c_t)
+        r_p = c_t + s_t
+        if rho_reg == 0.0:
+            h_inv = w_inv2_mat
+            r_nt_scaled = (w_inv_mat @ r_nt.unsqueeze(-1)).squeeze(-1)
+        else:
+            d = int(s_t.shape[-1])
+            det_s = self.lorentz_det(s_t).unsqueeze(-1).clamp_min(1e-24)
+            det_z = self.lorentz_det(z_t).unsqueeze(-1).clamp_min(1e-24)
+            s_bar = s_t / det_s.sqrt()
+            z_bar = z_t / det_z.sqrt()
+            sz_bar = (s_bar * z_bar).sum(dim=-1, keepdim=True)
+            gamma = (0.5 * (1.0 + sz_bar)).clamp_min(1e-12).sqrt()
+            w_bar = (s_bar + self._negate_tail(z_bar)) / (2.0 * gamma)
+            eta = (det_s / det_z) ** 0.25
+            h_inv = self._build_reg_inv_matrix(
+                w_bar[..., :1], w_bar[..., 1:], eta, float(rho_reg), d
+            )
+            g_mat = self._build_reg_inv_w_matrix(
+                w_bar[..., :1], w_bar[..., 1:], eta, float(rho_reg), d
+            )
+            r_nt_scaled = (g_mat @ r_nt.unsqueeze(-1)).squeeze(-1)
+
+        rhs_in = r_nt_scaled + (h_inv @ r_p.unsqueeze(-1)).squeeze(-1)
+
+        cx_t_mat = cx_t.transpose(-1, -2)
+        h_cx = h_inv @ cx_t
+        d_q = cx_t_mat @ h_cx
+        d_q = 0.5 * (d_q + d_q.transpose(-1, -2))
+        dq_vec = (cx_t_mat @ rhs_in.unsqueeze(-1)).squeeze(-1)
+
+        if cu_b is not None:
+            cu_t = self._unwrap(cu_b)
+            cu_t_mat = cu_t.transpose(-1, -2)
+            h_cu = h_inv @ cu_t
+            d_r_raw = cu_t_mat @ h_cu
+            d_r: Any | None = 0.5 * (d_r_raw + d_r_raw.transpose(-1, -2))
+            d_m: Any | None = cx_t_mat @ h_cu
+            dr_vec: Any | None = (cu_t_mat @ rhs_in.unsqueeze(-1)).squeeze(-1)
+        else:
+            d_r = None
+            d_m = None
+            dr_vec = None
+
+        return d_q, d_r, d_m, dq_vec, dr_vec, w_mat, w_inv_mat, h_inv, r_nt, lam_nt
+
+    def condense_cone_rhs_only(
+        self,
+        c_b: Any,
+        s_b: Any,
+        cx_b: Any,
+        cu_b: Any | None,
+        W: Any,
+        W_inv: Any,
+        H_inv: Any,
+        lam_nt: Any,
+        r_c_b: Any,
+    ) -> tuple[Any, Any | None, Any]:
+        """Recompute condensed gradient RHS reusing saved NT scaling factors."""
+        c_t = self._unwrap(c_b)
+        s_t = self._unwrap(s_b)
+        cx_t = self._unwrap(cx_b)
+        w_t = self._unwrap(W)
+        w_inv_t = self._unwrap(W_inv)
+        h_inv_t = self._unwrap(H_inv)
+        lam_t = self._unwrap(lam_nt)
+        r_c_t = self._unwrap(r_c_b)
+        if w_inv_t.shape != w_t.shape:
+            raise ValueError(f"W_inv shape {w_inv_t.shape} must match W shape {w_t.shape}")
+
+        r_nt = -self.jordan_prod(self.jordan_inv(lam_t), r_c_t)
+        r_p = c_t + s_t
+        rhs_in = self._apply_h_inv_w(w_t, w_inv_t, h_inv_t, r_nt) + (
+            h_inv_t @ r_p.unsqueeze(-1)
+        ).squeeze(-1)
+
+        dq_vec = (cx_t.transpose(-1, -2) @ rhs_in.unsqueeze(-1)).squeeze(-1)
+        if cu_b is not None:
+            cu_t = self._unwrap(cu_b)
+            dr_vec: Any | None = (cu_t.transpose(-1, -2) @ rhs_in.unsqueeze(-1)).squeeze(-1)
+        else:
+            dr_vec = None
+        return dq_vec, dr_vec, r_nt
+
+    def recover_cone_block(
+        self,
+        c_b: Any,
+        s_b: Any,
+        cx_b: Any,
+        cu_b: Any | None,
+        dx: Any,
+        du: Any | None,
+        W: Any,
+        W_inv: Any,
+        H_inv: Any,
+        r_nt: Any,
+    ) -> tuple[Any, Any]:
+        """Recover primal slack step ``ds`` and dual step ``dz`` for one cone block."""
+        c_t = self._unwrap(c_b)
+        s_t = self._unwrap(s_b)
+        cx_t = self._unwrap(cx_b)
+        dx_t = self._unwrap(dx)
+        w_t = self._unwrap(W)
+        w_inv_t = self._unwrap(W_inv)
+        h_inv_t = self._unwrap(H_inv)
+        r_nt_t = self._unwrap(r_nt)
+        if w_inv_t.shape != w_t.shape:
+            raise ValueError(f"W_inv shape {w_inv_t.shape} must match W shape {w_t.shape}")
+        if h_inv_t.shape != w_t.shape:
+            raise ValueError(f"H_inv shape {h_inv_t.shape} must match W shape {w_t.shape}")
+
+        ds = -(c_t + s_t) - (cx_t @ dx_t.unsqueeze(-1)).squeeze(-1)
+        if cu_b is not None and du is not None:
+            cu_t = self._unwrap(cu_b)
+            du_t = self._unwrap(du)
+            ds = ds - (cu_t @ du_t.unsqueeze(-1)).squeeze(-1)
+        dz = self._apply_h_inv_w(w_t, w_inv_t, h_inv_t, r_nt_t) - (
+            h_inv_t @ ds.unsqueeze(-1)
+        ).squeeze(-1)
+        return ds, dz
+
+    def cone_affine_rhs(self, lam_nt: Any) -> Any:
+        """Compute affine-scaling complementarity RHS ``lam_nt o lam_nt``."""
+        return self.jordan_prod(lam_nt, lam_nt)
+
+    def cone_mehrotra_rhs(
+        self,
+        lam_nt: Any,
+        W: Any,
+        W_inv: Any,
+        ds_aff: Any,
+        dz_aff: Any,
+        mu_corr: Any,
+    ) -> Any:
+        """Compute Mehrotra RHS ``lam_nt o lam_nt + (W^{-1} ds_aff) o (W dz_aff) - mu e``."""
+        w_t = self._unwrap(W)
+        w_inv_t = self._unwrap(W_inv)
+        ds_t = self._unwrap(ds_aff)
+        dz_t = self._unwrap(dz_aff)
+        lam_sq = self.jordan_prod(lam_nt, lam_nt)
+        ds_scaled = (w_inv_t @ ds_t.unsqueeze(-1)).squeeze(-1)
+        dz_scaled = (w_t @ dz_t.unsqueeze(-1)).squeeze(-1)
+        cross = self.jordan_prod(ds_scaled, dz_scaled)
+        return self._subtract_scaled_identity(lam_sq + cross, mu_corr)
+
+    def cone_barrier_rhs(self, lam_nt: Any, mu: Any) -> Any:
+        """Compute barrier complementarity RHS ``lam_nt o lam_nt - mu e``."""
+        return self._subtract_scaled_identity(self.jordan_prod(lam_nt, lam_nt), mu)
+
+    def cone_step_sizes(
+        self,
+        s: Any,
+        z: Any,
+        ds: Any,
+        dz: Any,
+        tau: float | None = None,
+    ) -> tuple[Any, Any]:
+        """Compute per-batch ``(alpha_p, alpha_d)`` across all concatenated cone blocks."""
+        s_t = self._unwrap(s)
+        z_t = self._unwrap(z)
+        ds_t = self._unwrap(ds)
+        dz_t = self._unwrap(dz)
+        if int(s_t.shape[-1]) != self._total_dim:
+            raise ValueError(f"Expected last dim {self._total_dim}, got {int(s_t.shape[-1])}")
+
+        alpha_p: Any = None
+        alpha_d: Any = None
+        offset = 0
+        for d in self._cone_dims:
+            ap_k = self.step_size_cone(
+                s_t[..., offset : offset + d],
+                ds_t[..., offset : offset + d],
+                tau=tau,
+            )
+            ad_k = self.step_size_cone(
+                z_t[..., offset : offset + d],
+                dz_t[..., offset : offset + d],
+                tau=tau,
+            )
+            alpha_p = ap_k if alpha_p is None else alpha_p.minimum(ap_k)
+            alpha_d = ad_k if alpha_d is None else alpha_d.minimum(ad_k)
+            offset += d
+        return alpha_p, alpha_d
+
+    def cone_gap(self, s: Any, z: Any) -> Any:
+        """Return total complementarity gap ``sum_k s_k^T z_k`` of shape ``(...,)``."""
+        s_t = self._unwrap(s)
+        z_t = self._unwrap(z)
+        if int(s_t.shape[-1]) != self._total_dim:
+            raise ValueError(f"Expected last dim {self._total_dim}, got {int(s_t.shape[-1])}")
+        return (s_t * z_t).sum(dim=-1)
+
+    def cone_initial_mu(self, s: Any, z: Any, eps: float = 1e-4) -> Any:
+        """Estimate initial per-cone barrier parameter ``mu = (s^T z) / num_cones``.
+
+        Matches the ``lam_nt o lam_nt = mu e`` convention where each Lorentz cone
+        ``Q^{d_k}`` has Jordan identity ``e_k = (1, 0, ..., 0)`` of trace 1.
+        """
+        gap = self.cone_gap(s, z)
+        floor = max(self._barrier.mu_min, eps * eps)
+        return (gap / float(self.num_cones)).clamp_min(floor)
+
+
 __all__ = [
     "AdaptiveLoqoBarrier",
     "BarrierUpdate",
@@ -1590,4 +2162,5 @@ __all__ = [
     "PmmInequality",
     "PmmParamUpdate",
     "ProximalParamUpdate",
+    "SocpConeHandling",
 ]

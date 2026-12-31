@@ -432,6 +432,8 @@ def test_top_level_public_surface_and_solver_config() -> None:
     for pub in (
         "SolverConfig",
         "ConstraintHandlingSpec",
+        "CompiledConstrainedGraph",
+        "SocpConeHandling",
         "BarrierUpdate",
         "MonotoneBarrier",
         "AdaptiveLoqoBarrier",

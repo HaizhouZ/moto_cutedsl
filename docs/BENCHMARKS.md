@@ -8,7 +8,11 @@ All headline GPU timings below are measured end-to-end on a live **NVIDIA GeForc
 # Run all suites (ipm, bcr, hetero, fem)
 uv run --no-sync python benchmarks/run_all.py --suite all
 
-# Individual suites
+# Individual suites (universal stacked AOT across ALL 9 presets + native 3D SOCP + hardware)
+uv run --no-sync python benchmarks/bench_ipm_friction_cone.py --mode unified --markdown
+uv run --no-sync python benchmarks/bench_ipm_friction_cone.py --mode socp --markdown
+uv run --no-sync python benchmarks/bench_ipm_friction_cone.py --mode hardware --markdown
+uv run --no-sync python benchmarks/bench_ipm_friction_cone.py --mode baseline --markdown
 uv run --no-sync python benchmarks/run_all.py --suite ipm --markdown
 uv run --no-sync python benchmarks/run_all.py --suite bcr
 uv run --no-sync python benchmarks/run_all.py --suite hetero
@@ -17,7 +21,90 @@ uv run --no-sync python benchmarks/run_all.py --suite fem
 
 ---
 
-## 1. Friction-Cone + Torque-Limit IPM (Zero-Blacklist Fair Matrix, `SYNCS=0`)
+## 1. Universal Stacked AOT CuTeDSL Pipeline (`SYNCS=0` — ALL 9 Presets + SOCP)
+
+The pre-stacked zero-`T`-loop AOT pipeline (**4 fused FP64 IPM/KKT CuTeDSL kernels** + **17 unified factor-reusing / fused Schur-scatter / RHS-assembly / primal-recovery / KKT-IR kernels**: `AotSmemBucketFactor{Narrow,Wide,F64}`, `AotFusedSchurScatter{F32,F64}`, `AotSmemLdltFactor/RhsOnlyF32`, `AotSymmetricLdltFactor/RhsOnlyF64`, `AotTwistedBtFactor/RhsOnly` FP32 & FP64, `AotBceAssembleRhs/RecoverPrimal` FP32 & FP64, `AotKktResidualF64`, plus `AotPersistentBcrKernel` for `nx <= 8`, auto-wired via `_AotBceRunnerScope` in both `CompiledConstrainedGraph.solve()` and `LqOptimizer.solve()`) is the **universal execution standard** across **every** constraint-handling preset (`Monotone`, `LOQO`, `Mehrotra`, `Gondzio(2)`, `PMM`, `PIQP`, `SOCP`, `Composite`) — **sharing the exact same engine as unconstrained `solve_stacked`**.
+
+### All-9-Preset Universal Matrix (`Go2 B=32 T=8`, `FilterLineSearchGlobalization`, `SYNCS=0`)
+
+| Scenario | `B` | `T` | Preset | Unfused FP64 (`ms`) | **Universal AOT (`ms`)** | **Speedup** | `conv` | `iters` | `eq` | `compl` | `stat` |
+|---|---:|---:|---|---:|---:|---:|:---:|---:|---:|---:|---:|
+| `Go2` | 32 | 8 | `nullspace_monotone` | 2.776 | **0.252** | **11.03×** | PASS | 13 | `3.1e-13` | `5.1e-06` | `7.4e-13` |
+| **`Go2`** | **32** | **8** | **`nullspace_loqo`** | 2.777 | **0.207** | **13.42×** | PASS | 11 | `3.3e-13` | `3.9e-06` | `8.1e-13` |
+| `Go2` | 32 | 8 | `nullspace_mehrotra` | 3.172 | **0.296** | **10.71×** | PASS | 11 | `3.1e-13` | `1.4e-06` | `1.0e-07` |
+| `Go2` | 32 | 8 | `nullspace_gondzio2` | 3.933 | **0.475** | **8.29×** | PASS | 11 | `2.9e-13` | `1.3e-06` | `4.2e-08` |
+| `Go2` | 32 | 8 | `implicit_monotone` | 2.776 | **0.252** | **11.04×** | PASS | 13 | `3.1e-13` | `5.1e-06` | `7.4e-13` |
+| `Go2` | 32 | 8 | `implicit_mehrotra` | 3.172 | **0.296** | **10.73×** | PASS | 11 | `3.1e-13` | `1.4e-06` | `1.0e-07` |
+| `Go2` | 32 | 8 | `implicit_gondzio2` | 3.934 | **0.474** | **8.29×** | PASS | 11 | `2.9e-13` | `1.3e-06` | `4.2e-08` |
+| **`Go2`** | **32** | **8** | **`pmm`** | 2.779 | **0.207** | **13.42×** | PASS | 11 | `3.8e-10` | `3.9e-06` | `9.4e-10` |
+| `Go2` | 32 | 8 | `piqp` | 3.176 | **0.296** | **10.74×** | PASS | 11 | `3.1e-09` | `1.4e-06` | `1.0e-07` |
+
+### Horizon & Batch Scaling (All 81 / 81 PASS — Representative `Mehrotra` / `Gondzio(2)` / `PMM` / `PIQP` Rows)
+
+| Scenario | `B` | `T` | Preset | Unfused FP64 (`ms`) | **Unified AOT (`ms`)** | **Speedup** | `iters` | `eq` | `compl` | `stat` |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `Go2` | 1 | 8 | `pmm` | 2.259 | **0.190** | **11.89×** | 11 | `2.8e-10` | `2.4e-06` | `6.1e-10` |
+| `Go2` | 1 | 8 | `nullspace_mehrotra` | 2.554 | **0.274** | **9.33×** | 10 | `8.0e-13` | `7.0e-06` | `4.0e-07` |
+| `Go2` | 1 | 8 | `nullspace_gondzio2` | 3.191 | **0.444** | **7.18×** | 10 | `7.6e-13` | `6.4e-06` | `8.4e-07` |
+| `Go2` | 4 | 8 | `pmm` | 2.427 | **0.190** | **12.77×** | 11 | `2.8e-10` | `2.4e-06` | `6.4e-10` |
+| `Go2` | 4 | 8 | `nullspace_mehrotra` | 2.741 | **0.276** | **9.94×** | 10 | `8.0e-13` | `7.6e-06` | `4.2e-06` |
+| `Go2` | 4 | 8 | `nullspace_gondzio2` | 3.378 | **0.450** | **7.51×** | 10 | `7.6e-13` | `6.9e-06` | `5.1e-06` |
+| `Go2` | 1 | 32 | `pmm` | 4.100 | **0.386** | **10.62×** | 12 | `1.9e-09` | `6.7e-06` | `1.2e-09` |
+| `Go2` | 1 | 32 | `nullspace_mehrotra` | 4.508 | **0.534** | **8.44×** | 11 | `2.1e-12` | `2.5e-06` | `3.9e-11` |
+| `Go2` | 1 | 32 | `nullspace_gondzio2` | 5.462 | **0.834** | **6.55×** | 11 | `2.1e-12` | `2.5e-06` | `3.9e-11` |
+| `Go2` | 4 | 32 | `pmm` | 4.420 | **0.388** | **11.40×** | 13 | `9.3e-10` | `2.4e-06` | `5.8e-10` |
+| `Go2` | 4 | 32 | `nullspace_mehrotra` | 4.921 | **0.539** | **9.13×** | 12 | `5.0e-13` | `3.2e-07` | `1.0e-06` |
+| `Go2` | 4 | 32 | `nullspace_gondzio2` | 6.022 | **0.841** | **7.16×** | 12 | `5.0e-13` | `3.2e-07` | `1.0e-06` |
+| **`Go2`** | **32** | **32** | **`pmm`** | 5.875 | **0.573** | **10.25×** | 13 | `9.3e-10` | `2.4e-06` | `6.4e-10` |
+| **`Go2`** | **32** | **32** | **`piqp`** | 6.358 | **0.734** | **8.66×** | 12 | `1.4e-08` | `3.5e-06` | `1.2e-06` |
+| `Go2` | 32 | 32 | `nullspace_gondzio2` | 7.996 | **1.048** | **7.63×** | 12 | `1.1e-12` | `2.2e-06` | `1.0e-06` |
+| `G1` | 1 | 16 | `pmm` | 5.137 | **0.676** | **7.60×** | 12 | `1.7e-10` | `2.0e-06` | `5.1e-10` |
+| `G1` | 1 | 16 | `nullspace_mehrotra` | 5.514 | **0.847** | **6.51×** | 11 | `3.8e-13` | `3.1e-06` | `5.2e-09` |
+| `G1` | 1 | 16 | `nullspace_gondzio2` | 6.390 | **1.193** | **5.36×** | 10 | `6.4e-13` | `7.5e-06` | `5.0e-07` |
+| `G1` | 4 | 16 | `pmm` | 5.556 | **0.681** | **8.16×** | 12 | `2.2e-10` | `2.0e-06` | `5.1e-10` |
+| `G1` | 4 | 16 | `nullspace_mehrotra` | 5.997 | **0.854** | **7.02×** | 11 | `5.6e-13` | `3.1e-06` | `2.6e-06` |
+| `G1` | 4 | 16 | `nullspace_gondzio2` | 6.862 | **1.203** | **5.70×** | 11 | `5.5e-13` | `3.0e-06` | `2.8e-06` |
+| **`G1`** | **32** | **16** | **`pmm`** | 7.004 | **1.032** | **6.79×** | 12 | `3.8e-10` | `3.2e-06` | `7.2e-10` |
+| **`G1`** | **32** | **16** | **`piqp`** | 8.034 | **1.215** | **6.61×** | 10 | `1.0e-08` | `7.9e-06` | `7.2e-06` |
+| `G1` | 32 | 16 | `nullspace_gondzio2` | 9.313 | **1.580** | **5.90×** | 11 | `9.4e-13` | `4.8e-06` | `5.8e-06` |
+
+Standalone fused FP32 IPM kernels (`test_fused_ipm_kernels_gpu.py`, `20/20 PASS`, worst rel err `5.16e-07`):
+- `Go2_T32 B=32`: `stat=0.0040 ms | condense=0.0195 ms | rhs_only=0.0029 ms | recover_ftb=0.0077 ms` (**`0.034 ms` total**)
+- `G1_T16  B=32`: `stat=0.0043 ms | condense=0.0238 ms | rhs_only=0.0030 ms | recover_ftb=0.0092 ms` (**`0.040 ms` total**)
+
+### Native 3D SOCP Lorentz Cone (`SocpConeHandling`) vs 6-Face Linear Pyramid (`SYNCS=0` Graph)
+
+Executed through the unified stacked AOT pipeline (`run_stacked_socp_graph_step`: `AotFusedIpmStationarityF64Kernel` + **3 native FP64 CuTeDSL 3D SOCP kernels** `AotFusedSocp{Condense,CondenseRhsOnly,RecoverFtb}F64Kernel` + authoritative FP64 state / `AotSqpIpmF64Kernel` + Clarabel/ECOS combined symmetric-cone step size + `FilterLineSearchGlobalization()` — **6 / 6 PASS**):
+
+| Scenario | `B` | `T` | Mode | `ni_stage` | `step_ms` (Graph) | `iters` | `total_est_ms` | `conv` | `radial_viol` | `eq` | `compl` | `stat` |
+|---|---:|---:|---|---:|---:|---:|---:|:---:|---:|---:|---:|---:|
+| `Go2/pyramid_6face` | 1 | 8 | 6-face pyramid | 24 | **0.524** | 49 | 25.67 | PASS | **`+1.4e-01`** | `6.7e-09` | `1.8e-06` | `7.4e-05` |
+| **`Go2/socp_3d`** | 1 | 8 | 3D Lorentz SOCP | 18 | **0.300** | **7** | **2.10** | **PASS** | **`-1.0e-07`** | `1.2e-12` | `5.2e-06` | `7.3e-12` |
+| `Go2/pyramid_6face` | 4 | 8 | 6-face pyramid | 24 | **0.532** | 43 | 22.87 | PASS | **`+1.5e-01`** | `6.6e-09` | `1.0e-07` | `2.3e-05` |
+| **`Go2/socp_3d`** | 4 | 8 | 3D Lorentz SOCP | 18 | **0.302** | **7** | **2.11** | **PASS** | **`-1.7e-08`** | `1.3e-12` | `5.2e-06` | `2.2e-11` |
+| `Go2/pyramid_6face` | 32 | 8 | 6-face pyramid | 24 | **0.620** | 44 | 27.28 | PASS | **`+1.5e-01`** | `6.6e-09` | `1.1e-07` | `2.9e-05` |
+| **`Go2/socp_3d`** | 32 | 8 | 3D Lorentz SOCP | 18 | **0.326** | **7** | **2.28** | **PASS** | **`-1.7e-08`** | `1.3e-12` | `8.1e-06` | `2.2e-11` |
+| `G1/pyramid_6face` | 1 | 16 | 6-face pyramid | 36 | **1.530** | 62 | 94.88 | PASS | **`+5.0e-01`** | `6.4e-09` | `6.2e-07` | `2.4e-05` |
+| **`G1/socp_3d`** | 1 | 16 | 3D Lorentz SOCP | 30 | **0.853** | **8** | **6.82** | **PASS** | **`7.7e-08`** | `2.8e-12` | `1.5e-06` | `1.9e-09` |
+| `G1/pyramid_6face` | 4 | 16 | 6-face pyramid | 36 | **1.528** | 42 | 64.17 | PASS | **`+5.4e-01`** | `7.1e-09` | `5.0e-07` | `4.7e-05` |
+| **`G1/socp_3d`** | 4 | 16 | 3D Lorentz SOCP | 30 | **0.861** | **8** | **6.89** | **PASS** | **`1.1e-07`** | `3.2e-12` | `2.0e-06` | `1.9e-09` |
+| `G1/pyramid_6face` | 32 | 16 | 6-face pyramid | 36 | **2.122** | 37 | 78.50 | PASS | **`+5.6e-01`** | `1.0e-08` | `9.1e-07` | `5.9e-05` |
+| **`G1/socp_3d`** | 32 | 16 | 3D Lorentz SOCP | 30 | **1.229** | **8** | **9.83** | **PASS** | **`2.3e-07`** | `3.6e-12` | `3.5e-06` | `1.9e-09` |
+
+### Hardware-Level Dispatch Matrix (`g1_29dof` `ny=99` + `tiny_mpc` `PersistentBcr`, `SYNCS=0` Graph)
+
+| Scenario | `B` | `T` | `nx/nu/ny/ni` | Active Hardware Runners | `step_ms` (Graph) | `iters` | `conv` | `eq` | `compl` | `stat` |
+|---|---:|---:|---|---|---:|---:|:---:|---:|---:|---:|
+| `g1_29dof` | 1 | 16 | `70/29/99/36` | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotTwistedBtFactor/RhsOnly` + `AotKktResidualF64` | **3.705** | 4 | PASS | `2.1e-15` | `7.1e-08` | `1.3e-08` |
+| `g1_29dof` | 4 | 16 | `70/29/99/36` | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotTwistedBtFactor/RhsOnly` + `AotKktResidualF64` | **3.669** | 4 | PASS | `2.1e-15` | `7.1e-08` | `1.3e-08` |
+| **`g1_29dof`** | **32** | **16** | `70/29/99/36` | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotTwistedBtFactor/RhsOnly` + `AotKktResidualF64` | **6.256** (`0.196 ms/r`) | 4 | PASS | `2.1e-15` | `7.1e-08` | `1.3e-08` |
+| `tiny_mpc` | 1 | 16 | `4/2/6/4` | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotPersistentBcr` + `AotBceAssembleRhs/RecoverPrimalF32` | **0.436** | 5 | PASS | `1.1e-13` | `7.5e-07` | `1.3e-06` |
+| `tiny_mpc` | 16 | 16 | `4/2/6/4` | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotPersistentBcr` + `AotBceAssembleRhs/RecoverPrimalF32` | **0.473** | 5 | PASS | `1.1e-13` | `7.5e-07` | `1.3e-06` |
+| **`tiny_mpc`** | **128** | **16** | `4/2/6/4` | `AotSmemBucketFactorNarrow` + `AotFusedSchurScatter` + `AotPersistentBcr` + `AotBceAssembleRhs/RecoverPrimalF32` | **0.571** (`4.5 µs/sys`) | 5 | PASS | `1.1e-13` | `7.5e-07` | `1.3e-06` |
+
+---
+
+## 2. Friction-Cone + Torque-Limit IPM (Zero-Blacklist Fair Matrix, Unfused FP64 Baseline, `SYNCS=0`)
 
 **Every** configuration below uses the **exact same `FilterLineSearchGlobalization()`** (zero mixed globalization!) on linearized pyramid friction cones (`mu = 0.6`, 6 faces/foot) + joint torque limits (`|tau| <= tau_max`), `O(1)` normalized deca-Newtons, `BlockCyclicElimination (fp64)`. `GondzioBarrier(max_corrections=2)` executes its **branchless, zero-`.item()`, zero-refactorization MCC solves inside `CudaGraphRunner`** — **81 / 81 PASS**.
 

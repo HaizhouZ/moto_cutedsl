@@ -9,11 +9,12 @@ Reference:
 from __future__ import annotations
 
 from moto_cutedsl.optimizers.sqp.components import IpmBarrierComponent
-from moto_cutedsl.optimizers.sqp.kernel import SqpIpmKernel
+from moto_cutedsl.optimizers.sqp.kernel import AotSqpIpmF64Kernel, SqpIpmKernel
 from moto_cutedsl.optimizers.sqp.spec import SqpIpmSpec
 from moto_cutedsl.optimizers.sqp.workspace import SqpIpmWorkspace
 
 __all__ = [
+    "AotSqpIpmF64Kernel",
     "IpmBarrierComponent",
     "SqpIpmKernel",
     "SqpIpmSpec",

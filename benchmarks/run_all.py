@@ -27,13 +27,13 @@ def _print_header() -> None:
         print("ERROR: CUDA GPU required for benchmarks.", file=sys.stderr)
         sys.exit(1)
     p = torch.cuda.get_device_properties(0)
-    print(f"# moto_cutedsl Benchmark Suite")
+    print("# moto_cutedsl Benchmark Suite")
     print(
         f"- GPU: `{p.name}` (CC `{p.major}.{p.minor}`, `{p.multi_processor_count}` SMs, "
         f"`{p.total_memory / (1024**3):.2f} GiB` VRAM)"
     )
     print(f"- PyTorch: `{torch.__version__}` · CUDA: `{torch.version.cuda}`")
-    print(f"- Timing: `kCuteDSL.aot.CudaGraphRunner` replay (`SYNCS=0`), CUDA Events")
+    print("- Timing: `kCuteDSL.aot.CudaGraphRunner` replay (`SYNCS=0`), CUDA Events")
     print()
 
 
