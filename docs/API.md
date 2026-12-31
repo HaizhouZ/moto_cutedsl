@@ -322,97 +322,33 @@ Pure device-side barrier/positivity helpers (auto-frozen after ``__init__``).
 
 ## `moto_cutedsl.optimizers.fused.kernel`
 
-Three unified fused/persistent CuTe DSL kernels (ZERO size-based specialization).
+**16 canonical CuTe DSL kernels** and **10 shape-inferring `Aot*Kernel` adapters** (`enforced_modules = ["src/moto_cutedsl"]`).
 
-### `class NodeParallelFusedKernel(CuteKernel[FusedPipelineSpec])`
+### Canonical Kernels (16)
 
-Kernel #1: Fused per-element inequality residual, barrier, and condensation prep.
+- `SymmetricLdltKernel(CuteKernel[FusedPipelineSpec])` — Single-CTA SMEM `LDL^T` (`n <= 64`, FP64/FP32)
+- `BlockedLdltKernel(CuteKernel[FusedPipelineSpec])` — Blocked panel `LDL^T` with `3xTF32_M` Tensor Core `SYRK` (`n > 64`, e.g. `n=3000`)
+- `BatchedGemmF32Kernel(CuteKernel[FusedPipelineSpec])` — Native CuTe DSL batched `GEMM` (`MmaTF32Op`)
+- `PersistentBcrF32Kernel(CuteKernel[FusedPipelineSpec])` — 1-node persistent SMEM BCR (`M*n*n <= 2048`)
+- `TwistedBlockThomasF32Kernel(CuteKernel[FusedPipelineSpec])` — Bidirectional `P=2` SMEM + Tensor Core Block-Thomas (`n <= 128`)
+- `FusedSchurScatterF32Kernel(CuteKernel[FusedPipelineSpec])` — Fused Tensor Core Schur complement + direct flat-slot scatter
+- `SmemLdltF32Kernel(CuteKernel[FusedPipelineSpec])` — Unified SMEM `LDL^T` (narrow + wide, multi-RHS + bucket, `3xTF32_M` `m16n8k8`)
+- `FlatBucketGatherF32Kernel(CuteKernel[FusedPipelineSpec])` — Native CuTe DSL flat-slot bucket gather
+- `FlatBcrSchurKernel(CuteKernel[FusedPipelineSpec])` — Flat L2-resident strided BCR Schur elimination
+- `FlatBcrMergeKernel(CuteKernel[FusedPipelineSpec])` — Flat L2-resident BCR level merge
+- `FlatBcrBackSubKernel(CuteKernel[FusedPipelineSpec])` — Flat L2-resident BCR back-substitution
+- `FlatBcrRhsFwdKernel(CuteKernel[FusedPipelineSpec])` — RHS-only flat BCR forward sweep (IR reuse)
+- `FlatBcrRhsMergeKernel(CuteKernel[FusedPipelineSpec])` — RHS-only flat BCR merge
+- `BucketedCondenseSchurKernel(CuteKernel[FusedPipelineSpec])` — On-chip fused condense + Schur + scatter
+- `BucketedRecoveryKernel(CuteKernel[FusedPipelineSpec])` — Fused FP32 primal/dual recovery
+- `PersistentHeteroLdltF32Kernel(CuteKernel[FusedPipelineSpec])` — Persistent `atomicAdd` LPT refill kernel for heterogeneous multi-robot batches
 
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, c_ineq: CuteTensorLike, slacks: CuteTensorLike, duals_ineq: CuteTensorLike, barrier_mu: CuteTensorLike, out_rp: CuteTensorLike, out_rc: CuteTensorLike, out_sigma: CuteTensorLike, out_rhs_in: CuteTensorLike, batch_size: IndexLike, n_ineq: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, c_ineq: GMemRead[F32], slacks: GMemRead[F32], duals_ineq: GMemRead[F32], barrier_mu: GMemRead[F32], out_rp: GMemWrite[F32], out_rc: GMemWrite[F32], out_sigma: GMemWrite[F32], out_rhs_in: GMemWrite[F32], total: IndexLike, n_ineq: IndexLike) -> None`
+### Zero-Config `AotCompiler` Adapters (10)
 
-### `class PersistentBcrFactorSolveKernel(CuteKernel[FusedPipelineSpec])`
-
-Kernel #2: Unified **blocked right-looking** (`nb = plan.bm`) LU + Solve kernel (FP32).
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, lu_mat: CuteTensorLike, rhs_sol: CuteTensorLike, batch_size: IndexLike, n: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, lu_mat: GMemReadWrite[F32], rhs_sol: GMemReadWrite[F32], n: IndexLike) -> None`
-
-### `class TailStateMachineFusedKernel(CuteKernel[FusedPipelineSpec])`
-
-Kernel #3: Fused masked in-place ``(y, lam, s, z, mu)`` update + ``status_flag``.
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, primal: CuteTensorLike, duals_eq: CuteTensorLike, slacks: CuteTensorLike, duals_ineq: CuteTensorLike, barrier_mu: CuteTensorLike, step_primal: CuteTensorLike, step_duals_eq: CuteTensorLike, step_slacks: CuteTensorLike, step_duals_ineq: CuteTensorLike, alpha_p: CuteTensorLike, alpha_d: CuteTensorLike, comp_gap: CuteTensorLike, status_flag: CuteTensorLike, res_eq: CuteTensorLike, res_ineq: CuteTensorLike, res_compl: CuteTensorLike, res_stat: CuteTensorLike, batch_size: IndexLike, n_primal: IndexLike, n_eq: IndexLike, n_ineq: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, primal: GMemReadWrite[F32], duals_eq: GMemReadWrite[F32], slacks: GMemReadWrite[F32], duals_ineq: GMemReadWrite[F32], barrier_mu: GMemReadWrite[F32], step_primal: GMemRead[F32], step_duals_eq: GMemRead[F32], step_slacks: GMemRead[F32], step_duals_ineq: GMemRead[F32], alpha_p: GMemRead[F32], alpha_d: GMemRead[F32], comp_gap: GMemRead[F32], status_flag: GMemReadWrite[I32], res_eq: GMemRead[F32], res_ineq: GMemRead[F32], res_compl: GMemRead[F32], res_stat: GMemRead[F32], batch_size: IndexLike, n_primal: IndexLike, n_eq: IndexLike, n_ineq: IndexLike) -> None`
-
-### `class MultiCtaTrailingGemmKernel(CuteKernel[FusedPipelineSpec])`
-
-Unified Multi-CTA SMEM-tiled Trailing GEMM: ``A[22] -= L[21] @ U[12]``.
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, lu_mat: CuteTensorLike, batch_size: IndexLike, n: IndexLike, p: IndexLike, pb: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, lu_mat: GMemReadWrite[F32], n: IndexLike, p: IndexLike, pb: IndexLike, tiles_m: IndexLike, tiles_n: IndexLike) -> None`
-
-### `class PanelLuTrsmKernel(CuteKernel[FusedPipelineSpec])`
-
-Unified SMEM diagonal panel LU + parallel TRSM (``U[12]``, ``L[21]``) kernel.
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, lu_mat: CuteTensorLike, batch_size: IndexLike, n: IndexLike, p: IndexLike, pb: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, lu_mat: GMemReadWrite[F32], n: IndexLike, p: IndexLike, pb: IndexLike) -> None`
-
-### `class TriSolveKernel(CuteKernel[FusedPipelineSpec])`
-
-Blocked ``nb = plan.bm`` SMEM-resident row-coalesced forward/back substitution.
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, lu_mat: CuteTensorLike, rhs_sol: CuteTensorLike, batch_size: IndexLike, n: IndexLike, skip_fwd: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, lu_mat: GMemRead[F32], rhs_sol: GMemReadWrite[F32], n: IndexLike, skip_fwd: IndexLike) -> None`
-
-### `class PanelDiagLuKernel(CuteKernel[FusedPipelineSpec])`
-
-Factorizes the ``pb x pb`` diagonal panel ``A[p:p+pb, p:p+pb]`` completely in SMEM.
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, lu_mat: CuteTensorLike, rhs_sol: CuteTensorLike, batch_size: IndexLike, n: IndexLike, p: IndexLike, pb: IndexLike, fuse_fwd: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, lu_mat: GMemReadWrite[F32], rhs_sol: GMemReadWrite[F32], n: IndexLike, p: IndexLike, pb: IndexLike, fuse_fwd: IndexLike) -> None`
-
-### `class MultiCtaPanelTrsmKernel(CuteKernel[FusedPipelineSpec])`
-
-Multi-CTA fused TRSM for BOTH ``U[12]`` and ``L[21]`` saturating all 128 SMs.
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, lu_mat: CuteTensorLike, rhs_sol: CuteTensorLike, batch_size: IndexLike, n: IndexLike, p: IndexLike, pb: IndexLike, fuse_fwd: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, lu_mat: GMemReadWrite[F32], rhs_sol: GMemReadWrite[F32], n: IndexLike, p: IndexLike, pb: IndexLike, tiles: IndexLike, fuse_fwd: IndexLike) -> None`
-
-### `class SymmetricLdltKernel(CuteKernel[FusedPipelineSpec])`
-
-Fused single-launch batched symmetric indefinite ``LDL^T`` + multi-RHS solver (FP64).
-
-- `default_spec(cls) -> FusedPipelineSpec`
-- `aot_signature(self) -> AotSpec`
-- `launch_config(self, n: int) -> LaunchConfig`
-- `launch(self, sym_mat: CuteTensorLike, rhs_sol: CuteTensorLike, batch_size: IndexLike, n: IndexLike, num_rhs: IndexLike, stream: CuteStreamLike) -> None`
-- `kernel(self, sym_mat: GMemRead[F64], rhs_sol: GMemReadWrite[F64], n: IndexLike, num_rhs: IndexLike) -> None`
+- `AotSmemLdltNarrowKernel`, `AotSmemLdltWideKernel`
+- `AotSmemBucketNarrowKernel`, `AotSmemBucketWideKernel`
+- `AotPersistentBcrKernel`, `AotTwistedBtKernel`, `AotHeteroLdltKernel`
+- `AotFusedSchurScatterKernel`, `AotFlatBucketGatherKernel`, `AotBatchedGemmKernel`
 
 ## `moto_cutedsl.optimizers.fused.model`
 
@@ -1088,3 +1024,26 @@ Unified batched workspace aggregating private buffers across lifetimes.
 - `solver_constraints(self) -> CuteTensorLike`
 - `world_params(self) -> CuteTensorLike | None`
 - `capture_scratch(self) -> CuteTensorLike | None`
+
+### `class FactorGraph(ContractBase)` (Declarative Moto-Style API)
+
+- `sym(self, name, init_or_dim=None, **subfields) -> FactorVar` (lazy `_CasadiFactorVar(FactorVar, ca.SX)` when `casadi` is installed)
+- `syms(self, name, count, init_or_dim=None, **subfields) -> FactorVarSeq`
+- `add_node(self, name, *, vars) -> FactorNode`
+- `minimize(self, expr, *, vars=None, hessian=None, name=None, least_squares=False) -> FactorNode`
+- `subject_to(self, constraint, *, vars=None, hessian=None, name=None) -> FactorConstraint`
+- `compile(self, *, hw=None, config=None, autotune=False, tuning_table=None, stream=None) -> CompiledFactorGraph`
+- Traversal: `nodes`, `factors`, `edges`, `node(name)`, `neighbors(v)`, `incident_factors(v)`, `degree(v)`, `bfs(start)`, `dfs(start)`, `connected_components()`, `to_mermaid()`, `__len__`, `__iter__`, `__contains__`
+
+### `class SolverConfig(ContractBase)`
+
+- `default_hessian: str = "gauss_newton"` (`"gauss_newton" | "exact"`)
+- `tol: float = 1e-5`, `eq_tol: float = 1e-5`, `stat_tol: float = 1e-6`, `max_iters: int = 20`
+- `primal_reg: float = 0.0`, `dual_reg: float = 0.0`, `ir_iters: int = 1`, `precision_mode: str = "mixed_fp32_ir"`
+
+### `class FactorSolution(ContractBase)`
+
+- `sol(handle)` / `sol.get(handle)` / `sol[handle]` / `sol[node, var]`
+- `sol.state_view(var) -> StateView`, `sol.node_state_view(node) -> StateView`
+- `sol.dual(c)` / `sol(c)` / `sol.residual(c)`
+- `converged`, `iterations`, `max_eq_residual`, `max_stat_residual`, `plan`, `topology`

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from moto_cutedsl.backward_pass import (
+    StackedBucketInput,
+    StackedChainInput,
+)
 from moto_cutedsl.model import (
     BackwardPassBlockElimination as BackwardPassBlockElimination,
     BlockLinalgBackend as BlockLinalgBackend,
@@ -44,6 +48,10 @@ from moto_cutedsl.model import (
     VariableSpec,
     ZeroOrderFunctions as ZeroOrderFunctions,
 )
+from moto_cutedsl.optimizers.fused import (
+    ExecutionDispatchPlan,
+    HardwareSpec,
+)
 from moto_cutedsl.optimizers.results import (
     BatchItemResult as BatchItemResult,
     ConvergenceMetrics as ConvergenceMetrics,
@@ -52,6 +60,19 @@ from moto_cutedsl.optimizers.results import (
     OCPGraphEdgeResult as OCPGraphEdgeResult,
     OCPGraphResult as OCPGraphResult,
     OptimizationResult,
+)
+from moto_cutedsl.solver import (
+    CompiledFactorGraph,
+    FactorConstraint,
+    FactorExpr,
+    FactorFieldVar,
+    FactorGraph,
+    FactorNode,
+    FactorSolution,
+    FactorVar,
+    FactorVarSeq,
+    FactorVarSlice,
+    SolverConfig,
 )
 from moto_cutedsl.workspace import (
     CaptureWorkspace as CaptureWorkspace,
@@ -65,8 +86,20 @@ from moto_cutedsl.workspace import (
 )
 
 __all__ = [
+    "CompiledFactorGraph",
     "ConstraintExpr",
     "EdgeEqualityFunc",
+    "ExecutionDispatchPlan",
+    "FactorConstraint",
+    "FactorExpr",
+    "FactorFieldVar",
+    "FactorGraph",
+    "FactorNode",
+    "FactorSolution",
+    "FactorVar",
+    "FactorVarSeq",
+    "FactorVarSlice",
+    "HardwareSpec",
     "OCPBuilder",
     "OCPGraph",
     "OCPGraphEdge",
@@ -74,6 +107,9 @@ __all__ = [
     "ProblemEdge",
     "ProblemFormulation",
     "ProblemNode",
+    "SolverConfig",
+    "StackedBucketInput",
+    "StackedChainInput",
     "StateView",
     "SymVar",
     "VariableSpec",

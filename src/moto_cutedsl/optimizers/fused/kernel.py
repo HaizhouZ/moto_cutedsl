@@ -1,10 +1,19 @@
-"""Three unified fused/persistent CuTe DSL kernels (ZERO size-based specialization).
+"""Unified 3-layer canonical CuTe DSL kernel suite for ``moto_cutedsl``.
 
-1. ``NodeParallelFusedKernel`` — fused node/edge residuals, complementarity, & condensation.
-2. ``PersistentBcrFactorSolveKernel`` — unified single-kernel batched ``LU -> Forward -> Back``
-   solver in ``FP32`` (paired with fixed-iteration ``IterativeRefinement`` on the host/graph).
-3. ``TailStateMachineFusedKernel`` — fused masked in-place ``(y, lam, s, z, mu)`` update
-   + branchless device ``status_flag`` transition (``0=run, 1=conv, 2=resto, 3=infeas``).
+Layer 1 — Dense SPD Block Solvers:
+    * ``SymmetricLdltKernel`` (``n <= 64``, FP32/FP64)
+    * ``SmemLdltF32Kernel`` (``64 < n <= 192``, narrow+wide, multi-RHS + fused bucket)
+    * ``PersistentHeteroLdltF32Kernel`` (ragged LPT ``atomicAdd`` refill, ``n <= 192``)
+    * ``BlockedLdltKernel`` (``n > 192``, ``3xTF32_M`` SYRK + ``b=32`` SMEM ``solve_rhs``)
+
+Layer 2 — Block-Tridiagonal Chain Solvers:
+    * ``PersistentBcrF32Kernel`` (1-node SMEM BCR, ``M * n * n <= 2048``)
+    * ``FlatBcr*`` (``Schur``, ``Merge``, ``BackSub``, ``RhsFwd``, ``RhsMerge`` — ``O(log T)``)
+    * ``TwistedBlockThomasF32Kernel`` (``P=2`` bidirectional SMEM + Tensor Core, ``n <= 128``)
+
+Layer 3 — Bucket Condense & Recovery:
+    * ``BucketedCondenseSchurKernel`` + ``BucketedRecoveryKernel`` (``n <= 64``)
+    * ``FusedSchurScatterF32Kernel`` + ``FlatBucketGatherF32Kernel`` + ``BatchedGemmF32Kernel``
 """
 
 from __future__ import annotations
@@ -18,1253 +27,6 @@ from kCuteDSL.types import F32, F64, I32, CuteStreamLike, CuteTensorLike, IndexL
 
 from moto_cutedsl.optimizers.fused.components import FusedMathComponent
 from moto_cutedsl.optimizers.fused.spec import FusedPipelineSpec
-
-
-@aot_kernel("node_parallel_fused")
-class NodeParallelFusedKernel(CuteKernel[FusedPipelineSpec]):
-    """Kernel #1: Fused per-element inequality residual, barrier, and condensation prep."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_ineq = SymDim("B_N_ineq", divisibility=1, min_value=1)
-        batch = SymDim("B", divisibility=1, min_value=1)
-        return AotSpec(
-            name="node_parallel_fused",
-            tensors=(
-                SymbolicTensorSpec("c_ineq", "float32", (n_ineq,), access="read"),
-                SymbolicTensorSpec("slacks", "float32", (n_ineq,), access="read"),
-                SymbolicTensorSpec("duals_ineq", "float32", (n_ineq,), access="read"),
-                SymbolicTensorSpec("barrier_mu", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("out_rp", "float32", (n_ineq,), access="write"),
-                SymbolicTensorSpec("out_rc", "float32", (n_ineq,), access="write"),
-                SymbolicTensorSpec("out_sigma", "float32", (n_ineq,), access="write"),
-                SymbolicTensorSpec("out_rhs_in", "float32", (n_ineq,), access="write"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.block_size
-        blocks = (n + threads - 1) // threads
-        return LaunchConfig(grid=(blocks, 1, 1), block=(threads, 1, 1), smem_bytes=0)
-
-    @cute.jit
-    def launch(
-        self,
-        c_ineq: CuteTensorLike,
-        slacks: CuteTensorLike,
-        duals_ineq: CuteTensorLike,
-        barrier_mu: CuteTensorLike,
-        out_rp: CuteTensorLike,
-        out_rc: CuteTensorLike,
-        out_sigma: CuteTensorLike,
-        out_rhs_in: CuteTensorLike,
-        batch_size: IndexLike,
-        n_ineq: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_c: GMemRead[F32] = GMemRead(c_ineq, alignment_bytes=16)
-        g_s: GMemRead[F32] = GMemRead(slacks, alignment_bytes=16)
-        g_z: GMemRead[F32] = GMemRead(duals_ineq, alignment_bytes=16)
-        g_mu: GMemRead[F32] = GMemRead(barrier_mu, alignment_bytes=16)
-        g_rp: GMemWrite[F32] = GMemWrite(out_rp, alignment_bytes=16)
-        g_rc: GMemWrite[F32] = GMemWrite(out_rc, alignment_bytes=16)
-        g_sig: GMemWrite[F32] = GMemWrite(out_sigma, alignment_bytes=16)
-        g_rhs: GMemWrite[F32] = GMemWrite(out_rhs_in, alignment_bytes=16)
-
-        total = batch_size * n_ineq
-        threads = self.spec.block_size
-        blocks = (total + threads - 1) // threads
-        self.kernel(g_c, g_s, g_z, g_mu, g_rp, g_rc, g_sig, g_rhs, total, n_ineq).launch(
-            grid=(blocks, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        c_ineq: GMemRead[F32],
-        slacks: GMemRead[F32],
-        duals_ineq: GMemRead[F32],
-        barrier_mu: GMemRead[F32],
-        out_rp: GMemWrite[F32],
-        out_rc: GMemWrite[F32],
-        out_sigma: GMemWrite[F32],
-        out_rhs_in: GMemWrite[F32],
-        total: IndexLike,
-        n_ineq: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-        gid = bidx * bdim + tidx
-
-        if gid < total:
-            b_idx = gid // n_ineq
-            eps = cutlass.Float32(1e-12)
-            c_v = cutlass.Float32(c_ineq.load(gid))
-            s_raw = cutlass.Float32(slacks.load(gid))
-            s_v = s_raw
-            if s_v < eps:
-                s_v = eps
-            z_raw = cutlass.Float32(duals_ineq.load(gid))
-            z_v = z_raw
-            if z_v < eps:
-                z_v = eps
-            mu_v = cutlass.Float32(barrier_mu.load(b_idx))
-
-            rp = c_v + s_v
-            rc = s_v * z_v - mu_v
-            sigma = z_v / s_v
-            rhs_in = (z_v * rp - rc) / s_v
-
-            out_rp.store(rp, gid)
-            out_rc.store(rc, gid)
-            out_sigma.store(sigma, gid)
-            out_rhs_in.store(rhs_in, gid)
-
-
-@aot_kernel("persistent_bcr_factor_solve")
-class PersistentBcrFactorSolveKernel(CuteKernel[FusedPipelineSpec]):
-    """Kernel #2: Unified **blocked right-looking** (`nb = plan.bm`) LU + Solve kernel (FP32).
-
-    Directly consumes ``TileSchedulePlan`` fields from ``self.spec``:
-    - ``nb = self.spec.bm`` (panel width — 1 panel for ``nx <= 32``, 2 for ``64``, 4 for ``100``)
-    - ``threads = self.spec.num_warps * 32``
-    - ``smem_bytes = (stages * (bm * bk + bk * bn) + bm * bn) * 4``
-    Executes SMEM-resident diagonal panel LU, parallel TRSM (``L[21], U[12]``),
-    **register-accumulated rank-``nb`` Trailing GEMM** (``A[22] -= L[21] @ U[12]``),
-    and SMEM-resident column-parallel forward/back substitution with **zero size branches**.
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        vec_dim = SymDim("B_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="persistent_bcr_factor_solve",
-            tensors=(
-                SymbolicTensorSpec("lu_mat", "float32", (mat_dim,), access="readwrite"),
-                SymbolicTensorSpec("rhs_sol", "float32", (vec_dim,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.num_warps * 32
-        smem_bytes = (
-            self.spec.stages * (self.spec.bm * self.spec.bk + self.spec.bk * self.spec.bn)
-            + self.spec.bm * self.spec.bn
-        ) * 4
-        return LaunchConfig(grid=(n, 1, 1), block=(threads, 1, 1), smem_bytes=smem_bytes)
-
-    @cute.jit
-    def launch(
-        self,
-        lu_mat: CuteTensorLike,
-        rhs_sol: CuteTensorLike,
-        batch_size: IndexLike,
-        n: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_mat: GMemReadWrite[F32] = GMemReadWrite(lu_mat, alignment_bytes=16)
-        g_rhs: GMemReadWrite[F32] = GMemReadWrite(rhs_sol, alignment_bytes=16)
-        threads = self.spec.num_warps * 32
-        self.kernel(g_mat, g_rhs, n).launch(
-            grid=(batch_size, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        lu_mat: GMemReadWrite[F32],
-        rhs_sol: GMemReadWrite[F32],
-        n: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        # Plan-derived SMEM buffers via SmemAllocator (outside all dynamic loops).
-        nb = self.spec.bm
-        smem_cap = self.spec.bm * self.spec.bn
-        rhs_cap = 2048 if smem_cap < 2048 else smem_cap
-        smem = cutlass.utils.SmemAllocator()
-        smem_layout = cute.make_layout((smem_cap,))
-        rhs_layout = cute.make_layout((rhs_cap,))
-        s_panel = smem.allocate_tensor(cutlass.Float32, smem_layout, 16)
-        s_rhs = smem.allocate_tensor(cutlass.Float32, rhs_layout, 16)
-
-        mat_base = bidx * n * n
-        vec_base = bidx * n
-        eps = cutlass.Float32(1e-12)
-
-        # 1. Blocked right-looking LU factorization: p = 0, nb, 2*nb, ...
-        p = n - n
-        while p < n:
-            pb = n - p
-            if pb > nb:
-                pb = nb
-
-            # 1a. Cooperatively load diagonal panel A[p:p+pb, p:p+pb] into SMEM s_panel
-            panel_elems = pb * pb
-            ld_idx = tidx
-            while ld_idx < panel_elems:
-                r0 = ld_idx // pb
-                c0 = ld_idx - r0 * pb
-                s_panel[r0 * nb + c0] = cutlass.Float32(
-                    lu_mat.load(mat_base + (p + r0) * n + (p + c0))
-                )
-                ld_idx = ld_idx + bdim
-            cute.arch.sync_threads()
-
-            # 1b. Factorize diagonal panel completely inside SMEM (zero global memory traffic)
-            for kk in cutlass.range(pb):
-                piv = s_panel[kk * nb + kk]
-                if piv >= cutlass.Float32(0.0) and piv < eps:
-                    piv = eps
-                if piv < cutlass.Float32(0.0) and piv > -eps:
-                    piv = -eps
-                inv_piv = cutlass.Float32(1.0) / piv
-
-                pi = kk + 1 + tidx
-                while pi < pb:
-                    s_panel[pi * nb + kk] = s_panel[pi * nb + kk] * inv_piv
-                    pi = pi + bdim
-                cute.arch.sync_threads()
-
-                pr = pb - (kk + 1)
-                pr_tot = pr * pr
-                pu = tidx
-                while pu < pr_tot:
-                    di = pu // pr
-                    dj = pu - di * pr
-                    ii = kk + 1 + di
-                    jj = kk + 1 + dj
-                    s_panel[ii * nb + jj] = (
-                        s_panel[ii * nb + jj] - s_panel[ii * nb + kk] * s_panel[kk * nb + jj]
-                    )
-                    pu = pu + bdim
-                cute.arch.sync_threads()
-
-            # 1c. Store factorized diagonal panel back to global memory
-            st_idx = tidx
-            while st_idx < panel_elems:
-                r0 = st_idx // pb
-                c0 = st_idx - r0 * pb
-                lu_mat.store(s_panel[r0 * nb + c0], mat_base + (p + r0) * n + (p + c0))
-                st_idx = st_idx + bdim
-            cute.arch.sync_threads()
-
-            # 1d. Parallel TRSM (U[12], L[21]) + register-accumulated rank-nb Trailing GEMM
-            rem = n - (p + pb)
-            if rem > 0:
-                # TRSM U[12]: each thread solves one or more columns using SMEM L[11]
-                tc = tidx
-                while tc < rem:
-                    col = p + pb + tc
-                    for rr in cutlass.range(pb):
-                        acc = cutlass.Float32(lu_mat.load(mat_base + (p + rr) * n + col))
-                        for kk in cutlass.range(rr):
-                            uk = cutlass.Float32(lu_mat.load(mat_base + (p + kk) * n + col))
-                            acc = acc - s_panel[rr * nb + kk] * uk
-                        lu_mat.store(acc, mat_base + (p + rr) * n + col)
-                    tc = tc + bdim
-
-                # TRSM L[21]: each thread solves one or more rows using SMEM U[11]
-                tr = tidx
-                while tr < rem:
-                    row = p + pb + tr
-                    for cc in cutlass.range(pb):
-                        acc = cutlass.Float32(lu_mat.load(mat_base + row * n + (p + cc)))
-                        for kk in cutlass.range(cc):
-                            lk = cutlass.Float32(lu_mat.load(mat_base + row * n + (p + kk)))
-                            acc = acc - lk * s_panel[kk * nb + cc]
-                        ucc = s_panel[cc * nb + cc]
-                        if ucc >= cutlass.Float32(0.0) and ucc < eps:
-                            ucc = eps
-                        if ucc < cutlass.Float32(0.0) and ucc > -eps:
-                            ucc = -eps
-                        lu_mat.store(acc / ucc, mat_base + row * n + (p + cc))
-                    tr = tr + bdim
-                cute.arch.sync_threads()
-
-                # Rank-nb Trailing GEMM: A[22] -= L[21] @ U[12] (1 load + 1 store per panel!)
-                tot_tr = rem * rem
-                tg = tidx
-                while tg < tot_tr:
-                    di = tg // rem
-                    dj = tg - di * rem
-                    gi = p + pb + di
-                    gj = p + pb + dj
-                    a_idx = mat_base + gi * n + gj
-                    acc = cutlass.Float32(lu_mat.load(a_idx))
-                    for kk in cutlass.range(pb):
-                        lk = cutlass.Float32(lu_mat.load(mat_base + gi * n + (p + kk)))
-                        uk = cutlass.Float32(lu_mat.load(mat_base + (p + kk) * n + gj))
-                        acc = acc - lk * uk
-                    lu_mat.store(acc, a_idx)
-                    tg = tg + bdim
-                cute.arch.sync_threads()
-
-            p = p + nb
-
-        # 2. Cooperatively load RHS into SMEM once
-        r_load = tidx
-        while r_load < n:
-            s_rhs[r_load] = cutlass.Float32(rhs_sol.load(vec_base + r_load))
-            r_load = r_load + bdim
-        cute.arch.sync_threads()
-
-        # 3. Column-parallel forward substitution (Ly = b) in SMEM
-        for j in cutlass.range(n):
-            yj = s_rhs[j]
-            i = j + 1 + tidx
-            while i < n:
-                lij = cutlass.Float32(lu_mat.load(mat_base + i * n + j))
-                s_rhs[i] = s_rhs[i] - lij * yj
-                i = i + bdim
-            cute.arch.sync_threads()
-
-        # 4. Column-parallel back substitution (Ux = y) in SMEM
-        t_back = tidx
-        for r in cutlass.range(n):
-            j = n - 1 - r
-            if tidx == 0:
-                ujj = cutlass.Float32(lu_mat.load(mat_base + j * n + j))
-                if ujj >= cutlass.Float32(0.0) and ujj < eps:
-                    ujj = eps
-                if ujj < cutlass.Float32(0.0) and ujj > -eps:
-                    ujj = -eps
-                s_rhs[j] = s_rhs[j] / ujj
-            cute.arch.sync_threads()
-            xj = s_rhs[j]
-            ri = t_back
-            while ri < j:
-                uij = cutlass.Float32(lu_mat.load(mat_base + ri * n + j))
-                s_rhs[ri] = s_rhs[ri] - uij * xj
-                ri = ri + bdim
-            cute.arch.sync_threads()
-
-        # 5. Cooperatively store solution back to global memory once
-        rs = t_back
-        while rs < n:
-            rhs_sol.store(s_rhs[rs], vec_base + rs)
-            rs = rs + bdim
-
-
-@aot_kernel("tail_state_machine_fused")
-class TailStateMachineFusedKernel(CuteKernel[FusedPipelineSpec]):
-    """Kernel #3: Fused masked in-place ``(y, lam, s, z, mu)`` update + ``status_flag``."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        primal_dim = SymDim("B_N_primal", divisibility=1, min_value=1)
-        eq_dim = SymDim("B_N_eq", divisibility=1, min_value=1)
-        ineq_dim = SymDim("B_N_ineq", divisibility=1, min_value=1)
-        batch = SymDim("B", divisibility=1, min_value=1)
-        return AotSpec(
-            name="tail_state_machine_fused",
-            tensors=(
-                SymbolicTensorSpec("primal", "float32", (primal_dim,), access="readwrite"),
-                SymbolicTensorSpec("duals_eq", "float32", (eq_dim,), access="readwrite"),
-                SymbolicTensorSpec("slacks", "float32", (ineq_dim,), access="readwrite"),
-                SymbolicTensorSpec("duals_ineq", "float32", (ineq_dim,), access="readwrite"),
-                SymbolicTensorSpec("barrier_mu", "float32", (batch,), access="readwrite"),
-                SymbolicTensorSpec("step_primal", "float32", (primal_dim,), access="read"),
-                SymbolicTensorSpec("step_duals_eq", "float32", (eq_dim,), access="read"),
-                SymbolicTensorSpec("step_slacks", "float32", (ineq_dim,), access="read"),
-                SymbolicTensorSpec("step_duals_ineq", "float32", (ineq_dim,), access="read"),
-                SymbolicTensorSpec("alpha_p", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("alpha_d", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("comp_gap", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("status_flag", "int32", (batch,), access="readwrite"),
-                SymbolicTensorSpec("res_eq", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("res_ineq", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("res_compl", "float32", (batch,), access="read"),
-                SymbolicTensorSpec("res_stat", "float32", (batch,), access="read"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.block_size
-        blocks = (n + threads - 1) // threads
-        return LaunchConfig(grid=(blocks, 1, 1), block=(threads, 1, 1), smem_bytes=0)
-
-    @cute.jit
-    def launch(
-        self,
-        primal: CuteTensorLike,
-        duals_eq: CuteTensorLike,
-        slacks: CuteTensorLike,
-        duals_ineq: CuteTensorLike,
-        barrier_mu: CuteTensorLike,
-        step_primal: CuteTensorLike,
-        step_duals_eq: CuteTensorLike,
-        step_slacks: CuteTensorLike,
-        step_duals_ineq: CuteTensorLike,
-        alpha_p: CuteTensorLike,
-        alpha_d: CuteTensorLike,
-        comp_gap: CuteTensorLike,
-        status_flag: CuteTensorLike,
-        res_eq: CuteTensorLike,
-        res_ineq: CuteTensorLike,
-        res_compl: CuteTensorLike,
-        res_stat: CuteTensorLike,
-        batch_size: IndexLike,
-        n_primal: IndexLike,
-        n_eq: IndexLike,
-        n_ineq: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_y: GMemReadWrite[F32] = GMemReadWrite(primal, alignment_bytes=16)
-        g_lam: GMemReadWrite[F32] = GMemReadWrite(duals_eq, alignment_bytes=16)
-        g_s: GMemReadWrite[F32] = GMemReadWrite(slacks, alignment_bytes=16)
-        g_z: GMemReadWrite[F32] = GMemReadWrite(duals_ineq, alignment_bytes=16)
-        g_mu: GMemReadWrite[F32] = GMemReadWrite(barrier_mu, alignment_bytes=16)
-        g_dy: GMemRead[F32] = GMemRead(step_primal, alignment_bytes=16)
-        g_dlam: GMemRead[F32] = GMemRead(step_duals_eq, alignment_bytes=16)
-        g_ds: GMemRead[F32] = GMemRead(step_slacks, alignment_bytes=16)
-        g_dz: GMemRead[F32] = GMemRead(step_duals_ineq, alignment_bytes=16)
-        g_ap: GMemRead[F32] = GMemRead(alpha_p, alignment_bytes=16)
-        g_ad: GMemRead[F32] = GMemRead(alpha_d, alignment_bytes=16)
-        g_gap: GMemRead[F32] = GMemRead(comp_gap, alignment_bytes=16)
-        g_st: GMemReadWrite[I32] = GMemReadWrite(status_flag, alignment_bytes=16)
-        g_req: GMemRead[F32] = GMemRead(res_eq, alignment_bytes=16)
-        g_rineq: GMemRead[F32] = GMemRead(res_ineq, alignment_bytes=16)
-        g_rcmp: GMemRead[F32] = GMemRead(res_compl, alignment_bytes=16)
-        g_rst: GMemRead[F32] = GMemRead(res_stat, alignment_bytes=16)
-
-        max_dim = n_primal
-        if n_eq > max_dim:
-            max_dim = n_eq
-        if n_ineq > max_dim:
-            max_dim = n_ineq
-        total = batch_size * max_dim
-        threads = self.spec.block_size
-        blocks = (total + threads - 1) // threads
-        self.kernel(
-            g_y,
-            g_lam,
-            g_s,
-            g_z,
-            g_mu,
-            g_dy,
-            g_dlam,
-            g_ds,
-            g_dz,
-            g_ap,
-            g_ad,
-            g_gap,
-            g_st,
-            g_req,
-            g_rineq,
-            g_rcmp,
-            g_rst,
-            batch_size,
-            n_primal,
-            n_eq,
-            n_ineq,
-        ).launch(
-            grid=(blocks, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        primal: GMemReadWrite[F32],
-        duals_eq: GMemReadWrite[F32],
-        slacks: GMemReadWrite[F32],
-        duals_ineq: GMemReadWrite[F32],
-        barrier_mu: GMemReadWrite[F32],
-        step_primal: GMemRead[F32],
-        step_duals_eq: GMemRead[F32],
-        step_slacks: GMemRead[F32],
-        step_duals_ineq: GMemRead[F32],
-        alpha_p: GMemRead[F32],
-        alpha_d: GMemRead[F32],
-        comp_gap: GMemRead[F32],
-        status_flag: GMemReadWrite[I32],
-        res_eq: GMemRead[F32],
-        res_ineq: GMemRead[F32],
-        res_compl: GMemRead[F32],
-        res_stat: GMemRead[F32],
-        batch_size: IndexLike,
-        n_primal: IndexLike,
-        n_eq: IndexLike,
-        n_ineq: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-        gid = bidx * bdim + tidx
-
-        math_comp = FusedMathComponent(self.spec)
-
-        if gid < batch_size * n_primal:
-            b_p = gid // n_primal
-            st_p = status_flag.load(b_p)
-            if st_p == 0 or st_p == 2:
-                ap_p = cutlass.Float32(alpha_p.load(b_p))
-                primal.store(
-                    cutlass.Float32(primal.load(gid))
-                    + ap_p * cutlass.Float32(step_primal.load(gid)),
-                    gid,
-                )
-
-        if gid < batch_size * n_eq:
-            b_e = gid // n_eq
-            st_e = status_flag.load(b_e)
-            if st_e == 0 or st_e == 2:
-                ad_e = cutlass.Float32(alpha_d.load(b_e))
-                duals_eq.store(
-                    cutlass.Float32(duals_eq.load(gid))
-                    + ad_e * cutlass.Float32(step_duals_eq.load(gid)),
-                    gid,
-                )
-
-        if gid < batch_size * n_ineq:
-            b_i = gid // n_ineq
-            st_i = status_flag.load(b_i)
-            if st_i == 0 or st_i == 2:
-                ap_i = cutlass.Float32(alpha_p.load(b_i))
-                ad_i = cutlass.Float32(alpha_d.load(b_i))
-                slacks.store(
-                    math_comp.positive_update(
-                        cutlass.Float32(slacks.load(gid)),
-                        ap_i,
-                        cutlass.Float32(step_slacks.load(gid)),
-                    ),
-                    gid,
-                )
-                duals_ineq.store(
-                    math_comp.positive_update(
-                        cutlass.Float32(duals_ineq.load(gid)),
-                        ad_i,
-                        cutlass.Float32(step_duals_ineq.load(gid)),
-                    ),
-                    gid,
-                )
-
-        if gid < batch_size:
-            st_b = status_flag.load(gid)
-            if st_b == 0 or st_b == 2:
-                mu_v = cutlass.Float32(barrier_mu.load(gid))
-                gap_v = cutlass.Float32(comp_gap.load(gid))
-                barrier_mu.store(math_comp.adaptive_barrier_next(mu_v, gap_v), gid)
-                eq_v = cutlass.Float32(res_eq.load(gid))
-                ineq_v = cutlass.Float32(res_ineq.load(gid))
-                cmp_v = cutlass.Float32(res_compl.load(gid))
-                stat_v = cutlass.Float32(res_stat.load(gid))
-                is_conv = (
-                    eq_v < cutlass.Float32(self.spec.eq_tol)
-                    and ineq_v <= cutlass.Float32(self.spec.ineq_tol)
-                    and cmp_v < cutlass.Float32(self.spec.compl_tol)
-                    and stat_v < cutlass.Float32(self.spec.stat_tol)
-                )
-                if is_conv:
-                    status_flag.store(cutlass.Int32(1), gid)
-
-
-@aot_kernel("multi_cta_trailing_gemm")
-class MultiCtaTrailingGemmKernel(CuteKernel[FusedPipelineSpec]):
-    """Unified Multi-CTA SMEM-tiled Trailing GEMM: ``A[22] -= L[21] @ U[12]``.
-
-    Launches ``grid = (batch * tiles_m * tiles_n, 1, 1)`` CTAs with ``tile = (bm, bn)``
-    to saturate all 128 RTX 4090 SMs for large ``nx`` (256, 512, 1000) while remaining
-    100% unified (zero ``if nx <= ...:`` size specialization).
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="multi_cta_trailing_gemm",
-            tensors=(SymbolicTensorSpec("lu_mat", "float32", (mat_dim,), access="readwrite"),),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.num_warps * 32
-        smem_bytes = 2 * self.spec.bm * self.spec.bk * 4
-        return LaunchConfig(grid=(n, 1, 1), block=(threads, 1, 1), smem_bytes=smem_bytes)
-
-    @cute.jit
-    def launch(
-        self,
-        lu_mat: CuteTensorLike,
-        batch_size: IndexLike,
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_mat: GMemReadWrite[F32] = GMemReadWrite(lu_mat, alignment_bytes=16)
-        bm = self.spec.bm
-        bn = self.spec.bn
-        rem = n - (p + pb)
-        tiles_m = (rem + bm - 1) // bm
-        tiles_n = (rem + bn - 1) // bn
-        total_ctas = batch_size * tiles_m * tiles_n
-        threads = self.spec.num_warps * 32
-        self.kernel(g_mat, n, p, pb, tiles_m, tiles_n).launch(
-            grid=(total_ctas, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        lu_mat: GMemReadWrite[F32],
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        tiles_m: IndexLike,
-        tiles_n: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        bm = self.spec.bm
-        bn = self.spec.bn
-        smem = cutlass.utils.SmemAllocator()
-        tile_l_layout = cute.make_layout((bm * bm,))
-        tile_u_layout = cute.make_layout((bm * bn,))
-        s_l = smem.allocate_tensor(cutlass.Float32, tile_l_layout, 16)
-        s_u = smem.allocate_tensor(cutlass.Float32, tile_u_layout, 16)
-
-        tiles_per_batch = tiles_m * tiles_n
-        batch_id = bidx // tiles_per_batch
-        rem_cta = bidx - batch_id * tiles_per_batch
-        tm_id = rem_cta // tiles_n
-        tn_id = rem_cta - tm_id * tiles_n
-
-        start_i = p + pb + tm_id * bm
-        start_j = p + pb + tn_id * bn
-        mat_base = batch_id * n * n
-
-        # Cooperatively load L[start_i:start_i+bm, p:p+pb] into SMEM s_l
-        li = tidx
-        while li < bm:
-            gi = start_i + li
-            for ck in cutlass.range(pb):
-                if gi < n:
-                    s_l[li * bm + ck] = cutlass.Float32(lu_mat.load(mat_base + gi * n + (p + ck)))
-                else:
-                    s_l[li * bm + ck] = cutlass.Float32(0.0)
-            li = li + bdim
-
-        # Cooperatively load U[p:p+pb, start_j:start_j+bn] into SMEM s_u
-        ui = tidx
-        while ui < bn:
-            gj = start_j + ui
-            for rk in cutlass.range(pb):
-                if gj < n:
-                    s_u[rk * bn + ui] = cutlass.Float32(lu_mat.load(mat_base + (p + rk) * n + gj))
-                else:
-                    s_u[rk * bn + ui] = cutlass.Float32(0.0)
-            ui = ui + bdim
-        cute.arch.sync_threads()
-
-        # Register-accumulated rank-pb tile update across all threads in CTA
-        c_elems = bm * bn
-        ci = tidx
-        while ci < c_elems:
-            ri = ci // bn
-            cj = ci - ri * bn
-            gi = start_i + ri
-            gj = start_j + cj
-            if gi < n and gj < n:
-                a_idx = mat_base + gi * n + gj
-                acc = cutlass.Float32(lu_mat.load(a_idx))
-                for kk in cutlass.range(pb):
-                    acc = acc - s_l[ri * bm + kk] * s_u[kk * bn + cj]
-                lu_mat.store(acc, a_idx)
-            ci = ci + bdim
-
-
-@aot_kernel("panel_lu_trsm")
-class PanelLuTrsmKernel(CuteKernel[FusedPipelineSpec]):
-    """Unified SMEM diagonal panel LU + parallel TRSM (``U[12]``, ``L[21]``) kernel."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="panel_lu_trsm",
-            tensors=(SymbolicTensorSpec("lu_mat", "float32", (mat_dim,), access="readwrite"),),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.num_warps * 32
-        smem_bytes = self.spec.bm * self.spec.bn * 4
-        return LaunchConfig(grid=(n, 1, 1), block=(threads, 1, 1), smem_bytes=smem_bytes)
-
-    @cute.jit
-    def launch(
-        self,
-        lu_mat: CuteTensorLike,
-        batch_size: IndexLike,
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_mat: GMemReadWrite[F32] = GMemReadWrite(lu_mat, alignment_bytes=16)
-        threads = self.spec.num_warps * 32
-        self.kernel(g_mat, n, p, pb).launch(
-            grid=(batch_size, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        lu_mat: GMemReadWrite[F32],
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        nb = self.spec.bm
-        smem = cutlass.utils.SmemAllocator()
-        s_panel = smem.allocate_tensor(cutlass.Float32, cute.make_layout((nb * nb,)), 16)
-        mat_base = bidx * n * n
-        eps = cutlass.Float32(1e-12)
-
-        panel_elems = pb * pb
-        ld_idx = tidx
-        while ld_idx < panel_elems:
-            r0 = ld_idx // pb
-            c0 = ld_idx - r0 * pb
-            s_panel[r0 * nb + c0] = cutlass.Float32(lu_mat.load(mat_base + (p + r0) * n + (p + c0)))
-            ld_idx = ld_idx + bdim
-        cute.arch.sync_threads()
-
-        for kk in cutlass.range(pb):
-            piv = s_panel[kk * nb + kk]
-            if piv >= cutlass.Float32(0.0) and piv < eps:
-                piv = eps
-            if piv < cutlass.Float32(0.0) and piv > -eps:
-                piv = -eps
-            inv_piv = cutlass.Float32(1.0) / piv
-
-            pi = kk + 1 + tidx
-            while pi < pb:
-                s_panel[pi * nb + kk] = s_panel[pi * nb + kk] * inv_piv
-                pi = pi + bdim
-            cute.arch.sync_threads()
-
-            pr = pb - (kk + 1)
-            pr_tot = pr * pr
-            pu = tidx
-            while pu < pr_tot:
-                di = pu // pr
-                dj = pu - di * pr
-                ii = kk + 1 + di
-                jj = kk + 1 + dj
-                s_panel[ii * nb + jj] = (
-                    s_panel[ii * nb + jj] - s_panel[ii * nb + kk] * s_panel[kk * nb + jj]
-                )
-                pu = pu + bdim
-            cute.arch.sync_threads()
-
-        st_idx = tidx
-        while st_idx < panel_elems:
-            r0 = st_idx // pb
-            c0 = st_idx - r0 * pb
-            lu_mat.store(s_panel[r0 * nb + c0], mat_base + (p + r0) * n + (p + c0))
-            st_idx = st_idx + bdim
-        cute.arch.sync_threads()
-
-        rem = n - (p + pb)
-        if rem > 0:
-            tc = tidx
-            while tc < rem:
-                col = p + pb + tc
-                for rr in cutlass.range(pb):
-                    acc = cutlass.Float32(lu_mat.load(mat_base + (p + rr) * n + col))
-                    for kk in cutlass.range(rr):
-                        uk = cutlass.Float32(lu_mat.load(mat_base + (p + kk) * n + col))
-                        acc = acc - s_panel[rr * nb + kk] * uk
-                    lu_mat.store(acc, mat_base + (p + rr) * n + col)
-                tc = tc + bdim
-
-            tr = tidx
-            while tr < rem:
-                row = p + pb + tr
-                for cc in cutlass.range(pb):
-                    acc = cutlass.Float32(lu_mat.load(mat_base + row * n + (p + cc)))
-                    for kk in cutlass.range(cc):
-                        lk = cutlass.Float32(lu_mat.load(mat_base + row * n + (p + kk)))
-                        acc = acc - lk * s_panel[kk * nb + cc]
-                    ucc = s_panel[cc * nb + cc]
-                    if ucc >= cutlass.Float32(0.0) and ucc < eps:
-                        ucc = eps
-                    if ucc < cutlass.Float32(0.0) and ucc > -eps:
-                        ucc = -eps
-                    lu_mat.store(acc / ucc, mat_base + row * n + (p + cc))
-                tr = tr + bdim
-
-
-@aot_kernel("tri_solve_smem")
-class TriSolveKernel(CuteKernel[FusedPipelineSpec]):
-    """Blocked ``nb = plan.bm`` SMEM-resident row-coalesced forward/back substitution."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        vec_dim = SymDim("B_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="tri_solve_smem",
-            tensors=(
-                SymbolicTensorSpec("lu_mat", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("rhs_sol", "float32", (vec_dim,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.num_warps * 32
-        smem_bytes = 2 * self.spec.bm * self.spec.bn * 4
-        return LaunchConfig(grid=(n, 1, 1), block=(threads, 1, 1), smem_bytes=smem_bytes)
-
-    @cute.jit
-    def launch(
-        self,
-        lu_mat: CuteTensorLike,
-        rhs_sol: CuteTensorLike,
-        batch_size: IndexLike,
-        n: IndexLike,
-        skip_fwd: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_mat: GMemRead[F32] = GMemRead(lu_mat, alignment_bytes=16)
-        g_rhs: GMemReadWrite[F32] = GMemReadWrite(rhs_sol, alignment_bytes=16)
-        threads = self.spec.num_warps * 32
-        self.kernel(g_mat, g_rhs, n, skip_fwd).launch(
-            grid=(batch_size, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        lu_mat: GMemRead[F32],
-        rhs_sol: GMemReadWrite[F32],
-        n: IndexLike,
-        skip_fwd: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        nb = self.spec.bm
-        smem_cap = self.spec.bm * self.spec.bn
-        rhs_cap = 2048 if smem_cap < 2048 else smem_cap
-        smem = cutlass.utils.SmemAllocator()
-        s_rhs = smem.allocate_tensor(cutlass.Float32, cute.make_layout((rhs_cap,)), 16)
-        s_diag = smem.allocate_tensor(cutlass.Float32, cute.make_layout((nb * nb,)), 16)
-        mat_base = bidx * n * n
-        vec_base = bidx * n
-        eps = cutlass.Float32(1e-12)
-        t_saved = tidx
-
-        r_load = tidx
-        while r_load < n:
-            s_rhs[r_load] = cutlass.Float32(rhs_sol.load(vec_base + r_load))
-            r_load = r_load + bdim
-        cute.arch.sync_threads()
-
-        # 1. Blocked forward substitution (Ly = b): skipped when fuse_fwd_into_lu != 0!
-        if skip_fwd == cutlass.Int32(0):
-            p = n - n
-            while p < n:
-                pb = n - p
-                if pb > nb:
-                    pb = nb
-                pe = pb * pb
-                li = t_saved
-                while li < pe:
-                    r0 = li // pb
-                    c0 = li - r0 * pb
-                    s_diag[r0 * nb + c0] = cutlass.Float32(
-                        lu_mat.load(mat_base + (p + r0) * n + (p + c0))
-                    )
-                    li = li + bdim
-                cute.arch.sync_threads()
-
-                if tidx == 0:
-                    for rr in cutlass.range(pb):
-                        acc = s_rhs[p + rr]
-                        for kk in cutlass.range(rr):
-                            acc = acc - s_diag[rr * nb + kk] * s_rhs[p + kk]
-                        s_rhs[p + rr] = acc
-                cute.arch.sync_threads()
-
-                ri = p + pb + t_saved
-                while ri < n:
-                    row_off = mat_base + ri * n + p
-                    acc = s_rhs[ri]
-                    for kk in cutlass.range(pb):
-                        acc = acc - cutlass.Float32(lu_mat.load(row_off + kk)) * s_rhs[p + kk]
-                    s_rhs[ri] = acc
-                    ri = ri + bdim
-                cute.arch.sync_threads()
-                p = p + nb
-
-        # 2. Blocked back substitution (Ux = y): ceil(n/nb) panels, coalesced row dots!
-        num_panels = (n + nb - 1) // nb
-        for pr_i in cutlass.range(num_panels):
-            p_b = (num_panels - 1 - pr_i) * nb
-            pb = n - p_b
-            if pb > nb:
-                pb = nb
-            pe = pb * pb
-            li = t_saved
-            while li < pe:
-                r0 = li // pb
-                c0 = li - r0 * pb
-                s_diag[r0 * nb + c0] = cutlass.Float32(
-                    lu_mat.load(mat_base + (p_b + r0) * n + (p_b + c0))
-                )
-                li = li + bdim
-            cute.arch.sync_threads()
-
-            if tidx == 0:
-                for r_rev in cutlass.range(pb):
-                    rr = pb - 1 - r_rev
-                    acc = s_rhs[p_b + rr]
-                    for kk in cutlass.range(rr + 1, pb):
-                        acc = acc - s_diag[rr * nb + kk] * s_rhs[p_b + kk]
-                    urr = s_diag[rr * nb + rr]
-                    if urr >= cutlass.Float32(0.0) and urr < eps:
-                        urr = eps
-                    if urr < cutlass.Float32(0.0) and urr > -eps:
-                        urr = -eps
-                    s_rhs[p_b + rr] = acc / urr
-            cute.arch.sync_threads()
-
-            ri = t_saved
-            while ri < p_b:
-                row_off = mat_base + ri * n + p_b
-                acc = s_rhs[ri]
-                for kk in cutlass.range(pb):
-                    acc = acc - cutlass.Float32(lu_mat.load(row_off + kk)) * s_rhs[p_b + kk]
-                s_rhs[ri] = acc
-                ri = ri + bdim
-            cute.arch.sync_threads()
-
-        rs = t_saved
-        while rs < n:
-            rhs_sol.store(s_rhs[rs], vec_base + rs)
-            rs = rs + bdim
-
-
-@aot_kernel("panel_diag_lu")
-class PanelDiagLuKernel(CuteKernel[FusedPipelineSpec]):
-    """Factorizes the ``pb x pb`` diagonal panel ``A[p:p+pb, p:p+pb]`` completely in SMEM."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        vec_dim = SymDim("B_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="panel_diag_lu",
-            tensors=(
-                SymbolicTensorSpec("lu_mat", "float32", (mat_dim,), access="readwrite"),
-                SymbolicTensorSpec("rhs_sol", "float32", (vec_dim,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        return LaunchConfig(
-            grid=(n, 1, 1),
-            block=(self.spec.num_warps * 32, 1, 1),
-            smem_bytes=self.spec.bm * self.spec.bn * 4,
-        )
-
-    @cute.jit
-    def launch(
-        self,
-        lu_mat: CuteTensorLike,
-        rhs_sol: CuteTensorLike,
-        batch_size: IndexLike,
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        fuse_fwd: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_mat: GMemReadWrite[F32] = GMemReadWrite(lu_mat, alignment_bytes=16)
-        g_rhs: GMemReadWrite[F32] = GMemReadWrite(rhs_sol, alignment_bytes=16)
-        self.kernel(g_mat, g_rhs, n, p, pb, fuse_fwd).launch(
-            grid=(batch_size, 1, 1),
-            block=(self.spec.num_warps * 32, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        lu_mat: GMemReadWrite[F32],
-        rhs_sol: GMemReadWrite[F32],
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        fuse_fwd: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        nb = self.spec.bm
-        smem = cutlass.utils.SmemAllocator()
-        s_panel = smem.allocate_tensor(cutlass.Float32, cute.make_layout((nb * nb,)), 16)
-        s_rhs_p = smem.allocate_tensor(cutlass.Float32, cute.make_layout((nb,)), 16)
-        mat_base = bidx * n * n
-        vec_base = bidx * n
-        eps = cutlass.Float32(1e-12)
-
-        panel_elems = pb * pb
-        ld_idx = tidx
-        while ld_idx < panel_elems:
-            r0 = ld_idx // pb
-            c0 = ld_idx - r0 * pb
-            s_panel[r0 * nb + c0] = cutlass.Float32(lu_mat.load(mat_base + (p + r0) * n + (p + c0)))
-            ld_idx = ld_idx + bdim
-        cute.arch.sync_threads()
-
-        for kk in cutlass.range(pb):
-            piv = s_panel[kk * nb + kk]
-            if piv >= cutlass.Float32(0.0) and piv < eps:
-                piv = eps
-            if piv < cutlass.Float32(0.0) and piv > -eps:
-                piv = -eps
-            inv_piv = cutlass.Float32(1.0) / piv
-
-            pi = kk + 1 + tidx
-            while pi < pb:
-                s_panel[pi * nb + kk] = s_panel[pi * nb + kk] * inv_piv
-                pi = pi + bdim
-            cute.arch.sync_threads()
-
-            pr = pb - (kk + 1)
-            pr_tot = pr * pr
-            pu = tidx
-            while pu < pr_tot:
-                di = pu // pr
-                dj = pu - di * pr
-                ii = kk + 1 + di
-                jj = kk + 1 + dj
-                s_panel[ii * nb + jj] = (
-                    s_panel[ii * nb + jj] - s_panel[ii * nb + kk] * s_panel[kk * nb + jj]
-                )
-                pu = pu + bdim
-            cute.arch.sync_threads()
-
-        st_idx = tidx
-        while st_idx < panel_elems:
-            r0 = st_idx // pb
-            c0 = st_idx - r0 * pb
-            lu_mat.store(s_panel[r0 * nb + c0], mat_base + (p + r0) * n + (p + c0))
-            st_idx = st_idx + bdim
-
-        if fuse_fwd != cutlass.Int32(0) and tidx == 0:
-            for rr in cutlass.range(pb):
-                s_rhs_p[rr] = cutlass.Float32(rhs_sol.load(vec_base + p + rr))
-            for rr in cutlass.range(pb):
-                acc = s_rhs_p[rr]
-                for kk in cutlass.range(rr):
-                    acc = acc - s_panel[rr * nb + kk] * s_rhs_p[kk]
-                s_rhs_p[rr] = acc
-                rhs_sol.store(acc, vec_base + p + rr)
-
-
-@aot_kernel("multi_cta_panel_trsm")
-class MultiCtaPanelTrsmKernel(CuteKernel[FusedPipelineSpec]):
-    """Multi-CTA fused TRSM for BOTH ``U[12]`` and ``L[21]`` saturating all 128 SMs.
-
-    All grid/tile dimensions come directly from ``self.spec`` (``ScheduleOptimizer.plan``).
-    Caches ``s_diag`` (``pb x pb``) once in SMEM and stages each thread's active
-    column/row vector inside SMEM ``s_vec`` so ``U[12]`` / ``L[21]`` experience **only
-    1 global load + 1 global store per element** (eliminating 496x global reloads).
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        vec_dim = SymDim("B_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="multi_cta_panel_trsm",
-            tensors=(
-                SymbolicTensorSpec("lu_mat", "float32", (mat_dim,), access="readwrite"),
-                SymbolicTensorSpec("rhs_sol", "float32", (vec_dim,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        threads = self.spec.num_warps * 32
-        return LaunchConfig(
-            grid=(n, 1, 1),
-            block=(threads, 1, 1),
-            smem_bytes=(self.spec.bm * self.spec.bm + threads * self.spec.bm) * 4,
-        )
-
-    @cute.jit
-    def launch(
-        self,
-        lu_mat: CuteTensorLike,
-        rhs_sol: CuteTensorLike,
-        batch_size: IndexLike,
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        fuse_fwd: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_mat: GMemReadWrite[F32] = GMemReadWrite(lu_mat, alignment_bytes=16)
-        g_rhs: GMemReadWrite[F32] = GMemReadWrite(rhs_sol, alignment_bytes=16)
-        threads = self.spec.num_warps * 32
-        rem = n - (p + pb)
-        tiles = (rem + threads - 1) // threads
-        total_ctas = batch_size * 2 * tiles
-        self.kernel(g_mat, g_rhs, n, p, pb, tiles, fuse_fwd).launch(
-            grid=(total_ctas, 1, 1),
-            block=(threads, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        lu_mat: GMemReadWrite[F32],
-        rhs_sol: GMemReadWrite[F32],
-        n: IndexLike,
-        p: IndexLike,
-        pb: IndexLike,
-        tiles: IndexLike,
-        fuse_fwd: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        nb = self.spec.bm
-        threads = self.spec.num_warps * 32
-        smem = cutlass.utils.SmemAllocator()
-        s_diag = smem.allocate_tensor(cutlass.Float32, cute.make_layout((nb * nb,)), 16)
-        s_vec = smem.allocate_tensor(cutlass.Float32, cute.make_layout((threads * nb,)), 16)
-        s_rhs_p = smem.allocate_tensor(cutlass.Float32, cute.make_layout((nb,)), 16)
-
-        per_batch = tiles + tiles
-        batch_id = bidx // per_batch
-        local_cta = bidx - batch_id * per_batch
-        side = local_cta // tiles  # 0 -> U[12] cols, 1 -> L[21] rows
-        tile_id = local_cta - side * tiles
-
-        mat_base = batch_id * n * n
-        vec_base = batch_id * n
-        eps = cutlass.Float32(1e-12)
-        t_saved = tidx
-
-        pe = pb * pb
-        li = t_saved
-        while li < pe:
-            r0 = li // pb
-            c0 = li - r0 * pb
-            s_diag[r0 * nb + c0] = cutlass.Float32(lu_mat.load(mat_base + (p + r0) * n + (p + c0)))
-            li = li + bdim
-        if fuse_fwd != cutlass.Int32(0) and t_saved < pb:
-            s_rhs_p[t_saved] = cutlass.Float32(rhs_sol.load(vec_base + p + t_saved))
-        cute.arch.sync_threads()
-
-        rem = n - (p + pb)
-        idx = tile_id * bdim + t_saved
-        v_base = t_saved * nb
-
-        if idx < rem:
-            if side == 0:
-                col = p + pb + idx
-                for rr in cutlass.range(pb):
-                    s_vec[v_base + rr] = cutlass.Float32(lu_mat.load(mat_base + (p + rr) * n + col))
-                for rr in cutlass.range(pb):
-                    acc = s_vec[v_base + rr]
-                    for kk in cutlass.range(rr):
-                        acc = acc - s_diag[rr * nb + kk] * s_vec[v_base + kk]
-                    s_vec[v_base + rr] = acc
-                    lu_mat.store(acc, mat_base + (p + rr) * n + col)
-            else:
-                row = p + pb + idx
-                row_off = mat_base + row * n + p
-                for cc in cutlass.range(pb):
-                    s_vec[v_base + cc] = cutlass.Float32(lu_mat.load(row_off + cc))
-                for cc in cutlass.range(pb):
-                    acc = s_vec[v_base + cc]
-                    for kk in cutlass.range(cc):
-                        acc = acc - s_vec[v_base + kk] * s_diag[kk * nb + cc]
-                    ucc = s_diag[cc * nb + cc]
-                    if ucc >= cutlass.Float32(0.0) and ucc < eps:
-                        ucc = eps
-                    if ucc < cutlass.Float32(0.0) and ucc > -eps:
-                        ucc = -eps
-                    val = acc / ucc
-                    s_vec[v_base + cc] = val
-                    lu_mat.store(val, row_off + cc)
-                # ZERO extra global read of L: L[row, p:p+pb] is already hot in s_vec!
-                if fuse_fwd != cutlass.Int32(0):
-                    b_row = cutlass.Float32(rhs_sol.load(vec_base + row))
-                    for cc in cutlass.range(pb):
-                        b_row = b_row - s_vec[v_base + cc] * s_rhs_p[cc]
-                    rhs_sol.store(b_row, vec_base + row)
 
 
 @aot_kernel("symmetric_ldlt_solve_f64")
@@ -2077,6 +839,7 @@ class BlockedLdltKernel(CuteKernel[FusedPipelineSpec]):
         s_c = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)), 16)
         m_base = bidx * n * n
         d_base = bidx * n
+        one_i = cutlass.Int32(1)
 
         idx = cutlass.Int32(tidx)
         tot = pw * pw
@@ -2097,11 +860,11 @@ class BlockedLdltKernel(CuteKernel[FusedPipelineSpec]):
             inv_dk = cutlass.Float32(1.0) / dk
             if tidx == 0:
                 diag_d.store(dk, d_base + p0 + k)
-            rem = pw - (k + cutlass.Int32(1))
+            rem = pw - (k + one_i)
             if rem > 0:
                 ro = tidx
                 while ro < rem:
-                    r = k + cutlass.Int32(1) + ro
+                    r = k + one_i + ro
                     raw = s_p[r * pw + k]
                     s_c[r] = raw
                     s_p[r * pw + k] = raw * inv_dk
@@ -2113,12 +876,12 @@ class BlockedLdltKernel(CuteKernel[FusedPipelineSpec]):
                     r_o = ti // rem
                     c_o = ti - r_o * rem
                     if c_o <= r_o:
-                        rr2 = k + cutlass.Int32(1) + r_o
-                        cc2 = k + cutlass.Int32(1) + c_o
+                        rr2 = k + one_i + r_o
+                        cc2 = k + one_i + c_o
                         s_p[rr2 * pw + cc2] = s_p[rr2 * pw + cc2] - s_p[rr2 * pw + k] * s_c[cc2]
                     ti = ti + bdim
                 cute.arch.sync_threads()
-            k = k + cutlass.Int32(1)
+            k = k + one_i
 
         idx2 = cutlass.Int32(tidx)
         while idx2 < tot:
@@ -4065,447 +2828,12 @@ class TwistedBlockThomasF32Kernel(CuteKernel[FusedPipelineSpec]):
             sc = sc + one_i
 
 
-@aot_kernel("block_thomas_f32")
-class BlockThomasF32Kernel(CuteKernel[FusedPipelineSpec]):
-    """Single-launch 1-CTA-per-robot SMEM-resident Block-Thomas solver (``n <= 128``).
-
-    Keeps the packed lower-triangle Schur diagonal ``S`` (``<= 8256`` floats = ``33.0 KB``)
-    resident in static SMEM across all ``M`` steps — saturates all 128 SMs at ``B=128`` with
-    **1 CUDA Graph node**, zero BCR fill-in FLOPs, and 100% flat ``B=1 -> 128`` scaling.
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_mat = SymDim("B_M_N_N", divisibility=1, min_value=1)
-        n_vec = SymDim("B_M_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="block_thomas_f32",
-            tensors=(
-                SymbolicTensorSpec("d_in", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("l_in", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("u_in", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("r_in", "float32", (n_vec,), access="read"),
-                SymbolicTensorSpec("w_buf", "float32", (n_mat,), access="readwrite"),
-                SymbolicTensorSpec("y_buf", "float32", (n_vec,), access="readwrite"),
-                SymbolicTensorSpec("x_out", "float32", (n_vec,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(256, 1, 1))
-
-    @cute.kernel
-    def kernel(
-        self,
-        d_in: GMemRead[F32],
-        l_in: GMemRead[F32],
-        u_in: GMemRead[F32],
-        r_in: GMemRead[F32],
-        w_buf: GMemReadWrite[F32],
-        y_buf: GMemReadWrite[F32],
-        x_out: GMemReadWrite[F32],
-        m_len: IndexLike,
-        n_dim: IndexLike,
-    ) -> None:
-        self._k_forward_back(d_in, l_in, u_in, r_in, w_buf, y_buf, x_out, m_len, n_dim)
-
-    @cute.jit
-    def launch(
-        self,
-        d_in: CuteTensorLike,
-        l_in: CuteTensorLike,
-        u_in: CuteTensorLike,
-        r_in: CuteTensorLike,
-        w_buf: CuteTensorLike,
-        y_buf: CuteTensorLike,
-        x_out: CuteTensorLike,
-        batch_size: IndexLike,
-        m_len: IndexLike,
-        n_dim: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_d: GMemRead[F32] = GMemRead(d_in, alignment_bytes=16)
-        g_l: GMemRead[F32] = GMemRead(l_in, alignment_bytes=16)
-        g_u: GMemRead[F32] = GMemRead(u_in, alignment_bytes=16)
-        g_r: GMemRead[F32] = GMemRead(r_in, alignment_bytes=16)
-        g_w: GMemReadWrite[F32] = GMemReadWrite(w_buf, alignment_bytes=16)
-        g_y: GMemReadWrite[F32] = GMemReadWrite(y_buf, alignment_bytes=16)
-        g_x: GMemReadWrite[F32] = GMemReadWrite(x_out, alignment_bytes=16)
-        self._k_forward_back(g_d, g_l, g_u, g_r, g_w, g_y, g_x, m_len, n_dim).launch(
-            grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def _k_forward_back(
-        self,
-        d_in: GMemRead[F32],
-        l_in: GMemRead[F32],
-        u_in: GMemRead[F32],
-        r_in: GMemRead[F32],
-        w_buf: GMemReadWrite[F32],
-        y_buf: GMemReadWrite[F32],
-        x_out: GMemReadWrite[F32],
-        m_len: IndexLike,
-        n_dim: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        b_idx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        smem = cutlass.utils.SmemAllocator()
-        s_s = smem.allocate_tensor(cutlass.Float32, cute.make_layout((8256,)), 16)
-        s_y = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2048,)), 16)
-        s_inv_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
-        s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
-        s_vec = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
-        s_a_hi = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64, 8), stride=(8, 1)), 16)
-        s_b_hi = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64, 8), stride=(8, 1)), 16)
-        s_a_lo = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64, 8), stride=(8, 1)), 16)
-        s_b_lo = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64, 8), stride=(8, 1)), 16)
-        s_c = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64, 64), stride=(64, 1)), 16)
-        tiled_mma = cute.make_tiled_mma(MmaTF32Op((16, 8, 8)), atom_layout_mnk=(2, 4, 1))
-        thr_mma = tiled_mma.get_slice(tidx)
-        s_a0 = cute.local_tile(s_a_hi, (32, 8), (0, 0))
-        s_a1 = cute.local_tile(s_a_hi, (32, 8), (1, 0))
-        s_b0 = cute.local_tile(s_b_hi, (32, 8), (0, 0))
-        s_b1 = cute.local_tile(s_b_hi, (32, 8), (1, 0))
-        s_a0_lo = cute.local_tile(s_a_lo, (32, 8), (0, 0))
-        s_a1_lo = cute.local_tile(s_a_lo, (32, 8), (1, 0))
-        s_b0_lo = cute.local_tile(s_b_lo, (32, 8), (0, 0))
-        s_b1_lo = cute.local_tile(s_b_lo, (32, 8), (1, 0))
-        s_c00 = cute.local_tile(s_c, (32, 32), (0, 0))
-        s_c01 = cute.local_tile(s_c, (32, 32), (0, 1))
-        s_c10 = cute.local_tile(s_c, (32, 32), (1, 0))
-        s_c11 = cute.local_tile(s_c, (32, 32), (1, 1))
-        t_cs_a0 = thr_mma.partition_A(s_a0)
-        t_cs_b0 = thr_mma.partition_B(s_b0)
-        t_cs_c00 = thr_mma.partition_C(s_c00)
-        t_cs_c01 = thr_mma.partition_C(s_c01)
-        t_cs_c10 = thr_mma.partition_C(s_c10)
-        t_cs_c11 = thr_mma.partition_C(s_c11)
-        t_cr_a0 = tiled_mma.make_fragment_A(t_cs_a0)
-        t_cr_a1 = tiled_mma.make_fragment_A(t_cs_a0)
-        t_cr_b0 = tiled_mma.make_fragment_B(t_cs_b0)
-        t_cr_b1 = tiled_mma.make_fragment_B(t_cs_b0)
-        t_cr_a0_lo = tiled_mma.make_fragment_A(t_cs_a0)
-        t_cr_a1_lo = tiled_mma.make_fragment_A(t_cs_a0)
-        t_cr_b0_lo = tiled_mma.make_fragment_B(t_cs_b0)
-        t_cr_b1_lo = tiled_mma.make_fragment_B(t_cs_b0)
-        t_cr_c00 = tiled_mma.make_fragment_C(t_cs_c00)
-        t_cr_c01 = tiled_mma.make_fragment_C(t_cs_c01)
-        t_cr_c10 = tiled_mma.make_fragment_C(t_cs_c10)
-        t_cr_c11 = tiled_mma.make_fragment_C(t_cs_c11)
-        zero = cutlass.Float32(0.0)
-        tf32_mask = cutlass.Int32(-8192).ir_value()
-
-        tc = cutlass.Int32(tidx) & cutlass.Int32(15)
-        wg = cutlass.Int32(tidx) >> cutlass.Int32(4)
-
-        nn = n_dim * n_dim
-        m_nn = m_len * nn
-        m_n = m_len * n_dim
-        b_m = b_idx * m_nn
-        b_v = b_idx * m_n
-        one = cutlass.Float32(1.0)
-
-        pi = cutlass.Int32(tidx)
-        while pi < nn:
-            rr = pi // n_dim
-            cc = pi - rr * n_dim
-            if cc <= rr:
-                s_s[rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc] = cutlass.Float32(
-                    d_in.load(b_m + pi)
-                )
-            pi = pi + bdim
-        vi = cutlass.Int32(tidx)
-        while vi < n_dim:
-            s_vec[vi] = cutlass.Float32(r_in.load(b_v + vi))
-            vi = vi + bdim
-        cute.arch.sync_threads()
-
-        step = cutlass.Int32(0)
-        while step < m_len:
-            off_m = b_m + step * nn
-            off_v = b_v + step * n_dim
-
-            k = cutlass.Int32(0)
-            while k < n_dim:
-                k_base = k * (k + cutlass.Int32(1)) // cutlass.Int32(2)
-                inv_dk = one / s_s[k_base + k]
-                if tidx == 0:
-                    s_inv_d[k] = inv_dk
-                rem = n_dim - (k + cutlass.Int32(1))
-                if rem > cutlass.Int32(0):
-                    ro = cutlass.Int32(tidx)
-                    while ro < rem:
-                        r = k + cutlass.Int32(1) + ro
-                        r_base = r * (r + cutlass.Int32(1)) // cutlass.Int32(2)
-                        raw = s_s[r_base + k]
-                        s_col[r] = raw
-                        s_s[r_base + k] = raw * inv_dk
-                        ro = ro + bdim
-                    cute.arch.sync_threads()
-                    ri = cutlass.Int32(tidx)
-                    while ri < rem:
-                        r2 = k + cutlass.Int32(1) + ri
-                        r2_base = r2 * (r2 + cutlass.Int32(1)) // cutlass.Int32(2)
-                        lrk = s_s[r2_base + k]
-                        c2 = k + cutlass.Int32(1)
-                        while c2 <= r2:
-                            s_s[r2_base + c2] = s_s[r2_base + c2] - lrk * s_col[c2]
-                            c2 = c2 + cutlass.Int32(1)
-                        ri = ri + bdim
-                    cute.arch.sync_threads()
-                k = k + cutlass.Int32(1)
-
-            kf = cutlass.Int32(0)
-            while kf < n_dim - cutlass.Int32(1):
-                yk = s_vec[kf]
-                rf = kf + cutlass.Int32(1) + cutlass.Int32(tidx)
-                while rf < n_dim:
-                    r_idx = rf * (rf + cutlass.Int32(1)) // cutlass.Int32(2) + kf
-                    s_vec[rf] = s_vec[rf] - s_s[r_idx] * yk
-                    rf = rf + bdim
-                cute.arch.sync_threads()
-                kf = kf + cutlass.Int32(1)
-            kd = cutlass.Int32(tidx)
-            while kd < n_dim:
-                s_vec[kd] = s_vec[kd] * s_inv_d[kd]
-                kd = kd + bdim
-            cute.arch.sync_threads()
-            kb = n_dim - cutlass.Int32(1)
-            while kb > cutlass.Int32(0):
-                zk = s_vec[kb]
-                kb_base = kb * (kb + cutlass.Int32(1)) // cutlass.Int32(2)
-                rb = cutlass.Int32(tidx)
-                while rb < kb:
-                    s_vec[rb] = s_vec[rb] - s_s[kb_base + rb] * zk
-                    rb = rb + bdim
-                cute.arch.sync_threads()
-                kb = kb - cutlass.Int32(1)
-
-            wy = cutlass.Int32(tidx)
-            while wy < n_dim:
-                y_buf.store(s_vec[wy], off_v + wy)
-                wy = wy + bdim
-
-            if step + cutlass.Int32(1) < m_len:
-                off_mn = off_m + nn
-                off_vn = off_v + n_dim
-                # SMEM-tiled W_i = S^{-1} U_i: TK=16 cols x WG=16 row-workers (all 256 threads!)
-                c0 = cutlass.Int32(0)
-                while c0 < n_dim:
-                    c_glb = c0 + tc
-                    c_valid = c_glb < n_dim
-                    rl = wg
-                    while rl < n_dim:
-                        s_y[rl * cutlass.Int32(16) + tc] = (
-                            cutlass.Float32(u_in.load(off_m + rl * n_dim + c_glb))
-                            if c_valid
-                            else cutlass.Float32(0.0)
-                        )
-                        rl = rl + cutlass.Int32(16)
-                    cute.arch.sync_threads()
-
-                    kf_w = cutlass.Int32(0)
-                    while kf_w < n_dim - cutlass.Int32(1):
-                        yk_w = s_y[kf_w * cutlass.Int32(16) + tc]
-                        rf_w = kf_w + cutlass.Int32(1) + wg
-                        while rf_w < n_dim:
-                            lrk_w = s_s[rf_w * (rf_w + cutlass.Int32(1)) // cutlass.Int32(2) + kf_w]
-                            sy_idx = rf_w * cutlass.Int32(16) + tc
-                            s_y[sy_idx] = s_y[sy_idx] - lrk_w * yk_w
-                            rf_w = rf_w + cutlass.Int32(16)
-                        cute.arch.sync_threads()
-                        kf_w = kf_w + cutlass.Int32(1)
-
-                    kd_w = wg
-                    while kd_w < n_dim:
-                        sy_idx = kd_w * cutlass.Int32(16) + tc
-                        s_y[sy_idx] = s_y[sy_idx] * s_inv_d[kd_w]
-                        kd_w = kd_w + cutlass.Int32(16)
-                    cute.arch.sync_threads()
-
-                    kb_w = n_dim - cutlass.Int32(1)
-                    while kb_w > cutlass.Int32(0):
-                        xk_w = s_y[kb_w * cutlass.Int32(16) + tc]
-                        kb_w_base = kb_w * (kb_w + cutlass.Int32(1)) // cutlass.Int32(2)
-                        rb_w = wg
-                        while rb_w < kb_w:
-                            sy_idx = rb_w * cutlass.Int32(16) + tc
-                            s_y[sy_idx] = s_y[sy_idx] - s_s[kb_w_base + rb_w] * xk_w
-                            rb_w = rb_w + cutlass.Int32(16)
-                        cute.arch.sync_threads()
-                        kb_w = kb_w - cutlass.Int32(1)
-
-                    if c_valid:
-                        rs_w = wg
-                        while rs_w < n_dim:
-                            w_buf.store(
-                                s_y[rs_w * cutlass.Int32(16) + tc],
-                                off_m + rs_w * n_dim + c_glb,
-                            )
-                            rs_w = rs_w + cutlass.Int32(16)
-                    cute.arch.sync_threads()
-                    c0 = c0 + cutlass.Int32(16)
-
-                # In-CTA Tensor Core MmaTF32Op (16,8,8) lower-triangle Schur update:
-                # S_{i+1} = D_{i+1} - L_{i+1} @ W_i (max 3 64x64 tiles for n <= 128)
-                n_tiles = (n_dim + cutlass.Int32(63)) >> cutlass.Int32(6)
-                bm_t = cutlass.Int32(0)
-                while bm_t < n_tiles:
-                    r0_t = bm_t << cutlass.Int32(6)
-                    bn_t = cutlass.Int32(0)
-                    while bn_t <= bm_t:
-                        c0_t = bn_t << cutlass.Int32(6)
-                        t_cr_c00.fill(zero)
-                        t_cr_c01.fill(zero)
-                        t_cr_c10.fill(zero)
-                        t_cr_c11.fill(zero)
-                        kb_t = cutlass.Int32(0)
-                        while kb_t < n_dim:
-                            li = cutlass.Int32(tidx)
-                            while li < cutlass.Int32(512):
-                                lr = li >> cutlass.Int32(3)
-                                lk = li & cutlass.Int32(7)
-                                gk = kb_t + lk
-                                valid_k = gk < n_dim
-                                gr = r0_t + lr
-                                gc = c0_t + lr
-                                va = (
-                                    cutlass.Float32(l_in.load(off_mn + gr * n_dim + gk))
-                                    if (valid_k and gr < n_dim)
-                                    else zero
-                                )
-                                vb = (
-                                    cutlass.Float32(w_buf.load(off_m + gk * n_dim + gc))
-                                    if (valid_k and gc < n_dim)
-                                    else zero
-                                )
-                                va_i = llvm.bitcast(cutlass.Int32.mlir_type, va.ir_value())
-                                va_r = llvm.add(
-                                    va_i,
-                                    cutlass.Int32(4096).ir_value(),
-                                    overflow_flags=llvm.IntegerOverflowFlags.none,
-                                )
-                                ahi = cutlass.Float32(
-                                    llvm.bitcast(
-                                        cutlass.Float32.mlir_type, llvm.and_(va_r, tf32_mask)
-                                    )
-                                )
-                                vb_i = llvm.bitcast(cutlass.Int32.mlir_type, vb.ir_value())
-                                vb_r = llvm.add(
-                                    vb_i,
-                                    cutlass.Int32(4096).ir_value(),
-                                    overflow_flags=llvm.IntegerOverflowFlags.none,
-                                )
-                                bhi = cutlass.Float32(
-                                    llvm.bitcast(
-                                        cutlass.Float32.mlir_type, llvm.and_(vb_r, tf32_mask)
-                                    )
-                                )
-                                s_a_hi[lr, lk] = ahi
-                                s_b_hi[lr, lk] = bhi
-                                s_a_lo[lr, lk] = va - ahi
-                                s_b_lo[lr, lk] = vb - bhi
-                                li = li + cutlass.Int32(256)
-                            cute.arch.sync_threads()
-                            cute.autovec_copy(thr_mma.partition_A(s_a0), t_cr_a0)
-                            cute.autovec_copy(thr_mma.partition_A(s_a1), t_cr_a1)
-                            cute.autovec_copy(thr_mma.partition_B(s_b0), t_cr_b0)
-                            cute.autovec_copy(thr_mma.partition_B(s_b1), t_cr_b1)
-                            cute.autovec_copy(thr_mma.partition_A(s_a0_lo), t_cr_a0_lo)
-                            cute.autovec_copy(thr_mma.partition_A(s_a1_lo), t_cr_a1_lo)
-                            cute.autovec_copy(thr_mma.partition_B(s_b0_lo), t_cr_b0_lo)
-                            cute.autovec_copy(thr_mma.partition_B(s_b1_lo), t_cr_b1_lo)
-                            cute.gemm(tiled_mma, t_cr_c00, t_cr_a0, t_cr_b0, t_cr_c00)
-                            cute.gemm(tiled_mma, t_cr_c00, t_cr_a0_lo, t_cr_b0, t_cr_c00)
-                            cute.gemm(tiled_mma, t_cr_c00, t_cr_a0, t_cr_b0_lo, t_cr_c00)
-                            cute.gemm(tiled_mma, t_cr_c01, t_cr_a0, t_cr_b1, t_cr_c01)
-                            cute.gemm(tiled_mma, t_cr_c01, t_cr_a0_lo, t_cr_b1, t_cr_c01)
-                            cute.gemm(tiled_mma, t_cr_c01, t_cr_a0, t_cr_b1_lo, t_cr_c01)
-                            cute.gemm(tiled_mma, t_cr_c10, t_cr_a1, t_cr_b0, t_cr_c10)
-                            cute.gemm(tiled_mma, t_cr_c10, t_cr_a1_lo, t_cr_b0, t_cr_c10)
-                            cute.gemm(tiled_mma, t_cr_c10, t_cr_a1, t_cr_b0_lo, t_cr_c10)
-                            cute.gemm(tiled_mma, t_cr_c11, t_cr_a1, t_cr_b1, t_cr_c11)
-                            cute.gemm(tiled_mma, t_cr_c11, t_cr_a1_lo, t_cr_b1, t_cr_c11)
-                            cute.gemm(tiled_mma, t_cr_c11, t_cr_a1, t_cr_b1_lo, t_cr_c11)
-                            cute.arch.sync_threads()
-                            kb_t = kb_t + cutlass.Int32(8)
-
-                        cute.autovec_copy(t_cr_c00, t_cs_c00)
-                        cute.autovec_copy(t_cr_c01, t_cs_c01)
-                        cute.autovec_copy(t_cr_c10, t_cs_c10)
-                        cute.autovec_copy(t_cr_c11, t_cs_c11)
-                        cute.arch.sync_threads()
-                        si = cutlass.Int32(tidx)
-                        while si < cutlass.Int32(4096):
-                            rr = si >> cutlass.Int32(6)
-                            cc = si & cutlass.Int32(63)
-                            gr = r0_t + rr
-                            gc = c0_t + cc
-                            if gr < n_dim and gc <= gr:
-                                p_idx = gr * (gr + cutlass.Int32(1)) // cutlass.Int32(2) + gc
-                                s_s[p_idx] = (
-                                    cutlass.Float32(d_in.load(off_mn + gr * n_dim + gc))
-                                    - s_c[rr, cc]
-                                )
-                            si = si + cutlass.Int32(256)
-                        cute.arch.sync_threads()
-                        bn_t = bn_t + cutlass.Int32(1)
-                    bm_t = bm_t + cutlass.Int32(1)
-
-                vr = cutlass.Int32(tidx)
-                while vr < n_dim:
-                    acc_v = cutlass.Float32(r_in.load(off_vn + vr))
-                    lv_row = off_mn + vr * n_dim
-                    kv = cutlass.Int32(0)
-                    while kv < n_dim:
-                        acc_v = acc_v - cutlass.Float32(l_in.load(lv_row + kv)) * cutlass.Float32(
-                            y_buf.load(off_v + kv)
-                        )
-                        kv = kv + cutlass.Int32(1)
-                    s_vec[vr] = acc_v
-                    vr = vr + bdim
-                cute.arch.sync_threads()
-            step = step + cutlass.Int32(1)
-
-        ox = cutlass.Int32(tidx)
-        while ox < n_dim:
-            x_out.store(s_vec[ox], b_v + (m_len - cutlass.Int32(1)) * n_dim + ox)
-            ox = ox + bdim
-        cute.arch.sync_threads()
-
-        bs = m_len - cutlass.Int32(2)
-        while bs >= cutlass.Int32(0):
-            off_mb = b_m + bs * nn
-            off_vb = b_v + bs * n_dim
-            off_vn = off_vb + n_dim
-            bx = cutlass.Int32(tidx)
-            while bx < n_dim:
-                acc_x = cutlass.Float32(y_buf.load(off_vb + bx))
-                wr = off_mb + bx * n_dim
-                kx = cutlass.Int32(0)
-                while kx < n_dim:
-                    acc_x = acc_x - cutlass.Float32(w_buf.load(wr + kx)) * cutlass.Float32(
-                        x_out.load(off_vn + kx)
-                    )
-                    kx = kx + cutlass.Int32(1)
-                x_out.store(acc_x, off_vb + bx)
-                bx = bx + bdim
-            cute.arch.sync_threads()
-            bs = bs - cutlass.Int32(1)
-
-
 @aot_kernel("fused_schur_scatter_f32")
 class FusedSchurScatterF32Kernel(CuteKernel[FusedPipelineSpec]):
     """Fused Tensor Core ``(E_out @ sol, E_in_x @ sol[:nx])`` + direct flat-slot scatter (FP32).
 
     Replaces ``e_out_b = cat(jsrc_b, ju_b)`` + 2 ``BatchedGemmF32Kernel`` launches +
-    ``out_prod/in_prod`` HBM buffers + ``FlatBucketScatterF32Kernel`` launch in **1 kernel**
+    ``out_prod/in_prod`` HBM buffers + separate bucket scatter launch in **1 kernel**
     using ``MmaTF32Op((16,8,8))`` with ``3xTF32_M`` Markidis split.
     """
 
@@ -4835,12 +3163,13 @@ class FusedSchurScatterF32Kernel(CuteKernel[FusedPipelineSpec]):
                 si = si + cutlass.Int32(256)
 
 
-@aot_kernel("smem_bucket_ldlt_wide_f32")
-class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
-    """Wide zero-intermediate bucket assembly + SMEM ``LDL^T`` + multi-RHS solve (``n<=192``).
+@aot_kernel("smem_ldlt_f32")
+class SmemLdltF32Kernel(CuteKernel[FusedPipelineSpec]):
+    """Unified SMEM-resident symmetric ``LDL^T`` + multi-RHS & fused bucket solver (``n<=192``).
 
-    Targets ``g1_dex_53dof`` (``n_aug=171``): packed lower-triangle ``S`` (``72.4 KB``) +
-    ``s_y`` (``TK=8 x 192`` = ``6.0 KB``) + ``s_inv_d/s_col`` (``1.5 KB``) = ``79.9 KB``.
+    Consolidates narrow (``n<=128``, ``41.5 KB`` = ``2 CTAs/SM``) and wide (``128<n<=192``,
+    ``TK=32``, ``b=16``, ``FusedMathComponent.mma_m16n8k8_tf32`` ``3xTF32_M``) paths for both
+    explicit multi-RHS solves and zero-intermediate fused OCP bucket condensation.
     """
 
     @classmethod
@@ -4848,24 +3177,14 @@ class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
         return FusedPipelineSpec()
 
     def aot_signature(self) -> AotSpec:
-        n_q = SymDim("B_NX_NX", divisibility=1, min_value=1)
-        n_r = SymDim("B_NU_NU", divisibility=1, min_value=1)
-        n_m = SymDim("B_NX_NU", divisibility=1, min_value=1)
-        n_gx = SymDim("B_NX", divisibility=1, min_value=1)
-        n_gu = SymDim("B_NU", divisibility=1, min_value=1)
-        n_sol = SymDim("B_NA_KR", divisibility=1, min_value=1)
+        n_a = SymDim("B_N_N", divisibility=1, min_value=1)
+        n_b = SymDim("B_N_K", divisibility=1, min_value=1)
         return AotSpec(
-            name="smem_bucket_ldlt_wide_f32",
+            name="smem_ldlt_f32",
             tensors=(
-                SymbolicTensorSpec("q_b", "float32", (n_q,), access="read"),
-                SymbolicTensorSpec("r_b", "float32", (n_r,), access="read"),
-                SymbolicTensorSpec("m_b", "float32", (n_m,), access="read"),
-                SymbolicTensorSpec("g_x_b", "float32", (n_gx,), access="read"),
-                SymbolicTensorSpec("g_u_b", "float32", (n_gu,), access="read"),
-                SymbolicTensorSpec("e_in_x_b", "float32", (n_q,), access="read"),
-                SymbolicTensorSpec("jsrc_b", "float32", (n_q,), access="read"),
-                SymbolicTensorSpec("ju_b", "float32", (n_m,), access="read"),
-                SymbolicTensorSpec("sol_out", "float32", (n_sol,), access="readwrite"),
+                SymbolicTensorSpec("a_mat", "float32", (n_a,), access="read"),
+                SymbolicTensorSpec("b_mat", "float32", (n_b,), access="read"),
+                SymbolicTensorSpec("sol_out", "float32", (n_b,), access="readwrite"),
             ),
         )
 
@@ -4875,24 +3194,85 @@ class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
     @cute.kernel
     def kernel(
         self,
-        q_b: GMemRead[F32],
-        r_b: GMemRead[F32],
-        m_b: GMemRead[F32],
-        g_x_b: GMemRead[F32],
-        g_u_b: GMemRead[F32],
-        e_in_x_b: GMemRead[F32],
-        jsrc_b: GMemRead[F32],
-        ju_b: GMemRead[F32],
+        a_mat: GMemRead[F32],
+        b_mat: GMemRead[F32],
         sol_out: GMemReadWrite[F32],
-        nx: IndexLike,
-        nu: IndexLike,
+        n_dim: IndexLike,
+        k_rhs: IndexLike,
     ) -> None:
-        self._k_bucket_ldlt_wide(
-            q_b, r_b, m_b, g_x_b, g_u_b, e_in_x_b, jsrc_b, ju_b, sol_out, nx, nu
-        )
+        self._k_ldlt_multi_rhs(a_mat, b_mat, sol_out, n_dim, k_rhs)
 
     @cute.jit
     def launch(
+        self,
+        a_mat: CuteTensorLike,
+        b_mat: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        batch_size: IndexLike,
+        n_dim: IndexLike,
+        k_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        self._k_ldlt_multi_rhs(
+            GMemRead(a_mat, alignment_bytes=16),
+            GMemRead(b_mat, alignment_bytes=16),
+            GMemReadWrite(sol_out, alignment_bytes=16),
+            n_dim,
+            k_rhs,
+        ).launch(grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
+    def launch_multi_rhs_wide(
+        self,
+        a_mat: CuteTensorLike,
+        b_mat: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        batch_size: IndexLike,
+        n_dim: IndexLike,
+        k_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        self._k_ldlt_multi_rhs_wide(
+            GMemRead(a_mat, alignment_bytes=16),
+            GMemRead(b_mat, alignment_bytes=16),
+            GMemReadWrite(sol_out, alignment_bytes=16),
+            n_dim,
+            k_rhs,
+        ).launch(grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
+    def launch_bucket_narrow(
+        self,
+        q_b: CuteTensorLike,
+        r_b: CuteTensorLike,
+        m_b: CuteTensorLike,
+        g_x_b: CuteTensorLike,
+        g_u_b: CuteTensorLike,
+        e_in_x_b: CuteTensorLike,
+        jsrc_b: CuteTensorLike,
+        ju_b: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        batch_size: IndexLike,
+        nx: IndexLike,
+        nu: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        self._k_bucket_ldlt(
+            GMemRead(q_b, alignment_bytes=16),
+            GMemRead(r_b, alignment_bytes=16),
+            GMemRead(m_b, alignment_bytes=16),
+            GMemRead(g_x_b, alignment_bytes=16),
+            GMemRead(g_u_b, alignment_bytes=16),
+            GMemRead(e_in_x_b, alignment_bytes=16),
+            GMemRead(jsrc_b, alignment_bytes=16),
+            GMemRead(ju_b, alignment_bytes=16),
+            GMemReadWrite(sol_out, alignment_bytes=16),
+            nx,
+            nu,
+        ).launch(grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
+    def launch_bucket_wide(
         self,
         q_b: CuteTensorLike,
         r_b: CuteTensorLike,
@@ -4922,20 +3302,149 @@ class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
             nu,
         ).launch(grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream)
 
+    @staticmethod
+    def select_multi_rhs_launcher(kernel: SmemLdltF32Kernel, n_dim: int):
+        if n_dim <= 0 or n_dim > 192:
+            raise ValueError(f"SmemLdltF32Kernel supports n in [1, 192], got n={n_dim}.")
+        return kernel.launch if n_dim <= 128 else kernel.launch_multi_rhs_wide
+
+    @staticmethod
+    def select_bucket_launcher(kernel: SmemLdltF32Kernel, n_dim: int):
+        if n_dim <= 0 or n_dim > 192:
+            raise ValueError(f"SmemLdltF32Kernel supports n in [1, 192], got n={n_dim}.")
+        return kernel.launch_bucket_narrow if n_dim <= 128 else kernel.launch_bucket_wide
+
     @cute.kernel
-    def _k_bucket_ldlt_wide(
+    def _k_ldlt_multi_rhs(
         self,
-        q_b: GMemRead[F32],
-        r_b: GMemRead[F32],
-        m_b: GMemRead[F32],
-        g_x_b: GMemRead[F32],
-        g_u_b: GMemRead[F32],
-        e_in_x_b: GMemRead[F32],
-        jsrc_b: GMemRead[F32],
-        ju_b: GMemRead[F32],
+        a_in: GMemRead[F32],
+        rhs_in: GMemRead[F32],
         sol_out: GMemReadWrite[F32],
-        nx: IndexLike,
-        nu: IndexLike,
+        n_dim: IndexLike,
+        k_rhs: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        b_idx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+
+        smem = cutlass.utils.SmemAllocator()
+        s_s = smem.allocate_tensor(cutlass.Float32, cute.make_layout((8256,)), 16)
+        s_y = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2048,)), 16)
+        s_inv_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
+        s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
+
+        nn = n_dim * n_dim
+        nk = n_dim * k_rhs
+        base_a = b_idx * nn
+        base_r = b_idx * nk
+        one = cutlass.Float32(1.0)
+
+        pi = cutlass.Int32(tidx)
+        while pi < nn:
+            rr = pi // n_dim
+            cc = pi - rr * n_dim
+            if cc <= rr:
+                s_s[rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc] = cutlass.Float32(
+                    a_in.load(base_a + pi)
+                )
+            pi = pi + bdim
+        cute.arch.sync_threads()
+
+        k = cutlass.Int32(0)
+        while k < n_dim:
+            k_base = k * (k + cutlass.Int32(1)) // cutlass.Int32(2)
+            inv_dk = one / s_s[k_base + k]
+            if tidx == 0:
+                s_inv_d[k] = inv_dk
+            rem = n_dim - (k + cutlass.Int32(1))
+            if rem > cutlass.Int32(0):
+                ro = cutlass.Int32(tidx)
+                while ro < rem:
+                    r = k + cutlass.Int32(1) + ro
+                    r_base = r * (r + cutlass.Int32(1)) // cutlass.Int32(2)
+                    raw = s_s[r_base + k]
+                    s_col[r] = raw
+                    s_s[r_base + k] = raw * inv_dk
+                    ro = ro + bdim
+                cute.arch.sync_threads()
+                ri = cutlass.Int32(tidx)
+                while ri < rem:
+                    r2 = k + cutlass.Int32(1) + ri
+                    r2_base = r2 * (r2 + cutlass.Int32(1)) // cutlass.Int32(2)
+                    lrk = s_s[r2_base + k]
+                    c2 = k + cutlass.Int32(1)
+                    while c2 <= r2:
+                        s_s[r2_base + c2] = s_s[r2_base + c2] - lrk * s_col[c2]
+                        c2 = c2 + cutlass.Int32(1)
+                    ri = ri + bdim
+                cute.arch.sync_threads()
+            k = k + cutlass.Int32(1)
+        cute.arch.sync_threads()
+
+        # SMEM-tiled multi-RHS solve: TK=16 cols x WG=16 row-workers (256 threads, 0 HBM loops!)
+        tc = cutlass.Int32(tidx) & cutlass.Int32(15)
+        wg = cutlass.Int32(tidx) >> cutlass.Int32(4)
+        c0 = cutlass.Int32(0)
+        while c0 < k_rhs:
+            c_glb = c0 + tc
+            c_valid = c_glb < k_rhs
+            rl = wg
+            while rl < n_dim:
+                s_y[rl * cutlass.Int32(16) + tc] = (
+                    cutlass.Float32(rhs_in.load(base_r + rl * k_rhs + c_glb))
+                    if c_valid
+                    else cutlass.Float32(0.0)
+                )
+                rl = rl + cutlass.Int32(16)
+            cute.arch.sync_threads()
+
+            kf = cutlass.Int32(0)
+            while kf < n_dim - cutlass.Int32(1):
+                yk = s_y[kf * cutlass.Int32(16) + tc]
+                rf = kf + cutlass.Int32(1) + wg
+                while rf < n_dim:
+                    lrk = s_s[rf * (rf + cutlass.Int32(1)) // cutlass.Int32(2) + kf]
+                    sy_idx = rf * cutlass.Int32(16) + tc
+                    s_y[sy_idx] = s_y[sy_idx] - lrk * yk
+                    rf = rf + cutlass.Int32(16)
+                cute.arch.sync_threads()
+                kf = kf + cutlass.Int32(1)
+
+            kd = wg
+            while kd < n_dim:
+                sy_idx = kd * cutlass.Int32(16) + tc
+                s_y[sy_idx] = s_y[sy_idx] * s_inv_d[kd]
+                kd = kd + cutlass.Int32(16)
+            cute.arch.sync_threads()
+
+            kb = n_dim - cutlass.Int32(1)
+            while kb > cutlass.Int32(0):
+                xk = s_y[kb * cutlass.Int32(16) + tc]
+                kb_base = kb * (kb + cutlass.Int32(1)) // cutlass.Int32(2)
+                rb = wg
+                while rb < kb:
+                    sy_idx = rb * cutlass.Int32(16) + tc
+                    s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
+                    rb = rb + cutlass.Int32(16)
+                cute.arch.sync_threads()
+                kb = kb - cutlass.Int32(1)
+
+            if c_valid:
+                rs = wg
+                while rs < n_dim:
+                    sol_out.store(s_y[rs * cutlass.Int32(16) + tc], base_r + rs * k_rhs + c_glb)
+                    rs = rs + cutlass.Int32(16)
+            cute.arch.sync_threads()
+            c0 = c0 + cutlass.Int32(16)
+
+    @cute.kernel
+    def _k_ldlt_multi_rhs_wide(
+        self,
+        a_in: GMemRead[F32],
+        rhs_in: GMemRead[F32],
+        sol_out: GMemReadWrite[F32],
+        n_dim: IndexLike,
+        k_rhs: IndexLike,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         b_idx, _, _ = cute.arch.block_idx()
@@ -4947,33 +3456,20 @@ class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
         s_inv_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((192,)), 16)
         s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((192,)), 16)
 
-        n_dim = nx + nu
-        k_rhs = cutlass.Int32(1) + cutlass.Int32(2) * nx
-        nn_q = nx * nx
-        nn_r = nu * nu
-        nn_m = nx * nu
-        base_q = b_idx * nn_q
-        base_r_m = b_idx * nn_r
-        base_m = b_idx * nn_m
-        base_gx = b_idx * nx
-        base_gu = b_idx * nu
-        base_sol = b_idx * (n_dim * k_rhs)
+        nn = n_dim * n_dim
+        nk = n_dim * k_rhs
+        base_a = b_idx * nn
+        base_r = b_idx * nk
         one = cutlass.Float32(1.0)
-        zero = cutlass.Float32(0.0)
 
-        nn_h = n_dim * n_dim
         pi = cutlass.Int32(tidx)
-        while pi < nn_h:
+        while pi < nn:
             rr = pi // n_dim
             cc = pi - rr * n_dim
             if cc <= rr:
-                p_idx = rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc
-                if rr < nx:
-                    s_s[p_idx] = cutlass.Float32(q_b.load(base_q + rr * nx + cc))
-                elif cc < nx:
-                    s_s[p_idx] = cutlass.Float32(m_b.load(base_m + cc * nu + (rr - nx)))
-                else:
-                    s_s[p_idx] = cutlass.Float32(r_b.load(base_r_m + (rr - nx) * nu + (cc - nx)))
+                s_s[rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc] = cutlass.Float32(
+                    a_in.load(base_a + pi)
+                )
             pi = pi + bdim
         cute.arch.sync_threads()
 
@@ -5012,49 +3508,109 @@ class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
         tc = cutlass.Int32(tidx) & cutlass.Int32(31)
         wg = cutlass.Int32(tidx) >> cutlass.Int32(5)
         c0 = cutlass.Int32(0)
-        one_i = cutlass.Int32(1)
-        nx1 = one_i + nx
         while c0 < k_rhs:
             c_glb = c0 + tc
             c_valid = c_glb < k_rhs
             rl = wg
             while rl < n_dim:
-                val = zero
-                if c_valid:
-                    if c_glb == cutlass.Int32(0):
-                        val = (
-                            cutlass.Float32(g_x_b.load(base_gx + rl))
-                            if rl < nx
-                            else cutlass.Float32(g_u_b.load(base_gu + (rl - nx)))
-                        )
-                    elif c_glb < nx1:
-                        val = (
-                            cutlass.Float32(e_in_x_b.load(base_q + (c_glb - one_i) * nx + rl))
-                            if rl < nx
-                            else zero
-                        )
-                    else:
-                        ec = c_glb - nx1
-                        val = (
-                            cutlass.Float32(jsrc_b.load(base_q + ec * nx + rl))
-                            if rl < nx
-                            else cutlass.Float32(ju_b.load(base_m + ec * nu + (rl - nx)))
-                        )
-                s_y[rl * cutlass.Int32(32) + tc] = val
+                s_y[rl * cutlass.Int32(32) + tc] = (
+                    cutlass.Float32(rhs_in.load(base_r + rl * k_rhs + c_glb))
+                    if c_valid
+                    else cutlass.Float32(0.0)
+                )
                 rl = rl + cutlass.Int32(8)
             cute.arch.sync_threads()
 
-            kf = cutlass.Int32(0)
-            while kf < n_dim - one_i:
-                yk = s_y[kf * cutlass.Int32(32) + tc]
-                rf = kf + one_i + wg
-                while rf < n_dim:
-                    lrk = s_s[rf * (rf + one_i) // cutlass.Int32(2) + kf]
-                    sy_idx = rf * cutlass.Int32(32) + tc
-                    s_y[sy_idx] = s_y[sy_idx] - lrk * yk
-                    rf = rf + cutlass.Int32(8)
+            # Blocked b=16 forward solve (7.8x fewer barriers, 0 extra SMEM!)
+            one_i = cutlass.Int32(1)
+            blk_sz = cutlass.Int32(16)
+            p0 = cutlass.Int32(0)
+            while p0 < n_dim:
+                bw = n_dim - p0
+                if bw > blk_sz:
+                    bw = blk_sz
+                if wg == cutlass.Int32(0):
+                    kf = cutlass.Int32(0)
+                    while kf < bw - one_i:
+                        yk = s_y[(p0 + kf) * cutlass.Int32(32) + tc]
+                        rf = kf + one_i
+                        while rf < bw:
+                            gr = p0 + rf
+                            lrk = s_s[gr * (gr + one_i) // cutlass.Int32(2) + (p0 + kf)]
+                            sy_idx = gr * cutlass.Int32(32) + tc
+                            s_y[sy_idx] = s_y[sy_idx] - lrk * yk
+                            rf = rf + one_i
+                        kf = kf + one_i
                 cute.arch.sync_threads()
-                kf = kf + one_i
+                # Trailing update via zero-extra-SMEM Tensor Core mma.sync.m16n8k8 (3xTF32_M)
+                zero_f = cutlass.Float32(0.0)
+                gid_m = tc >> cutlass.Int32(2)
+                tid_m = tc & cutlass.Int32(3)
+                r_base_m = p0 + bw + wg * cutlass.Int32(16)
+                while r_base_m < n_dim:
+                    r0_m = r_base_m + gid_m
+                    r1_m = r_base_m + gid_m + cutlass.Int32(8)
+                    v0_m = r0_m < n_dim
+                    v1_m = r1_m < n_dim
+                    rb0_m = r0_m * (r0_m + one_i) // cutlass.Int32(2) + p0
+                    rb1_m = r1_m * (r1_m + one_i) // cutlass.Int32(2) + p0
+                    kb_m = cutlass.Int32(0)
+                    while kb_m < bw:
+                        vk0_m = (kb_m + tid_m) < bw
+                        vk1_m = (kb_m + tid_m + cutlass.Int32(4)) < bw
+                        av0 = -s_s[rb0_m + kb_m + tid_m] if (v0_m and vk0_m) else zero_f
+                        av1 = -s_s[rb1_m + kb_m + tid_m] if (v1_m and vk0_m) else zero_f
+                        av2 = (
+                            -s_s[rb0_m + kb_m + tid_m + cutlass.Int32(4)]
+                            if (v0_m and vk1_m)
+                            else zero_f
+                        )
+                        av3 = (
+                            -s_s[rb1_m + kb_m + tid_m + cutlass.Int32(4)]
+                            if (v1_m and vk1_m)
+                            else zero_f
+                        )
+                        ah0, al0 = FusedMathComponent.tf32_split_f32(av0)
+                        ah1, al1 = FusedMathComponent.tf32_split_f32(av1)
+                        ah2, al2 = FusedMathComponent.tf32_split_f32(av2)
+                        ah3, al3 = FusedMathComponent.tf32_split_f32(av3)
+                        yb0_m = (p0 + kb_m + tid_m) * cutlass.Int32(32)
+                        yb1_m = (p0 + kb_m + tid_m + cutlass.Int32(4)) * cutlass.Int32(32)
+                        nt_m = cutlass.Int32(0)
+                        while nt_m < cutlass.Int32(4):
+                            nc_m = nt_m * cutlass.Int32(8)
+                            bh0, bl0 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb0_m + nc_m + gid_m] if vk0_m else zero_f
+                            )
+                            bh1, bl1 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb1_m + nc_m + gid_m] if vk1_m else zero_f
+                            )
+                            sy0_m = r0_m * cutlass.Int32(32) + nc_m + tid_m * cutlass.Int32(2)
+                            sy1_m = r1_m * cutlass.Int32(32) + nc_m + tid_m * cutlass.Int32(2)
+                            d0_m = s_y[sy0_m] if v0_m else zero_f
+                            d1_m = s_y[sy0_m + one_i] if v0_m else zero_f
+                            d2_m = s_y[sy1_m] if v1_m else zero_f
+                            d3_m = s_y[sy1_m + one_i] if v1_m else zero_f
+                            d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bh0, bh1, d0_m, d1_m, d2_m, d3_m
+                            )
+                            d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                al0, al1, al2, al3, bh0, bh1, d0_m, d1_m, d2_m, d3_m
+                            )
+                            d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bl0, bl1, d0_m, d1_m, d2_m, d3_m
+                            )
+                            if v0_m:
+                                s_y[sy0_m] = d0_m
+                                s_y[sy0_m + one_i] = d1_m
+                            if v1_m:
+                                s_y[sy1_m] = d2_m
+                                s_y[sy1_m + one_i] = d3_m
+                            nt_m = nt_m + one_i
+                        kb_m = kb_m + cutlass.Int32(8)
+                    r_base_m = r_base_m + cutlass.Int32(128)
+                cute.arch.sync_threads()
+                p0 = p0 + blk_sz
 
             kd = wg
             while kd < n_dim:
@@ -5063,112 +3619,97 @@ class SmemBucketLdltWideF32Kernel(CuteKernel[FusedPipelineSpec]):
                 kd = kd + cutlass.Int32(8)
             cute.arch.sync_threads()
 
-            kb = n_dim - one_i
-            while kb > cutlass.Int32(0):
-                xk = s_y[kb * cutlass.Int32(32) + tc]
-                kb_base = kb * (kb + one_i) // cutlass.Int32(2)
-                rb = wg
-                while rb < kb:
-                    sy_idx = rb * cutlass.Int32(32) + tc
-                    s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
-                    rb = rb + cutlass.Int32(8)
+            # Blocked b=16 backward solve (7.8x fewer barriers, 0 extra SMEM!)
+            n_blk = (n_dim + blk_sz - one_i) // blk_sz
+            bi = n_blk - one_i
+            while bi >= cutlass.Int32(0):
+                p0_b = bi * blk_sz
+                bw_b = n_dim - p0_b
+                if bw_b > blk_sz:
+                    bw_b = blk_sz
+                if wg == cutlass.Int32(0):
+                    kb = bw_b - one_i
+                    while kb > cutlass.Int32(0):
+                        gkb = p0_b + kb
+                        xk = s_y[gkb * cutlass.Int32(32) + tc]
+                        kb_base = gkb * (gkb + one_i) // cutlass.Int32(2) + p0_b
+                        rb = cutlass.Int32(0)
+                        while rb < kb:
+                            sy_idx = (p0_b + rb) * cutlass.Int32(32) + tc
+                            s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
+                            rb = rb + one_i
+                        kb = kb - one_i
                 cute.arch.sync_threads()
-                kb = kb - one_i
+                zero_fb = cutlass.Float32(0.0)
+                gid_b = tc >> cutlass.Int32(2)
+                tid_b = tc & cutlass.Int32(3)
+                r_base_b = wg * cutlass.Int32(16)
+                while r_base_b < p0_b:
+                    r0_b = r_base_b + gid_b
+                    r1_b = r_base_b + gid_b + cutlass.Int32(8)
+                    v0_b = r0_b < p0_b
+                    v1_b = r1_b < p0_b
+                    kb_m = cutlass.Int32(0)
+                    while kb_m < bw_b:
+                        gk0_b = p0_b + kb_m + tid_b
+                        gk1_b = p0_b + kb_m + tid_b + cutlass.Int32(4)
+                        vk0_b = (kb_m + tid_b) < bw_b
+                        vk1_b = (kb_m + tid_b + cutlass.Int32(4)) < bw_b
+                        tb0_b = gk0_b * (gk0_b + one_i) // cutlass.Int32(2)
+                        tb1_b = gk1_b * (gk1_b + one_i) // cutlass.Int32(2)
+                        av0 = -s_s[tb0_b + r0_b] if (v0_b and vk0_b) else zero_fb
+                        av1 = -s_s[tb0_b + r1_b] if (v1_b and vk0_b) else zero_fb
+                        av2 = -s_s[tb1_b + r0_b] if (v0_b and vk1_b) else zero_fb
+                        av3 = -s_s[tb1_b + r1_b] if (v1_b and vk1_b) else zero_fb
+                        ah0, al0 = FusedMathComponent.tf32_split_f32(av0)
+                        ah1, al1 = FusedMathComponent.tf32_split_f32(av1)
+                        ah2, al2 = FusedMathComponent.tf32_split_f32(av2)
+                        ah3, al3 = FusedMathComponent.tf32_split_f32(av3)
+                        yb0_b = gk0_b * cutlass.Int32(32)
+                        yb1_b = gk1_b * cutlass.Int32(32)
+                        nt_b = cutlass.Int32(0)
+                        while nt_b < cutlass.Int32(4):
+                            nc_b = nt_b * cutlass.Int32(8)
+                            bh0, bl0 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb0_b + nc_b + gid_b] if vk0_b else zero_fb
+                            )
+                            bh1, bl1 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb1_b + nc_b + gid_b] if vk1_b else zero_fb
+                            )
+                            sy0_b = r0_b * cutlass.Int32(32) + nc_b + tid_b * cutlass.Int32(2)
+                            sy1_b = r1_b * cutlass.Int32(32) + nc_b + tid_b * cutlass.Int32(2)
+                            d0_b = s_y[sy0_b] if v0_b else zero_fb
+                            d1_b = s_y[sy0_b + one_i] if v0_b else zero_fb
+                            d2_b = s_y[sy1_b] if v1_b else zero_fb
+                            d3_b = s_y[sy1_b + one_i] if v1_b else zero_fb
+                            d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bh0, bh1, d0_b, d1_b, d2_b, d3_b
+                            )
+                            d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                al0, al1, al2, al3, bh0, bh1, d0_b, d1_b, d2_b, d3_b
+                            )
+                            d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bl0, bl1, d0_b, d1_b, d2_b, d3_b
+                            )
+                            if v0_b:
+                                s_y[sy0_b] = d0_b
+                                s_y[sy0_b + one_i] = d1_b
+                            if v1_b:
+                                s_y[sy1_b] = d2_b
+                                s_y[sy1_b + one_i] = d3_b
+                            nt_b = nt_b + one_i
+                        kb_m = kb_m + cutlass.Int32(8)
+                    r_base_b = r_base_b + cutlass.Int32(128)
+                cute.arch.sync_threads()
+                bi = bi - one_i
 
             if c_valid:
                 rs = wg
                 while rs < n_dim:
-                    sol_out.store(s_y[rs * cutlass.Int32(32) + tc], base_sol + rs * k_rhs + c_glb)
+                    sol_out.store(s_y[rs * cutlass.Int32(32) + tc], base_r + rs * k_rhs + c_glb)
                     rs = rs + cutlass.Int32(8)
             cute.arch.sync_threads()
             c0 = c0 + cutlass.Int32(32)
-
-
-@aot_kernel("smem_bucket_ldlt_f32")
-class SmemBucketLdltF32Kernel(CuteKernel[FusedPipelineSpec]):
-    """Zero-intermediate fused bucket assembly + SMEM ``LDL^T`` + multi-RHS solve (``n<=128``).
-
-    Reads ``(q_b, r_b, m_b, g_x_b, g_u_b, e_in_x_b, jsrc_b, ju_b)`` directly into packed
-    lower-triangle SMEM and ``s_y`` tiles — **completely eliminating** ``top_b/bot_b/h_b/g_b/
-    e_in_b/rhs_b`` HBM allocations and ``bk.cat`` launches.
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_q = SymDim("B_NX_NX", divisibility=1, min_value=1)
-        n_r = SymDim("B_NU_NU", divisibility=1, min_value=1)
-        n_m = SymDim("B_NX_NU", divisibility=1, min_value=1)
-        n_gx = SymDim("B_NX", divisibility=1, min_value=1)
-        n_gu = SymDim("B_NU", divisibility=1, min_value=1)
-        n_sol = SymDim("B_NA_KR", divisibility=1, min_value=1)
-        return AotSpec(
-            name="smem_bucket_ldlt_f32",
-            tensors=(
-                SymbolicTensorSpec("q_b", "float32", (n_q,), access="read"),
-                SymbolicTensorSpec("r_b", "float32", (n_r,), access="read"),
-                SymbolicTensorSpec("m_b", "float32", (n_m,), access="read"),
-                SymbolicTensorSpec("g_x_b", "float32", (n_gx,), access="read"),
-                SymbolicTensorSpec("g_u_b", "float32", (n_gu,), access="read"),
-                SymbolicTensorSpec("e_in_x_b", "float32", (n_q,), access="read"),
-                SymbolicTensorSpec("jsrc_b", "float32", (n_q,), access="read"),
-                SymbolicTensorSpec("ju_b", "float32", (n_m,), access="read"),
-                SymbolicTensorSpec("sol_out", "float32", (n_sol,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(256, 1, 1))
-
-    @cute.kernel
-    def kernel(
-        self,
-        q_b: GMemRead[F32],
-        r_b: GMemRead[F32],
-        m_b: GMemRead[F32],
-        g_x_b: GMemRead[F32],
-        g_u_b: GMemRead[F32],
-        e_in_x_b: GMemRead[F32],
-        jsrc_b: GMemRead[F32],
-        ju_b: GMemRead[F32],
-        sol_out: GMemReadWrite[F32],
-        nx: IndexLike,
-        nu: IndexLike,
-    ) -> None:
-        self._k_bucket_ldlt(q_b, r_b, m_b, g_x_b, g_u_b, e_in_x_b, jsrc_b, ju_b, sol_out, nx, nu)
-
-    @cute.jit
-    def launch(
-        self,
-        q_b: CuteTensorLike,
-        r_b: CuteTensorLike,
-        m_b: CuteTensorLike,
-        g_x_b: CuteTensorLike,
-        g_u_b: CuteTensorLike,
-        e_in_x_b: CuteTensorLike,
-        jsrc_b: CuteTensorLike,
-        ju_b: CuteTensorLike,
-        sol_out: CuteTensorLike,
-        batch_size: IndexLike,
-        nx: IndexLike,
-        nu: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        self._k_bucket_ldlt(
-            GMemRead(q_b, alignment_bytes=16),
-            GMemRead(r_b, alignment_bytes=16),
-            GMemRead(m_b, alignment_bytes=16),
-            GMemRead(g_x_b, alignment_bytes=16),
-            GMemRead(g_u_b, alignment_bytes=16),
-            GMemRead(e_in_x_b, alignment_bytes=16),
-            GMemRead(jsrc_b, alignment_bytes=16),
-            GMemRead(ju_b, alignment_bytes=16),
-            GMemReadWrite(sol_out, alignment_bytes=16),
-            nx,
-            nu,
-        ).launch(grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def _k_bucket_ldlt(
@@ -5332,253 +3873,20 @@ class SmemBucketLdltF32Kernel(CuteKernel[FusedPipelineSpec]):
             cute.arch.sync_threads()
             c0 = c0 + cutlass.Int32(16)
 
-
-@aot_kernel("smem_ldlt_multi_rhs_f32")
-class SmemLdltMultiRhsF32Kernel(CuteKernel[FusedPipelineSpec]):
-    """Single-launch SMEM-resident symmetric ``LDL^T`` + barrier-free multi-RHS solve (``n<=128``).
-
-    Stores packed lower-triangle ``S`` (``<= 8256`` floats = ``33.0 KB``) in static SMEM.
-    After cooperative in-SMEM factorization, each thread owns distinct RHS column(s) ``col``
-    for a **zero-barrier**, 100%-coalesced global RHS solve with warp-broadcast SMEM ``L`` reads.
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_mat = SymDim("B_N_N", divisibility=1, min_value=1)
-        n_rhs = SymDim("B_N_K", divisibility=1, min_value=1)
-        return AotSpec(
-            name="smem_ldlt_multi_rhs_f32",
-            tensors=(
-                SymbolicTensorSpec("a_in", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("rhs_in", "float32", (n_rhs,), access="read"),
-                SymbolicTensorSpec("sol_out", "float32", (n_rhs,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(256, 1, 1))
-
     @cute.kernel
-    def kernel(
+    def _k_bucket_ldlt_wide(
         self,
-        a_in: GMemRead[F32],
-        rhs_in: GMemRead[F32],
+        q_b: GMemRead[F32],
+        r_b: GMemRead[F32],
+        m_b: GMemRead[F32],
+        g_x_b: GMemRead[F32],
+        g_u_b: GMemRead[F32],
+        e_in_x_b: GMemRead[F32],
+        jsrc_b: GMemRead[F32],
+        ju_b: GMemRead[F32],
         sol_out: GMemReadWrite[F32],
-        n_dim: IndexLike,
-        k_rhs: IndexLike,
-    ) -> None:
-        self._k_ldlt_multi_rhs(a_in, rhs_in, sol_out, n_dim, k_rhs)
-
-    @cute.jit
-    def launch(
-        self,
-        a_in: CuteTensorLike,
-        rhs_in: CuteTensorLike,
-        sol_out: CuteTensorLike,
-        batch_size: IndexLike,
-        n_dim: IndexLike,
-        k_rhs: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_a: GMemRead[F32] = GMemRead(a_in, alignment_bytes=16)
-        g_r: GMemRead[F32] = GMemRead(rhs_in, alignment_bytes=16)
-        g_s: GMemReadWrite[F32] = GMemReadWrite(sol_out, alignment_bytes=16)
-        self._k_ldlt_multi_rhs(g_a, g_r, g_s, n_dim, k_rhs).launch(
-            grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def _k_ldlt_multi_rhs(
-        self,
-        a_in: GMemRead[F32],
-        rhs_in: GMemRead[F32],
-        sol_out: GMemReadWrite[F32],
-        n_dim: IndexLike,
-        k_rhs: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        b_idx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        smem = cutlass.utils.SmemAllocator()
-        s_s = smem.allocate_tensor(cutlass.Float32, cute.make_layout((8256,)), 16)
-        s_y = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2048,)), 16)
-        s_inv_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
-        s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((128,)), 16)
-
-        nn = n_dim * n_dim
-        nk = n_dim * k_rhs
-        base_a = b_idx * nn
-        base_r = b_idx * nk
-        one = cutlass.Float32(1.0)
-
-        pi = cutlass.Int32(tidx)
-        while pi < nn:
-            rr = pi // n_dim
-            cc = pi - rr * n_dim
-            if cc <= rr:
-                s_s[rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc] = cutlass.Float32(
-                    a_in.load(base_a + pi)
-                )
-            pi = pi + bdim
-        cute.arch.sync_threads()
-
-        k = cutlass.Int32(0)
-        while k < n_dim:
-            k_base = k * (k + cutlass.Int32(1)) // cutlass.Int32(2)
-            inv_dk = one / s_s[k_base + k]
-            if tidx == 0:
-                s_inv_d[k] = inv_dk
-            rem = n_dim - (k + cutlass.Int32(1))
-            if rem > cutlass.Int32(0):
-                ro = cutlass.Int32(tidx)
-                while ro < rem:
-                    r = k + cutlass.Int32(1) + ro
-                    r_base = r * (r + cutlass.Int32(1)) // cutlass.Int32(2)
-                    raw = s_s[r_base + k]
-                    s_col[r] = raw
-                    s_s[r_base + k] = raw * inv_dk
-                    ro = ro + bdim
-                cute.arch.sync_threads()
-                ri = cutlass.Int32(tidx)
-                while ri < rem:
-                    r2 = k + cutlass.Int32(1) + ri
-                    r2_base = r2 * (r2 + cutlass.Int32(1)) // cutlass.Int32(2)
-                    lrk = s_s[r2_base + k]
-                    c2 = k + cutlass.Int32(1)
-                    while c2 <= r2:
-                        s_s[r2_base + c2] = s_s[r2_base + c2] - lrk * s_col[c2]
-                        c2 = c2 + cutlass.Int32(1)
-                    ri = ri + bdim
-                cute.arch.sync_threads()
-            k = k + cutlass.Int32(1)
-        cute.arch.sync_threads()
-
-        # SMEM-tiled multi-RHS solve: TK=16 cols x WG=16 row-workers (256 threads, 0 HBM loops!)
-        tc = cutlass.Int32(tidx) & cutlass.Int32(15)
-        wg = cutlass.Int32(tidx) >> cutlass.Int32(4)
-        c0 = cutlass.Int32(0)
-        while c0 < k_rhs:
-            c_glb = c0 + tc
-            c_valid = c_glb < k_rhs
-            rl = wg
-            while rl < n_dim:
-                s_y[rl * cutlass.Int32(16) + tc] = (
-                    cutlass.Float32(rhs_in.load(base_r + rl * k_rhs + c_glb))
-                    if c_valid
-                    else cutlass.Float32(0.0)
-                )
-                rl = rl + cutlass.Int32(16)
-            cute.arch.sync_threads()
-
-            kf = cutlass.Int32(0)
-            while kf < n_dim - cutlass.Int32(1):
-                yk = s_y[kf * cutlass.Int32(16) + tc]
-                rf = kf + cutlass.Int32(1) + wg
-                while rf < n_dim:
-                    lrk = s_s[rf * (rf + cutlass.Int32(1)) // cutlass.Int32(2) + kf]
-                    sy_idx = rf * cutlass.Int32(16) + tc
-                    s_y[sy_idx] = s_y[sy_idx] - lrk * yk
-                    rf = rf + cutlass.Int32(16)
-                cute.arch.sync_threads()
-                kf = kf + cutlass.Int32(1)
-
-            kd = wg
-            while kd < n_dim:
-                sy_idx = kd * cutlass.Int32(16) + tc
-                s_y[sy_idx] = s_y[sy_idx] * s_inv_d[kd]
-                kd = kd + cutlass.Int32(16)
-            cute.arch.sync_threads()
-
-            kb = n_dim - cutlass.Int32(1)
-            while kb > cutlass.Int32(0):
-                xk = s_y[kb * cutlass.Int32(16) + tc]
-                kb_base = kb * (kb + cutlass.Int32(1)) // cutlass.Int32(2)
-                rb = wg
-                while rb < kb:
-                    sy_idx = rb * cutlass.Int32(16) + tc
-                    s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
-                    rb = rb + cutlass.Int32(16)
-                cute.arch.sync_threads()
-                kb = kb - cutlass.Int32(1)
-
-            if c_valid:
-                rs = wg
-                while rs < n_dim:
-                    sol_out.store(s_y[rs * cutlass.Int32(16) + tc], base_r + rs * k_rhs + c_glb)
-                    rs = rs + cutlass.Int32(16)
-            cute.arch.sync_threads()
-            c0 = c0 + cutlass.Int32(16)
-
-
-@aot_kernel("smem_ldlt_multi_rhs_wide_f32")
-class SmemLdltMultiRhsWideF32Kernel(CuteKernel[FusedPipelineSpec]):
-    """Wide SMEM-resident symmetric ``LDL^T`` + tiled multi-RHS solve (``n<=192``).
-
-    Targets ``g1_dex_53dof`` (``n_aug=171``): packed lower-triangle ``S`` (``18528`` floats =
-    ``72.4 KB``) + ``s_y`` (``TK=8`` cols x ``192`` rows = ``6.0 KB``) + ``s_inv_d/s_col``
-    (``1.5 KB``) = ``79.9 KB`` (< ``99 KB`` SM89 SMEM limit).
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_mat = SymDim("B_N_N", divisibility=1, min_value=1)
-        n_rhs = SymDim("B_N_K", divisibility=1, min_value=1)
-        return AotSpec(
-            name="smem_ldlt_multi_rhs_wide_f32",
-            tensors=(
-                SymbolicTensorSpec("a_in", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("rhs_in", "float32", (n_rhs,), access="read"),
-                SymbolicTensorSpec("sol_out", "float32", (n_rhs,), access="readwrite"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(256, 1, 1))
-
-    @cute.kernel
-    def kernel(
-        self,
-        a_in: GMemRead[F32],
-        rhs_in: GMemRead[F32],
-        sol_out: GMemReadWrite[F32],
-        n_dim: IndexLike,
-        k_rhs: IndexLike,
-    ) -> None:
-        self._k_ldlt_multi_rhs_wide(a_in, rhs_in, sol_out, n_dim, k_rhs)
-
-    @cute.jit
-    def launch(
-        self,
-        a_in: CuteTensorLike,
-        rhs_in: CuteTensorLike,
-        sol_out: CuteTensorLike,
-        batch_size: IndexLike,
-        n_dim: IndexLike,
-        k_rhs: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_a: GMemRead[F32] = GMemRead(a_in, alignment_bytes=16)
-        g_r: GMemRead[F32] = GMemRead(rhs_in, alignment_bytes=16)
-        g_s: GMemReadWrite[F32] = GMemReadWrite(sol_out, alignment_bytes=16)
-        self._k_ldlt_multi_rhs_wide(g_a, g_r, g_s, n_dim, k_rhs).launch(
-            grid=(batch_size, 1, 1), block=(256, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def _k_ldlt_multi_rhs_wide(
-        self,
-        a_in: GMemRead[F32],
-        rhs_in: GMemRead[F32],
-        sol_out: GMemReadWrite[F32],
-        n_dim: IndexLike,
-        k_rhs: IndexLike,
+        nx: IndexLike,
+        nu: IndexLike,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         b_idx, _, _ = cute.arch.block_idx()
@@ -5590,20 +3898,33 @@ class SmemLdltMultiRhsWideF32Kernel(CuteKernel[FusedPipelineSpec]):
         s_inv_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((192,)), 16)
         s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((192,)), 16)
 
-        nn = n_dim * n_dim
-        nk = n_dim * k_rhs
-        base_a = b_idx * nn
-        base_r = b_idx * nk
+        n_dim = nx + nu
+        k_rhs = cutlass.Int32(1) + cutlass.Int32(2) * nx
+        nn_q = nx * nx
+        nn_r = nu * nu
+        nn_m = nx * nu
+        base_q = b_idx * nn_q
+        base_r_m = b_idx * nn_r
+        base_m = b_idx * nn_m
+        base_gx = b_idx * nx
+        base_gu = b_idx * nu
+        base_sol = b_idx * (n_dim * k_rhs)
         one = cutlass.Float32(1.0)
+        zero = cutlass.Float32(0.0)
 
+        nn_h = n_dim * n_dim
         pi = cutlass.Int32(tidx)
-        while pi < nn:
+        while pi < nn_h:
             rr = pi // n_dim
             cc = pi - rr * n_dim
             if cc <= rr:
-                s_s[rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc] = cutlass.Float32(
-                    a_in.load(base_a + pi)
-                )
+                p_idx = rr * (rr + cutlass.Int32(1)) // cutlass.Int32(2) + cc
+                if rr < nx:
+                    s_s[p_idx] = cutlass.Float32(q_b.load(base_q + rr * nx + cc))
+                elif cc < nx:
+                    s_s[p_idx] = cutlass.Float32(m_b.load(base_m + cc * nu + (rr - nx)))
+                else:
+                    s_s[p_idx] = cutlass.Float32(r_b.load(base_r_m + (rr - nx) * nu + (cc - nx)))
             pi = pi + bdim
         cute.arch.sync_threads()
 
@@ -5642,30 +3963,126 @@ class SmemLdltMultiRhsWideF32Kernel(CuteKernel[FusedPipelineSpec]):
         tc = cutlass.Int32(tidx) & cutlass.Int32(31)
         wg = cutlass.Int32(tidx) >> cutlass.Int32(5)
         c0 = cutlass.Int32(0)
+        one_i = cutlass.Int32(1)
+        nx1 = one_i + nx
         while c0 < k_rhs:
             c_glb = c0 + tc
             c_valid = c_glb < k_rhs
             rl = wg
             while rl < n_dim:
-                s_y[rl * cutlass.Int32(32) + tc] = (
-                    cutlass.Float32(rhs_in.load(base_r + rl * k_rhs + c_glb))
-                    if c_valid
-                    else cutlass.Float32(0.0)
-                )
+                val = zero
+                if c_valid:
+                    if c_glb == cutlass.Int32(0):
+                        val = (
+                            cutlass.Float32(g_x_b.load(base_gx + rl))
+                            if rl < nx
+                            else cutlass.Float32(g_u_b.load(base_gu + (rl - nx)))
+                        )
+                    elif c_glb < nx1:
+                        val = (
+                            cutlass.Float32(e_in_x_b.load(base_q + (c_glb - one_i) * nx + rl))
+                            if rl < nx
+                            else zero
+                        )
+                    else:
+                        ec = c_glb - nx1
+                        val = (
+                            cutlass.Float32(jsrc_b.load(base_q + ec * nx + rl))
+                            if rl < nx
+                            else cutlass.Float32(ju_b.load(base_m + ec * nu + (rl - nx)))
+                        )
+                s_y[rl * cutlass.Int32(32) + tc] = val
                 rl = rl + cutlass.Int32(8)
             cute.arch.sync_threads()
 
-            kf = cutlass.Int32(0)
-            while kf < n_dim - cutlass.Int32(1):
-                yk = s_y[kf * cutlass.Int32(32) + tc]
-                rf = kf + cutlass.Int32(1) + wg
-                while rf < n_dim:
-                    lrk = s_s[rf * (rf + cutlass.Int32(1)) // cutlass.Int32(2) + kf]
-                    sy_idx = rf * cutlass.Int32(32) + tc
-                    s_y[sy_idx] = s_y[sy_idx] - lrk * yk
-                    rf = rf + cutlass.Int32(8)
+            # Blocked b=16 forward solve (7.8x fewer barriers, 0 extra SMEM!)
+            blk_sz = cutlass.Int32(16)
+            p0 = cutlass.Int32(0)
+            while p0 < n_dim:
+                bw = n_dim - p0
+                if bw > blk_sz:
+                    bw = blk_sz
+                if wg == cutlass.Int32(0):
+                    kf = cutlass.Int32(0)
+                    while kf < bw - one_i:
+                        yk = s_y[(p0 + kf) * cutlass.Int32(32) + tc]
+                        rf = kf + one_i
+                        while rf < bw:
+                            gr = p0 + rf
+                            lrk = s_s[gr * (gr + one_i) // cutlass.Int32(2) + (p0 + kf)]
+                            sy_idx = gr * cutlass.Int32(32) + tc
+                            s_y[sy_idx] = s_y[sy_idx] - lrk * yk
+                            rf = rf + one_i
+                        kf = kf + one_i
                 cute.arch.sync_threads()
-                kf = kf + cutlass.Int32(1)
+                # Trailing update via zero-extra-SMEM Tensor Core mma.sync.m16n8k8 (3xTF32_M)
+                gid_m = tc >> cutlass.Int32(2)
+                tid_m = tc & cutlass.Int32(3)
+                r_base_m = p0 + bw + wg * cutlass.Int32(16)
+                while r_base_m < n_dim:
+                    r0_m = r_base_m + gid_m
+                    r1_m = r_base_m + gid_m + cutlass.Int32(8)
+                    v0_m = r0_m < n_dim
+                    v1_m = r1_m < n_dim
+                    rb0_m = r0_m * (r0_m + one_i) // cutlass.Int32(2) + p0
+                    rb1_m = r1_m * (r1_m + one_i) // cutlass.Int32(2) + p0
+                    kb_m = cutlass.Int32(0)
+                    while kb_m < bw:
+                        vk0_m = (kb_m + tid_m) < bw
+                        vk1_m = (kb_m + tid_m + cutlass.Int32(4)) < bw
+                        av0 = -s_s[rb0_m + kb_m + tid_m] if (v0_m and vk0_m) else zero
+                        av1 = -s_s[rb1_m + kb_m + tid_m] if (v1_m and vk0_m) else zero
+                        av2 = (
+                            -s_s[rb0_m + kb_m + tid_m + cutlass.Int32(4)]
+                            if (v0_m and vk1_m)
+                            else zero
+                        )
+                        av3 = (
+                            -s_s[rb1_m + kb_m + tid_m + cutlass.Int32(4)]
+                            if (v1_m and vk1_m)
+                            else zero
+                        )
+                        ah0, al0 = FusedMathComponent.tf32_split_f32(av0)
+                        ah1, al1 = FusedMathComponent.tf32_split_f32(av1)
+                        ah2, al2 = FusedMathComponent.tf32_split_f32(av2)
+                        ah3, al3 = FusedMathComponent.tf32_split_f32(av3)
+                        yb0_m = (p0 + kb_m + tid_m) * cutlass.Int32(32)
+                        yb1_m = (p0 + kb_m + tid_m + cutlass.Int32(4)) * cutlass.Int32(32)
+                        nt_m = cutlass.Int32(0)
+                        while nt_m < cutlass.Int32(4):
+                            nc_m = nt_m * cutlass.Int32(8)
+                            bh0, bl0 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb0_m + nc_m + gid_m] if vk0_m else zero
+                            )
+                            bh1, bl1 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb1_m + nc_m + gid_m] if vk1_m else zero
+                            )
+                            sy0_m = r0_m * cutlass.Int32(32) + nc_m + tid_m * cutlass.Int32(2)
+                            sy1_m = r1_m * cutlass.Int32(32) + nc_m + tid_m * cutlass.Int32(2)
+                            d0_m = s_y[sy0_m] if v0_m else zero
+                            d1_m = s_y[sy0_m + one_i] if v0_m else zero
+                            d2_m = s_y[sy1_m] if v1_m else zero
+                            d3_m = s_y[sy1_m + one_i] if v1_m else zero
+                            d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bh0, bh1, d0_m, d1_m, d2_m, d3_m
+                            )
+                            d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                al0, al1, al2, al3, bh0, bh1, d0_m, d1_m, d2_m, d3_m
+                            )
+                            d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bl0, bl1, d0_m, d1_m, d2_m, d3_m
+                            )
+                            if v0_m:
+                                s_y[sy0_m] = d0_m
+                                s_y[sy0_m + one_i] = d1_m
+                            if v1_m:
+                                s_y[sy1_m] = d2_m
+                                s_y[sy1_m + one_i] = d3_m
+                            nt_m = nt_m + one_i
+                        kb_m = kb_m + cutlass.Int32(8)
+                    r_base_m = r_base_m + cutlass.Int32(128)
+                cute.arch.sync_threads()
+                p0 = p0 + blk_sz
 
             kd = wg
             while kd < n_dim:
@@ -5674,217 +4091,96 @@ class SmemLdltMultiRhsWideF32Kernel(CuteKernel[FusedPipelineSpec]):
                 kd = kd + cutlass.Int32(8)
             cute.arch.sync_threads()
 
-            kb = n_dim - cutlass.Int32(1)
-            while kb > cutlass.Int32(0):
-                xk = s_y[kb * cutlass.Int32(32) + tc]
-                kb_base = kb * (kb + cutlass.Int32(1)) // cutlass.Int32(2)
-                rb = wg
-                while rb < kb:
-                    sy_idx = rb * cutlass.Int32(32) + tc
-                    s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
-                    rb = rb + cutlass.Int32(8)
+            # Blocked b=16 backward solve (7.8x fewer barriers, 0 extra SMEM!)
+            n_blk = (n_dim + blk_sz - one_i) // blk_sz
+            bi = n_blk - one_i
+            while bi >= cutlass.Int32(0):
+                p0_b = bi * blk_sz
+                bw_b = n_dim - p0_b
+                if bw_b > blk_sz:
+                    bw_b = blk_sz
+                if wg == cutlass.Int32(0):
+                    kb = bw_b - one_i
+                    while kb > cutlass.Int32(0):
+                        gkb = p0_b + kb
+                        xk = s_y[gkb * cutlass.Int32(32) + tc]
+                        kb_base = gkb * (gkb + one_i) // cutlass.Int32(2) + p0_b
+                        rb = cutlass.Int32(0)
+                        while rb < kb:
+                            sy_idx = (p0_b + rb) * cutlass.Int32(32) + tc
+                            s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
+                            rb = rb + one_i
+                        kb = kb - one_i
                 cute.arch.sync_threads()
-                kb = kb - cutlass.Int32(1)
+                gid_b = tc >> cutlass.Int32(2)
+                tid_b = tc & cutlass.Int32(3)
+                r_base_b = wg * cutlass.Int32(16)
+                while r_base_b < p0_b:
+                    r0_b = r_base_b + gid_b
+                    r1_b = r_base_b + gid_b + cutlass.Int32(8)
+                    v0_b = r0_b < p0_b
+                    v1_b = r1_b < p0_b
+                    kb_m = cutlass.Int32(0)
+                    while kb_m < bw_b:
+                        gk0_b = p0_b + kb_m + tid_b
+                        gk1_b = p0_b + kb_m + tid_b + cutlass.Int32(4)
+                        vk0_b = (kb_m + tid_b) < bw_b
+                        vk1_b = (kb_m + tid_b + cutlass.Int32(4)) < bw_b
+                        tb0_b = gk0_b * (gk0_b + one_i) // cutlass.Int32(2)
+                        tb1_b = gk1_b * (gk1_b + one_i) // cutlass.Int32(2)
+                        av0 = -s_s[tb0_b + r0_b] if (v0_b and vk0_b) else zero
+                        av1 = -s_s[tb0_b + r1_b] if (v1_b and vk0_b) else zero
+                        av2 = -s_s[tb1_b + r0_b] if (v0_b and vk1_b) else zero
+                        av3 = -s_s[tb1_b + r1_b] if (v1_b and vk1_b) else zero
+                        ah0, al0 = FusedMathComponent.tf32_split_f32(av0)
+                        ah1, al1 = FusedMathComponent.tf32_split_f32(av1)
+                        ah2, al2 = FusedMathComponent.tf32_split_f32(av2)
+                        ah3, al3 = FusedMathComponent.tf32_split_f32(av3)
+                        yb0_b = gk0_b * cutlass.Int32(32)
+                        yb1_b = gk1_b * cutlass.Int32(32)
+                        nt_b = cutlass.Int32(0)
+                        while nt_b < cutlass.Int32(4):
+                            nc_b = nt_b * cutlass.Int32(8)
+                            bh0, bl0 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb0_b + nc_b + gid_b] if vk0_b else zero
+                            )
+                            bh1, bl1 = FusedMathComponent.tf32_split_f32(
+                                s_y[yb1_b + nc_b + gid_b] if vk1_b else zero
+                            )
+                            sy0_b = r0_b * cutlass.Int32(32) + nc_b + tid_b * cutlass.Int32(2)
+                            sy1_b = r1_b * cutlass.Int32(32) + nc_b + tid_b * cutlass.Int32(2)
+                            d0_b = s_y[sy0_b] if v0_b else zero
+                            d1_b = s_y[sy0_b + one_i] if v0_b else zero
+                            d2_b = s_y[sy1_b] if v1_b else zero
+                            d3_b = s_y[sy1_b + one_i] if v1_b else zero
+                            d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bh0, bh1, d0_b, d1_b, d2_b, d3_b
+                            )
+                            d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                al0, al1, al2, al3, bh0, bh1, d0_b, d1_b, d2_b, d3_b
+                            )
+                            d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                ah0, ah1, ah2, ah3, bl0, bl1, d0_b, d1_b, d2_b, d3_b
+                            )
+                            if v0_b:
+                                s_y[sy0_b] = d0_b
+                                s_y[sy0_b + one_i] = d1_b
+                            if v1_b:
+                                s_y[sy1_b] = d2_b
+                                s_y[sy1_b + one_i] = d3_b
+                            nt_b = nt_b + one_i
+                        kb_m = kb_m + cutlass.Int32(8)
+                    r_base_b = r_base_b + cutlass.Int32(128)
+                cute.arch.sync_threads()
+                bi = bi - one_i
 
             if c_valid:
                 rs = wg
                 while rs < n_dim:
-                    sol_out.store(s_y[rs * cutlass.Int32(32) + tc], base_r + rs * k_rhs + c_glb)
+                    sol_out.store(s_y[rs * cutlass.Int32(32) + tc], base_sol + rs * k_rhs + c_glb)
                     rs = rs + cutlass.Int32(8)
             cute.arch.sync_threads()
             c0 = c0 + cutlass.Int32(32)
-
-
-@aot_kernel("flat_bucket_scatter_f32")
-class FlatBucketScatterF32Kernel(CuteKernel[FusedPipelineSpec]):
-    """Direct flat-slot FP32 bucket scatter (2x less HBM traffic & VRAM than FP64)."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_mat = SymDim("B_M_NX_NX", divisibility=1, min_value=1)
-        n_vec = SymDim("B_M_NX", divisibility=1, min_value=1)
-        n_idx = SymDim("CNT", divisibility=1, min_value=1)
-        return AotSpec(
-            name="flat_bucket_scatter_f32",
-            tensors=(
-                SymbolicTensorSpec("d_out_b", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("r_out_b", "float32", (n_vec,), access="read"),
-                SymbolicTensorSpec("l_src_b", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("d_in_b", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("r_in_b", "float32", (n_vec,), access="read"),
-                SymbolicTensorSpec("u_dst_b", "float32", (n_mat,), access="read"),
-                SymbolicTensorSpec("node_t", "int32", (n_idx,), access="read"),
-                SymbolicTensorSpec("d_out_all", "float32", (n_mat,), access="write"),
-                SymbolicTensorSpec("r_out_all", "float32", (n_vec,), access="write"),
-                SymbolicTensorSpec("l_all", "float32", (n_mat,), access="write"),
-                SymbolicTensorSpec("d_in_all", "float32", (n_mat,), access="write"),
-                SymbolicTensorSpec("r_in_all", "float32", (n_vec,), access="write"),
-                SymbolicTensorSpec("u_all", "float32", (n_mat,), access="write"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(256, 1, 1))
-
-    @cute.kernel
-    def kernel(
-        self,
-        d_out_b: GMemRead[F32],
-        r_out_b: GMemRead[F32],
-        l_src_b: GMemRead[F32],
-        d_in_b: GMemRead[F32],
-        r_in_b: GMemRead[F32],
-        u_dst_b: GMemRead[F32],
-        node_t: GMemRead[I32],
-        d_out_all: GMemWrite[F32],
-        r_out_all: GMemWrite[F32],
-        l_all: GMemWrite[F32],
-        d_in_all: GMemWrite[F32],
-        r_in_all: GMemWrite[F32],
-        u_all: GMemWrite[F32],
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-    ) -> None:
-        self._k_scatter_f32(
-            d_out_b,
-            r_out_b,
-            l_src_b,
-            d_in_b,
-            r_in_b,
-            u_dst_b,
-            node_t,
-            d_out_all,
-            r_out_all,
-            l_all,
-            d_in_all,
-            r_in_all,
-            u_all,
-            cnt,
-            m_blocks,
-            offset,
-            has_init,
-            nx,
-        )
-
-    @cute.jit
-    def launch(
-        self,
-        d_out_b: CuteTensorLike,
-        r_out_b: CuteTensorLike,
-        l_src_b: CuteTensorLike,
-        d_in_b: CuteTensorLike,
-        r_in_b: CuteTensorLike,
-        u_dst_b: CuteTensorLike,
-        node_t: CuteTensorLike,
-        d_out_all: CuteTensorLike,
-        r_out_all: CuteTensorLike,
-        l_all: CuteTensorLike,
-        d_in_all: CuteTensorLike,
-        r_in_all: CuteTensorLike,
-        u_all: CuteTensorLike,
-        batch: IndexLike,
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_dob: GMemRead[F32] = GMemRead(d_out_b, alignment_bytes=16)
-        g_rob: GMemRead[F32] = GMemRead(r_out_b, alignment_bytes=16)
-        g_lsb: GMemRead[F32] = GMemRead(l_src_b, alignment_bytes=16)
-        g_dib: GMemRead[F32] = GMemRead(d_in_b, alignment_bytes=16)
-        g_rib: GMemRead[F32] = GMemRead(r_in_b, alignment_bytes=16)
-        g_udb: GMemRead[F32] = GMemRead(u_dst_b, alignment_bytes=16)
-        g_nt: GMemRead[I32] = GMemRead(node_t, alignment_bytes=4)
-        g_doa: GMemWrite[F32] = GMemWrite(d_out_all, alignment_bytes=16)
-        g_roa: GMemWrite[F32] = GMemWrite(r_out_all, alignment_bytes=16)
-        g_la: GMemWrite[F32] = GMemWrite(l_all, alignment_bytes=16)
-        g_dia: GMemWrite[F32] = GMemWrite(d_in_all, alignment_bytes=16)
-        g_ria: GMemWrite[F32] = GMemWrite(r_in_all, alignment_bytes=16)
-        g_ua: GMemWrite[F32] = GMemWrite(u_all, alignment_bytes=16)
-        self._k_scatter_f32(
-            g_dob,
-            g_rob,
-            g_lsb,
-            g_dib,
-            g_rib,
-            g_udb,
-            g_nt,
-            g_doa,
-            g_roa,
-            g_la,
-            g_dia,
-            g_ria,
-            g_ua,
-            cnt,
-            m_blocks,
-            offset,
-            has_init,
-            nx,
-        ).launch(grid=(cnt, batch, 1), block=(256, 1, 1), stream=stream)
-
-    @cute.kernel
-    def _k_scatter_f32(
-        self,
-        d_out_b: GMemRead[F32],
-        r_out_b: GMemRead[F32],
-        l_src_b: GMemRead[F32],
-        d_in_b: GMemRead[F32],
-        r_in_b: GMemRead[F32],
-        u_dst_b: GMemRead[F32],
-        node_t: GMemRead[I32],
-        d_out_all: GMemWrite[F32],
-        r_out_all: GMemWrite[F32],
-        l_all: GMemWrite[F32],
-        d_in_all: GMemWrite[F32],
-        r_in_all: GMemWrite[F32],
-        u_all: GMemWrite[F32],
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        pos, b_idx, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-        t_val = cutlass.Int32(node_t.load(pos))
-        nn = nx * nx
-        src_m = (b_idx * cnt + pos) * nn
-        src_v = (b_idx * cnt + pos) * nx
-        out_i = t_val + offset
-        dst_om = (b_idx * m_blocks + out_i) * nn
-        dst_ov = (b_idx * m_blocks + out_i) * nx
-        i = cutlass.Int32(tidx)
-        while i < nn:
-            d_out_all.store(cutlass.Float32(d_out_b.load(src_m + i)), dst_om + i)
-            i = i + bdim
-        iv = cutlass.Int32(tidx)
-        while iv < nx:
-            r_out_all.store(-cutlass.Float32(r_out_b.load(src_v + iv)), dst_ov + iv)
-            iv = iv + bdim
-        has_in = (t_val > cutlass.Int32(0)) or (has_init != cutlass.Int32(0))
-        if has_in:
-            in_i = out_i - cutlass.Int32(1)
-            dst_im = (b_idx * m_blocks + in_i) * nn
-            dst_iv = (b_idx * m_blocks + in_i) * nx
-            j = cutlass.Int32(tidx)
-            while j < nn:
-                l_all.store(cutlass.Float32(l_src_b.load(src_m + j)), dst_om + j)
-                d_in_all.store(cutlass.Float32(d_in_b.load(src_m + j)), dst_im + j)
-                u_all.store(cutlass.Float32(u_dst_b.load(src_m + j)), dst_im + j)
-                j = j + bdim
-            jv = cutlass.Int32(tidx)
-            while jv < nx:
-                r_in_all.store(-cutlass.Float32(r_in_b.load(src_v + jv)), dst_iv + jv)
-                jv = jv + bdim
 
 
 @aot_kernel("flat_bucket_gather_f32")
@@ -5985,719 +4281,6 @@ class FlatBucketGatherF32Kernel(CuteKernel[FusedPipelineSpec]):
                 dst_v + i,
             )
             i = i + bdim
-
-
-@aot_kernel("flat_bucket_scatter_f64")
-class FlatBucketScatterKernel(CuteKernel[FusedPipelineSpec]):
-    """Direct flat-slot FP64 bucket scatter (replaces ``index_add_``/``index_copy_``/``select``).
-
-    Works for arbitrary ``nx`` (no ``n <= 64`` cap) using disjoint ``(d_out_all, d_in_all,
-    r_out_all, r_in_all, l_all, u_all)`` slots so zero atomics or race conditions are needed.
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_mat = SymDim("B_M_NX_NX", divisibility=1, min_value=1)
-        n_vec = SymDim("B_M_NX", divisibility=1, min_value=1)
-        n_idx = SymDim("CNT", divisibility=1, min_value=1)
-        return AotSpec(
-            name="flat_bucket_scatter_f64",
-            tensors=(
-                SymbolicTensorSpec("d_out_b", "float64", (n_mat,), access="read"),
-                SymbolicTensorSpec("r_out_b", "float64", (n_vec,), access="read"),
-                SymbolicTensorSpec("l_src_b", "float64", (n_mat,), access="read"),
-                SymbolicTensorSpec("d_in_b", "float64", (n_mat,), access="read"),
-                SymbolicTensorSpec("r_in_b", "float64", (n_vec,), access="read"),
-                SymbolicTensorSpec("u_dst_b", "float64", (n_mat,), access="read"),
-                SymbolicTensorSpec("node_t", "int32", (n_idx,), access="read"),
-                SymbolicTensorSpec("d_out_all", "float64", (n_mat,), access="write"),
-                SymbolicTensorSpec("r_out_all", "float64", (n_vec,), access="write"),
-                SymbolicTensorSpec("l_all", "float64", (n_mat,), access="write"),
-                SymbolicTensorSpec("d_in_all", "float64", (n_mat,), access="write"),
-                SymbolicTensorSpec("r_in_all", "float64", (n_vec,), access="write"),
-                SymbolicTensorSpec("u_all", "float64", (n_mat,), access="write"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(256, 1, 1))
-
-    @cute.kernel
-    def kernel(
-        self,
-        d_out_b: GMemRead[F64],
-        r_out_b: GMemRead[F64],
-        l_src_b: GMemRead[F64],
-        d_in_b: GMemRead[F64],
-        r_in_b: GMemRead[F64],
-        u_dst_b: GMemRead[F64],
-        node_t: GMemRead[I32],
-        d_out_all: GMemWrite[F64],
-        r_out_all: GMemWrite[F64],
-        l_all: GMemWrite[F64],
-        d_in_all: GMemWrite[F64],
-        r_in_all: GMemWrite[F64],
-        u_all: GMemWrite[F64],
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-    ) -> None:
-        self._k_scatter(
-            d_out_b,
-            r_out_b,
-            l_src_b,
-            d_in_b,
-            r_in_b,
-            u_dst_b,
-            node_t,
-            d_out_all,
-            r_out_all,
-            l_all,
-            d_in_all,
-            r_in_all,
-            u_all,
-            cnt,
-            m_blocks,
-            offset,
-            has_init,
-            nx,
-        )
-
-    @cute.jit
-    def launch(
-        self,
-        d_out_b: CuteTensorLike,
-        r_out_b: CuteTensorLike,
-        l_src_b: CuteTensorLike,
-        d_in_b: CuteTensorLike,
-        r_in_b: CuteTensorLike,
-        u_dst_b: CuteTensorLike,
-        node_t: CuteTensorLike,
-        d_out_all: CuteTensorLike,
-        r_out_all: CuteTensorLike,
-        l_all: CuteTensorLike,
-        d_in_all: CuteTensorLike,
-        r_in_all: CuteTensorLike,
-        u_all: CuteTensorLike,
-        batch: IndexLike,
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_dob: GMemRead[F64] = GMemRead(d_out_b, alignment_bytes=8)
-        g_rob: GMemRead[F64] = GMemRead(r_out_b, alignment_bytes=8)
-        g_lsb: GMemRead[F64] = GMemRead(l_src_b, alignment_bytes=8)
-        g_dib: GMemRead[F64] = GMemRead(d_in_b, alignment_bytes=8)
-        g_rib: GMemRead[F64] = GMemRead(r_in_b, alignment_bytes=8)
-        g_udb: GMemRead[F64] = GMemRead(u_dst_b, alignment_bytes=8)
-        g_nt: GMemRead[I32] = GMemRead(node_t, alignment_bytes=4)
-        g_doa: GMemWrite[F64] = GMemWrite(d_out_all, alignment_bytes=8)
-        g_roa: GMemWrite[F64] = GMemWrite(r_out_all, alignment_bytes=8)
-        g_la: GMemWrite[F64] = GMemWrite(l_all, alignment_bytes=8)
-        g_dia: GMemWrite[F64] = GMemWrite(d_in_all, alignment_bytes=8)
-        g_ria: GMemWrite[F64] = GMemWrite(r_in_all, alignment_bytes=8)
-        g_ua: GMemWrite[F64] = GMemWrite(u_all, alignment_bytes=8)
-        self._k_scatter(
-            g_dob,
-            g_rob,
-            g_lsb,
-            g_dib,
-            g_rib,
-            g_udb,
-            g_nt,
-            g_doa,
-            g_roa,
-            g_la,
-            g_dia,
-            g_ria,
-            g_ua,
-            cnt,
-            m_blocks,
-            offset,
-            has_init,
-            nx,
-        ).launch(grid=(cnt, batch, 1), block=(256, 1, 1), stream=stream)
-
-    @cute.kernel
-    def _k_scatter(
-        self,
-        d_out_b: GMemRead[F64],
-        r_out_b: GMemRead[F64],
-        l_src_b: GMemRead[F64],
-        d_in_b: GMemRead[F64],
-        r_in_b: GMemRead[F64],
-        u_dst_b: GMemRead[F64],
-        node_t: GMemRead[I32],
-        d_out_all: GMemWrite[F64],
-        r_out_all: GMemWrite[F64],
-        l_all: GMemWrite[F64],
-        d_in_all: GMemWrite[F64],
-        r_in_all: GMemWrite[F64],
-        u_all: GMemWrite[F64],
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        pos, b_idx, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-        t_val = cutlass.Int32(node_t.load(pos))
-        nn = nx * nx
-        src_m = (b_idx * cnt + pos) * nn
-        src_v = (b_idx * cnt + pos) * nx
-        out_i = t_val + offset
-        dst_om = (b_idx * m_blocks + out_i) * nn
-        dst_ov = (b_idx * m_blocks + out_i) * nx
-        i = cutlass.Int32(tidx)
-        while i < nn:
-            d_out_all.store(cutlass.Float64(d_out_b.load(src_m + i)), dst_om + i)
-            i = i + bdim
-        iv = cutlass.Int32(tidx)
-        while iv < nx:
-            r_out_all.store(-cutlass.Float64(r_out_b.load(src_v + iv)), dst_ov + iv)
-            iv = iv + bdim
-        has_in = (t_val > cutlass.Int32(0)) or (has_init != cutlass.Int32(0))
-        if has_in:
-            in_i = out_i - cutlass.Int32(1)
-            dst_im = (b_idx * m_blocks + in_i) * nn
-            dst_iv = (b_idx * m_blocks + in_i) * nx
-            j = cutlass.Int32(tidx)
-            while j < nn:
-                l_all.store(cutlass.Float64(l_src_b.load(src_m + j)), dst_om + j)
-                d_in_all.store(cutlass.Float64(d_in_b.load(src_m + j)), dst_im + j)
-                u_all.store(cutlass.Float64(u_dst_b.load(src_m + j)), dst_im + j)
-                j = j + bdim
-            jv = cutlass.Int32(tidx)
-            while jv < nx:
-                r_in_all.store(-cutlass.Float64(r_in_b.load(src_v + jv)), dst_iv + jv)
-                jv = jv + bdim
-
-
-@aot_kernel("flat_bucket_gather_f64")
-class FlatBucketGatherKernel(CuteKernel[FusedPipelineSpec]):
-    """Direct flat-slot FP64 bucket gather replacing ``index_select`` in step recovery."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        n_vec = SymDim("B_M_NX", divisibility=1, min_value=1)
-        n_idx = SymDim("CNT", divisibility=1, min_value=1)
-        return AotSpec(
-            name="flat_bucket_gather_f64",
-            tensors=(
-                SymbolicTensorSpec("lam_all", "float64", (n_vec,), access="read"),
-                SymbolicTensorSpec("node_t", "int32", (n_idx,), access="read"),
-                SymbolicTensorSpec("lam_in_b", "float64", (n_vec,), access="write"),
-                SymbolicTensorSpec("lam_out_b", "float64", (n_vec,), access="write"),
-            ),
-        )
-
-    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
-        return LaunchConfig(grid=(1, 1, 1), block=(128, 1, 1))
-
-    @cute.kernel
-    def kernel(
-        self,
-        lam_all: GMemRead[F64],
-        node_t: GMemRead[I32],
-        lam_in_b: GMemWrite[F64],
-        lam_out_b: GMemWrite[F64],
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-    ) -> None:
-        self._k_gather(lam_all, node_t, lam_in_b, lam_out_b, cnt, m_blocks, offset, has_init, nx)
-
-    @cute.jit
-    def launch(
-        self,
-        lam_all: CuteTensorLike,
-        node_t: CuteTensorLike,
-        lam_in_b: CuteTensorLike,
-        lam_out_b: CuteTensorLike,
-        batch: IndexLike,
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        g_la: GMemRead[F64] = GMemRead(lam_all, alignment_bytes=8)
-        g_nt: GMemRead[I32] = GMemRead(node_t, alignment_bytes=4)
-        g_li: GMemWrite[F64] = GMemWrite(lam_in_b, alignment_bytes=8)
-        g_lo: GMemWrite[F64] = GMemWrite(lam_out_b, alignment_bytes=8)
-        self._k_gather(g_la, g_nt, g_li, g_lo, cnt, m_blocks, offset, has_init, nx).launch(
-            grid=(cnt, batch, 1), block=(128, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def _k_gather(
-        self,
-        lam_all: GMemRead[F64],
-        node_t: GMemRead[I32],
-        lam_in_b: GMemWrite[F64],
-        lam_out_b: GMemWrite[F64],
-        cnt: IndexLike,
-        m_blocks: IndexLike,
-        offset: IndexLike,
-        has_init: IndexLike,
-        nx: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        pos, b_idx, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-        t_val = cutlass.Int32(node_t.load(pos))
-        out_i = t_val + offset
-        src_ov = (b_idx * m_blocks + out_i) * nx
-        dst_v = (b_idx * cnt + pos) * nx
-        has_in = (t_val > cutlass.Int32(0)) or (has_init != cutlass.Int32(0))
-        zero = cutlass.Float64(0.0)
-        i = cutlass.Int32(tidx)
-        while i < nx:
-            lam_out_b.store(cutlass.Float64(lam_all.load(src_ov + i)), dst_v + i)
-            lam_in_b.store(
-                cutlass.Float64(
-                    lam_all.load((b_idx * m_blocks + out_i - cutlass.Int32(1)) * nx + i)
-                )
-                if has_in
-                else zero,
-                dst_v + i,
-            )
-            i = i + bdim
-
-
-@aot_kernel("fused_bcr_schur_f32")
-class FusedBcrSchurKernel(CuteKernel[FusedPipelineSpec]):
-    """Universal fused FP32 per-level BCR factorization + solve + Schur update (``n <= 48``).
-
-    Keeps ``D_o``, ``L_o``, ``U_o``, and ``r_o`` entirely in SMEM (~27.6 KB static) with
-    ``block=128`` so all ``2*n + 1`` triangular solve columns execute in parallel in SMEM
-    with zero global-memory roundtrips. Writes non-overlapping per-odd-block Schur updates
-    (zero atomics, zero race conditions).
-    """
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        vec_dim = SymDim("B_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="fused_bcr_schur_f32",
-            tensors=(
-                SymbolicTensorSpec("d_odd", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("l_odd", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("u_odd", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("r_odd", "float32", (vec_dim,), access="read"),
-                SymbolicTensorSpec("u_even_prev", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("l_even_next", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("inv_l", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("inv_u", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("sol_o", "float32", (vec_dim,), access="write"),
-                SymbolicTensorSpec("d_prev_out", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("u_fill_out", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("r_prev_out", "float32", (vec_dim,), access="write"),
-                SymbolicTensorSpec("d_next_out", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("l_fill_out", "float32", (mat_dim,), access="write"),
-                SymbolicTensorSpec("r_next_out", "float32", (vec_dim,), access="write"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        if n > 48:
-            raise ValueError(f"FusedBcrSchurKernel requires n <= 48 (SMEM limit), got {n}")
-        return LaunchConfig(
-            grid=(n, 1, 1), block=(128, 1, 1), smem_bytes=(3 * 48 * 48 + 3 * 48) * 4
-        )
-
-    @cute.jit
-    def launch(
-        self,
-        d_odd: CuteTensorLike,
-        l_odd: CuteTensorLike,
-        u_odd: CuteTensorLike,
-        r_odd: CuteTensorLike,
-        u_even_prev: CuteTensorLike,
-        l_even_next: CuteTensorLike,
-        inv_l: CuteTensorLike,
-        inv_u: CuteTensorLike,
-        sol_o: CuteTensorLike,
-        d_prev_out: CuteTensorLike,
-        u_fill_out: CuteTensorLike,
-        r_prev_out: CuteTensorLike,
-        d_next_out: CuteTensorLike,
-        l_fill_out: CuteTensorLike,
-        r_next_out: CuteTensorLike,
-        batch_size: IndexLike,
-        n_odd: IndexLike,
-        n_left: IndexLike,
-        n: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        """Launch fused FP32 BCR factorization, SMEM solve, and Schur update."""
-        self.kernel(
-            GMemRead[F32](d_odd, alignment_bytes=16),
-            GMemRead[F32](l_odd, alignment_bytes=16),
-            GMemRead[F32](u_odd, alignment_bytes=16),
-            GMemRead[F32](r_odd, alignment_bytes=16),
-            GMemRead[F32](u_even_prev, alignment_bytes=16),
-            GMemRead[F32](l_even_next, alignment_bytes=16),
-            GMemWrite[F32](inv_l, alignment_bytes=16),
-            GMemWrite[F32](inv_u, alignment_bytes=16),
-            GMemWrite[F32](sol_o, alignment_bytes=16),
-            GMemWrite[F32](d_prev_out, alignment_bytes=16),
-            GMemWrite[F32](u_fill_out, alignment_bytes=16),
-            GMemWrite[F32](r_prev_out, alignment_bytes=16),
-            GMemWrite[F32](d_next_out, alignment_bytes=16),
-            GMemWrite[F32](l_fill_out, alignment_bytes=16),
-            GMemWrite[F32](r_next_out, alignment_bytes=16),
-            n_odd,
-            n_left,
-            n,
-        ).launch(
-            grid=(batch_size * n_odd, 1, 1),
-            block=(128, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        d_odd: GMemRead[F32],
-        l_odd: GMemRead[F32],
-        u_odd: GMemRead[F32],
-        r_odd: GMemRead[F32],
-        u_even_prev: GMemRead[F32],
-        l_even_next: GMemRead[F32],
-        inv_l: GMemWrite[F32],
-        inv_u: GMemWrite[F32],
-        sol_o: GMemWrite[F32],
-        d_prev_out: GMemWrite[F32],
-        u_fill_out: GMemWrite[F32],
-        r_prev_out: GMemWrite[F32],
-        d_next_out: GMemWrite[F32],
-        l_fill_out: GMemWrite[F32],
-        r_next_out: GMemWrite[F32],
-        n_odd: IndexLike,
-        n_left: IndexLike,
-        n: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        # Static SMEM: (3*48*48 + 3*48)*4B = 28,224 B (~27.6 KB << 48 KB limit)
-        smem = cutlass.utils.SmemAllocator()
-        s_mat = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
-        s_l = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
-        s_u = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2304,)), 16)
-        s_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
-        s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
-        s_r = smem.allocate_tensor(cutlass.Float32, cute.make_layout((48,)), 16)
-
-        mat_base = bidx * n * n
-        vec_base = bidx * n
-        o_idx = bidx - (bidx // n_odd) * n_odd
-        has_next = o_idx < n_left
-        half = cutlass.Float32(0.5)
-        zero = cutlass.Float32(0.0)
-
-        # 1. Coalesced load of D_o (symmetrized), L_o, U_o, r_o into SMEM
-        total_mat = n * n
-        idx = cutlass.Int32(tidx)
-        while idx < total_mat:
-            r = idx // n
-            c = idx - r * n
-            v_rc = cutlass.Float32(d_odd.load(mat_base + r * n + c))
-            v_cr = cutlass.Float32(d_odd.load(mat_base + c * n + r))
-            s_mat[idx] = half * (v_rc + v_cr)
-            s_l[idx] = cutlass.Float32(l_odd.load(mat_base + idx))
-            s_u[idx] = cutlass.Float32(u_odd.load(mat_base + idx))
-            idx = idx + bdim
-        idx_r = cutlass.Int32(tidx)
-        while idx_r < n:
-            s_r[idx_r] = cutlass.Float32(r_odd.load(vec_base + idx_r))
-            idx_r = idx_r + bdim
-        cute.arch.sync_threads()
-
-        # 2. Cooperative SMEM D_o = L diag(d) L^T factorization
-        k = cutlass.Int32(0)
-        while k < n:
-            dk = s_mat[k * n + k]
-            if tidx == 0:
-                s_d[k] = dk
-            rem = n - (k + cutlass.Int32(1))
-            if rem > 0:
-                r_off = cutlass.Int32(tidx)
-                while r_off < rem:
-                    rr = k + cutlass.Int32(1) + r_off
-                    raw_col = s_mat[rr * n + k]
-                    s_col[rr] = raw_col
-                    s_mat[rr * n + k] = raw_col / dk
-                    r_off = r_off + bdim
-                cute.arch.sync_threads()
-
-                trail_elems = rem * rem
-                t_idx = cutlass.Int32(tidx)
-                while t_idx < trail_elems:
-                    r_o = t_idx // rem
-                    c_o = t_idx - r_o * rem
-                    if c_o <= r_o:
-                        rr = k + cutlass.Int32(1) + r_o
-                        cc = k + cutlass.Int32(1) + c_o
-                        s_mat[rr * n + cc] = s_mat[rr * n + cc] - s_mat[rr * n + k] * s_col[cc]
-                    t_idx = t_idx + bdim
-                cute.arch.sync_threads()
-            k = k + cutlass.Int32(1)
-        cute.arch.sync_threads()
-
-        # 3. 1-wave parallel SMEM solve for ALL (2*n + 1) columns (s_l, s_u, s_r)
-        col = cutlass.Int32(tidx)
-        two_n = cutlass.Int32(2) * n
-        total_cols = two_n + cutlass.Int32(1)
-        while col < total_cols:
-            if col < n:
-                c_l = col
-                i = cutlass.Int32(1)
-                while i < n:
-                    acc = s_l[i * n + c_l]
-                    j = cutlass.Int32(0)
-                    while j < i:
-                        acc = acc - s_mat[i * n + j] * s_l[j * n + c_l]
-                        j = j + cutlass.Int32(1)
-                    s_l[i * n + c_l] = acc
-                    i = i + cutlass.Int32(1)
-                i_d = cutlass.Int32(0)
-                while i_d < n:
-                    s_l[i_d * n + c_l] = s_l[i_d * n + c_l] / s_d[i_d]
-                    i_d = i_d + cutlass.Int32(1)
-                i_b = n - cutlass.Int32(2)
-                while i_b >= 0:
-                    acc_b = s_l[i_b * n + c_l]
-                    j_b = i_b + cutlass.Int32(1)
-                    while j_b < n:
-                        acc_b = acc_b - s_mat[j_b * n + i_b] * s_l[j_b * n + c_l]
-                        j_b = j_b + cutlass.Int32(1)
-                    s_l[i_b * n + c_l] = acc_b
-                    i_b = i_b - cutlass.Int32(1)
-            elif col < two_n:
-                c_u = col - n
-                i = cutlass.Int32(1)
-                while i < n:
-                    acc = s_u[i * n + c_u]
-                    j = cutlass.Int32(0)
-                    while j < i:
-                        acc = acc - s_mat[i * n + j] * s_u[j * n + c_u]
-                        j = j + cutlass.Int32(1)
-                    s_u[i * n + c_u] = acc
-                    i = i + cutlass.Int32(1)
-                i_d = cutlass.Int32(0)
-                while i_d < n:
-                    s_u[i_d * n + c_u] = s_u[i_d * n + c_u] / s_d[i_d]
-                    i_d = i_d + cutlass.Int32(1)
-                i_b = n - cutlass.Int32(2)
-                while i_b >= 0:
-                    acc_b = s_u[i_b * n + c_u]
-                    j_b = i_b + cutlass.Int32(1)
-                    while j_b < n:
-                        acc_b = acc_b - s_mat[j_b * n + i_b] * s_u[j_b * n + c_u]
-                        j_b = j_b + cutlass.Int32(1)
-                    s_u[i_b * n + c_u] = acc_b
-                    i_b = i_b - cutlass.Int32(1)
-            else:
-                i = cutlass.Int32(1)
-                while i < n:
-                    acc = s_r[i]
-                    j = cutlass.Int32(0)
-                    while j < i:
-                        acc = acc - s_mat[i * n + j] * s_r[j]
-                        j = j + cutlass.Int32(1)
-                    s_r[i] = acc
-                    i = i + cutlass.Int32(1)
-                i_d = cutlass.Int32(0)
-                while i_d < n:
-                    s_r[i_d] = s_r[i_d] / s_d[i_d]
-                    i_d = i_d + cutlass.Int32(1)
-                i_b = n - cutlass.Int32(2)
-                while i_b >= 0:
-                    acc_b = s_r[i_b]
-                    j_b = i_b + cutlass.Int32(1)
-                    while j_b < n:
-                        acc_b = acc_b - s_mat[j_b * n + i_b] * s_r[j_b]
-                        j_b = j_b + cutlass.Int32(1)
-                    s_r[i_b] = acc_b
-                    i_b = i_b - cutlass.Int32(1)
-            col = col + bdim
-        cute.arch.sync_threads()
-
-        # 4. Write inv_l, inv_u, sol_o for back-substitution
-        idx_w = cutlass.Int32(tidx)
-        while idx_w < total_mat:
-            inv_l.store(s_l[idx_w], mat_base + idx_w)
-            inv_u.store(s_u[idx_w], mat_base + idx_w)
-            idx_w = idx_w + bdim
-        idx_rw = cutlass.Int32(tidx)
-        while idx_rw < n:
-            sol_o.store(s_r[idx_rw], vec_base + idx_rw)
-            idx_rw = idx_rw + bdim
-
-        # 5. Direct in-CTA Schur complement products from hot SMEM s_l, s_u, s_r
-        idx_s = cutlass.Int32(tidx)
-        while idx_s < total_mat:
-            r = idx_s // n
-            c = idx_s - r * n
-            acc_dp = zero
-            acc_uf = zero
-            acc_dn = zero
-            acc_lf = zero
-            kk = cutlass.Int32(0)
-            while kk < n:
-                up = cutlass.Float32(u_even_prev.load(mat_base + r * n + kk))
-                acc_dp = acc_dp + up * s_l[kk * n + c]
-                acc_uf = acc_uf - up * s_u[kk * n + c]
-                if has_next:
-                    ln = cutlass.Float32(l_even_next.load(mat_base + r * n + kk))
-                    acc_dn = acc_dn + ln * s_u[kk * n + c]
-                    acc_lf = acc_lf - ln * s_l[kk * n + c]
-                kk = kk + cutlass.Int32(1)
-            d_prev_out.store(acc_dp, mat_base + idx_s)
-            u_fill_out.store(acc_uf, mat_base + idx_s)
-            d_next_out.store(acc_dn, mat_base + idx_s)
-            l_fill_out.store(acc_lf, mat_base + idx_s)
-            idx_s = idx_s + bdim
-
-        idx_rv = cutlass.Int32(tidx)
-        while idx_rv < n:
-            acc_rp = zero
-            acc_rn = zero
-            kk = cutlass.Int32(0)
-            while kk < n:
-                rv = s_r[kk]
-                acc_rp = acc_rp + cutlass.Float32(u_even_prev.load(mat_base + idx_rv * n + kk)) * rv
-                if has_next:
-                    acc_rn = (
-                        acc_rn + cutlass.Float32(l_even_next.load(mat_base + idx_rv * n + kk)) * rv
-                    )
-                kk = kk + cutlass.Int32(1)
-            r_prev_out.store(acc_rp, vec_base + idx_rv)
-            r_next_out.store(acc_rn, vec_base + idx_rv)
-            idx_rv = idx_rv + bdim
-
-
-@aot_kernel("fused_bcr_backsub_f32")
-class FusedBcrBackSubKernel(CuteKernel[FusedPipelineSpec]):
-    """Universal fused FP32 BCR odd-block back-substitution kernel (1 launch/level)."""
-
-    @classmethod
-    def default_spec(cls) -> FusedPipelineSpec:
-        return FusedPipelineSpec()
-
-    def aot_signature(self) -> AotSpec:
-        mat_dim = SymDim("B_N_N", divisibility=1, min_value=1)
-        vec_dim = SymDim("B_N", divisibility=1, min_value=1)
-        return AotSpec(
-            name="fused_bcr_backsub_f32",
-            tensors=(
-                SymbolicTensorSpec("sol_o", "float32", (vec_dim,), access="read"),
-                SymbolicTensorSpec("inv_l", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("inv_u", "float32", (mat_dim,), access="read"),
-                SymbolicTensorSpec("x_even", "float32", (vec_dim,), access="read"),
-                SymbolicTensorSpec("x_odd_out", "float32", (vec_dim,), access="write"),
-            ),
-        )
-
-    def launch_config(self, n: int) -> LaunchConfig:
-        if n <= 0:
-            raise ValueError("n must be positive")
-        return LaunchConfig(grid=(n, 1, 1), block=(64, 1, 1), smem_bytes=0)
-
-    @cute.jit
-    def launch(
-        self,
-        sol_o: CuteTensorLike,
-        inv_l: CuteTensorLike,
-        inv_u: CuteTensorLike,
-        x_even: CuteTensorLike,
-        x_odd_out: CuteTensorLike,
-        batch_size: IndexLike,
-        n_odd: IndexLike,
-        n_even: IndexLike,
-        n: IndexLike,
-        stream: CuteStreamLike,
-    ) -> None:
-        """Compute ``x_odd = sol_o - inv_l @ x_even[o] - inv_u @ x_even[o+1]``."""
-        self.kernel(
-            GMemRead[F32](sol_o, alignment_bytes=16),
-            GMemRead[F32](inv_l, alignment_bytes=16),
-            GMemRead[F32](inv_u, alignment_bytes=16),
-            GMemRead[F32](x_even, alignment_bytes=16),
-            GMemWrite[F32](x_odd_out, alignment_bytes=16),
-            n_odd,
-            n_even,
-            n,
-        ).launch(
-            grid=(batch_size * n_odd, 1, 1),
-            block=(64, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        sol_o: GMemRead[F32],
-        inv_l: GMemRead[F32],
-        inv_u: GMemRead[F32],
-        x_even: GMemRead[F32],
-        x_odd_out: GMemWrite[F32],
-        n_odd: IndexLike,
-        n_even: IndexLike,
-        n: IndexLike,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-
-        b = bidx // n_odd
-        o = bidx - b * n_odd
-        has_next = (o + cutlass.Int32(1)) < n_even
-        mat_base = bidx * n * n
-        vec_base = bidx * n
-        xp_base = (b * n_even + o) * n
-        xn_base = (b * n_even + o + cutlass.Int32(1)) * n
-
-        row = cutlass.Int32(tidx)
-        while row < n:
-            acc = cutlass.Float32(sol_o.load(vec_base + row))
-            k = cutlass.Int32(0)
-            while k < n:
-                acc = acc - cutlass.Float32(inv_l.load(mat_base + row * n + k)) * cutlass.Float32(
-                    x_even.load(xp_base + k)
-                )
-                if has_next:
-                    acc = acc - cutlass.Float32(
-                        inv_u.load(mat_base + row * n + k)
-                    ) * cutlass.Float32(x_even.load(xn_base + k))
-                k = k + cutlass.Int32(1)
-            x_odd_out.store(acc, vec_base + row)
-            row = row + bdim
 
 
 @aot_kernel("flat_bcr_schur_f32")
@@ -7994,6 +5577,7 @@ class BucketedRecoveryKernel(CuteKernel[FusedPipelineSpec]):
 
 
 __all__ = [
+    "BatchedGemmF32Kernel",
     "BlockedLdltKernel",
     "BucketedCondenseSchurKernel",
     "BucketedRecoveryKernel",
@@ -8002,15 +5586,1175 @@ __all__ = [
     "FlatBcrRhsFwdKernel",
     "FlatBcrRhsMergeKernel",
     "FlatBcrSchurKernel",
-    "FusedBcrBackSubKernel",
-    "FusedBcrSchurKernel",
-    "MultiCtaPanelTrsmKernel",
-    "MultiCtaTrailingGemmKernel",
-    "NodeParallelFusedKernel",
-    "PanelDiagLuKernel",
-    "PanelLuTrsmKernel",
-    "PersistentBcrFactorSolveKernel",
+    "FlatBucketGatherF32Kernel",
+    "FusedSchurScatterF32Kernel",
+    "PersistentBcrF32Kernel",
+    "PersistentHeteroLdltF32Kernel",
+    "SmemLdltF32Kernel",
     "SymmetricLdltKernel",
-    "TailStateMachineFusedKernel",
-    "TriSolveKernel",
+    "TwistedBlockThomasF32Kernel",
 ]
+
+
+@aot_kernel("persistent_hetero_ldlt_f32")
+class PersistentHeteroLdltF32Kernel(CuteKernel[FusedPipelineSpec]):
+    """Persistent LPT ``atomicAdd``-refill SMEM ``LDL^T`` + Tensor Core ``TRSM`` (``n<=192``).
+
+    Runs a fixed persistent grid (e.g. ``128`` CTAs on SM89) where thread 0 dynamically steals
+    the next task index via ``cute.arch.atomic_add(work_counter, 1)``. Pair with
+    :func:`plan_lpt_hetero_tasks` (heaviest-first LPT ordering) so heavy multi-contact tasks
+    launch first and light/flight tasks refill idle SMs with zero tail-wave starvation, zero
+    padding FLOPs/VRAM, and ``SYNCS=0`` CUDA Graph replay (via a 1-thread reset kernel).
+    """
+
+    @classmethod
+    def default_spec(cls) -> FusedPipelineSpec:
+        return FusedPipelineSpec()
+
+    @staticmethod
+    def plan_lpt_hetero_tasks(
+        dims_n: list[int] | tuple[int, ...],
+        dims_k: list[int] | tuple[int, ...],
+    ) -> tuple[list[int], list[int], list[int], int, int]:
+        """Longest-Processing-Time (LPT) task ordering & ragged offsets for heterogeneous LDL^T.
+
+        Returns ``(lpt_order, h_offsets, rhs_offsets, total_h, total_rhs)`` where ``lpt_order``
+        sorts original task indices descending by estimated dense cost ``n^3/3 + 2*n^2*k``.
+        """
+        num_tasks = len(dims_n)
+        if num_tasks != len(dims_k):
+            raise ValueError("dims_n and dims_k must have identical lengths.")
+        h_offsets: list[int] = []
+        rhs_offsets: list[int] = []
+        cur_h = 0
+        cur_r = 0
+        for n_val, k_val in zip(dims_n, dims_k, strict=True):
+            if n_val <= 0 or n_val > 192:
+                raise ValueError(f"Task dimension n={n_val} outside supported bounds [1, 192].")
+            if k_val <= 0:
+                raise ValueError(f"Task RHS count k={k_val} must be positive.")
+            h_offsets.append(cur_h)
+            rhs_offsets.append(cur_r)
+            cur_h += n_val * n_val
+            cur_r += n_val * k_val
+        lpt_order = sorted(
+            range(num_tasks),
+            key=lambda i: dims_n[i] * dims_n[i] * dims_n[i] + 6 * dims_n[i] * dims_n[i] * dims_k[i],
+            reverse=True,
+        )
+        return lpt_order, h_offsets, rhs_offsets, cur_h, cur_r
+
+    def aot_signature(self) -> AotSpec:
+        n_h = SymDim("TOTAL_H", divisibility=1, min_value=1)
+        n_r = SymDim("TOTAL_RHS", divisibility=1, min_value=1)
+        n_t = SymDim("NUM_TASKS", divisibility=1, min_value=1)
+        n_c = SymDim("COUNTER", divisibility=1, min_value=1)
+        return AotSpec(
+            name="persistent_hetero_ldlt_f32",
+            tensors=(
+                SymbolicTensorSpec("h_flat", "float32", (n_h,), access="read"),
+                SymbolicTensorSpec("rhs_flat", "float32", (n_r,), access="read"),
+                SymbolicTensorSpec("sol_flat", "float32", (n_r,), access="write"),
+                SymbolicTensorSpec("task_n", "int32", (n_t,), access="read"),
+                SymbolicTensorSpec("task_k", "int32", (n_t,), access="read"),
+                SymbolicTensorSpec("task_h_off", "int32", (n_t,), access="read"),
+                SymbolicTensorSpec("task_rhs_off", "int32", (n_t,), access="read"),
+                SymbolicTensorSpec("work_counter", "int32", (n_c,), access="readwrite"),
+            ),
+        )
+
+    def launch_config(self, *_args: object, **_kwargs: object) -> LaunchConfig:
+        return LaunchConfig(grid=(128, 1, 1), block=(256, 1, 1))
+
+    @cute.kernel
+    def kernel(
+        self,
+        h_flat: GMemRead[F32],
+        rhs_flat: GMemRead[F32],
+        sol_flat: GMemWrite[F32],
+        task_n: GMemRead[I32],
+        task_k: GMemRead[I32],
+        task_h_off: GMemRead[I32],
+        task_rhs_off: GMemRead[I32],
+        work_counter: GMemReadWrite[I32],
+        num_tasks: IndexLike,
+    ) -> None:
+        self._k_reset_counter(work_counter)
+
+    @cute.kernel
+    def _k_reset_counter(self, work_counter: GMemReadWrite[I32]) -> None:
+        work_counter.store(cutlass.Int32(0), cutlass.Int32(0))
+
+    @cute.jit
+    def launch(
+        self,
+        h_flat: CuteTensorLike,
+        rhs_flat: CuteTensorLike,
+        sol_flat: CuteTensorLike,
+        task_n: CuteTensorLike,
+        task_k: CuteTensorLike,
+        task_h_off: CuteTensorLike,
+        task_rhs_off: CuteTensorLike,
+        work_counter: CuteTensorLike,
+        num_tasks: IndexLike,
+        num_ctas: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        self._k_reset_counter(GMemReadWrite(work_counter, alignment_bytes=4)).launch(
+            grid=(1, 1, 1), block=(1, 1, 1), stream=stream
+        )
+        self._k_persistent_hetero_ldlt(
+            GMemRead(h_flat, alignment_bytes=16),
+            GMemRead(rhs_flat, alignment_bytes=16),
+            GMemWrite(sol_flat, alignment_bytes=16),
+            GMemRead(task_n, alignment_bytes=4),
+            GMemRead(task_k, alignment_bytes=4),
+            GMemRead(task_h_off, alignment_bytes=4),
+            GMemRead(task_rhs_off, alignment_bytes=4),
+            work_counter,
+            num_tasks,
+        ).launch(grid=(num_ctas, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.kernel
+    def _k_persistent_hetero_ldlt(
+        self,
+        h_flat: GMemRead[F32],
+        rhs_flat: GMemRead[F32],
+        sol_flat: GMemWrite[F32],
+        task_n: GMemRead[I32],
+        task_k: GMemRead[I32],
+        task_h_off: GMemRead[I32],
+        task_rhs_off: GMemRead[I32],
+        work_counter_raw: CuteTensorLike,
+        num_tasks: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bdim, _, _ = cute.arch.block_dim()
+
+        smem = cutlass.utils.SmemAllocator()
+        s_s = smem.allocate_tensor(cutlass.Float32, cute.make_layout((18528,)), 16)
+        s_y = smem.allocate_tensor(cutlass.Float32, cute.make_layout((6144,)), 16)
+        s_inv_d = smem.allocate_tensor(cutlass.Float32, cute.make_layout((192,)), 16)
+        s_col = smem.allocate_tensor(cutlass.Float32, cute.make_layout((192,)), 16)
+        s_tid = smem.allocate_tensor(cutlass.Int32, cute.make_layout((4,)), 16)
+
+        one = cutlass.Float32(1.0)
+        zero = cutlass.Float32(0.0)
+        one_i = cutlass.Int32(1)
+        two_i = cutlass.Int32(2)
+        four_i = cutlass.Int32(4)
+        eight_i = cutlass.Int32(8)
+        sixteen_i = cutlass.Int32(16)
+        thirtytwo_i = cutlass.Int32(32)
+        wg = cutlass.Int32(tidx) >> cutlass.Int32(5)
+        tc = cutlass.Int32(tidx) & cutlass.Int32(31)
+        gid = tc >> two_i
+        tid = tc & cutlass.Int32(3)
+        blk_sz = sixteen_i
+
+        keep_going = cutlass.Int32(1)
+        while keep_going > cutlass.Int32(0):
+            if tidx == cutlass.Int32(0):
+                s_tid[0] = cutlass.Int32(
+                    cute.arch.atomic_add(
+                        work_counter_raw.iterator,  # pyright: ignore[reportAttributeAccessIssue]
+                        cutlass.Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                )
+            cute.arch.sync_threads()
+            t_idx = s_tid[0]
+            if t_idx >= num_tasks:
+                keep_going = cutlass.Int32(0)
+            else:
+                n_dim = cutlass.Int32(task_n.load(t_idx))
+                k_rhs = cutlass.Int32(task_k.load(t_idx))
+                base_a = cutlass.Int32(task_h_off.load(t_idx))
+                base_r = cutlass.Int32(task_rhs_off.load(t_idx))
+                n_pack = n_dim * (n_dim + one_i) // two_i
+
+                pi = cutlass.Int32(tidx)
+                while pi < n_pack:
+                    row_e = cutlass.Int32(
+                        (
+                            cute.math.sqrt(
+                                cutlass.Float32(1.0) + cutlass.Float32(8.0) * cutlass.Float32(pi)
+                            )
+                            - cutlass.Float32(1.0)
+                        )
+                        * cutlass.Float32(0.5)
+                    )
+                    while (row_e + one_i) * (row_e + two_i) // two_i <= pi:
+                        row_e = row_e + one_i
+                    while row_e * (row_e + one_i) // two_i > pi:
+                        row_e = row_e - one_i
+                    col_e = pi - row_e * (row_e + one_i) // two_i
+                    s_s[pi] = cutlass.Float32(h_flat.load(base_a + row_e * n_dim + col_e))
+                    pi = pi + bdim
+                cute.arch.sync_threads()
+
+                k = cutlass.Int32(0)
+                while k < n_dim:
+                    diag_idx = k * (k + one_i) // two_i + k
+                    d_val = s_s[diag_idx]
+                    inv_d = one / d_val
+                    if tidx == cutlass.Int32(0):
+                        s_inv_d[k] = inv_d
+                    r = k + one_i + cutlass.Int32(tidx)
+                    while r < n_dim:
+                        l_rk = s_s[r * (r + one_i) // two_i + k]
+                        s_col[r] = l_rk
+                        s_s[r * (r + one_i) // two_i + k] = l_rk * inv_d
+                        r = r + bdim
+                    cute.arch.sync_threads()
+                    if tidx == cutlass.Int32(0):
+                        s_s[diag_idx] = d_val
+                    ri = k + one_i + cutlass.Int32(tidx)
+                    while ri < n_dim:
+                        r_base = ri * (ri + one_i) // two_i
+                        c_val = s_col[ri]
+                        ci = k + one_i
+                        while ci <= ri:
+                            s_s[r_base + ci] = (
+                                s_s[r_base + ci] - s_s[ci * (ci + one_i) // two_i + k] * c_val
+                            )
+                            ci = ci + one_i
+                        ri = ri + bdim
+                    cute.arch.sync_threads()
+                    k = k + one_i
+
+                n_blk = (n_dim + blk_sz - one_i) // blk_sz
+                c0 = cutlass.Int32(0)
+                while c0 < k_rhs:
+                    c_glb = c0 + tc
+                    c_valid = c_glb < k_rhs
+                    rl = wg
+                    while rl < n_dim:
+                        s_y[rl * thirtytwo_i + tc] = (
+                            cutlass.Float32(rhs_flat.load(base_r + rl * k_rhs + c_glb))
+                            if c_valid
+                            else zero
+                        )
+                        rl = rl + eight_i
+                    cute.arch.sync_threads()
+
+                    p0 = cutlass.Int32(0)
+                    while p0 < n_dim:
+                        bw = n_dim - p0
+                        if bw > blk_sz:
+                            bw = blk_sz
+                        if wg == cutlass.Int32(0):
+                            kf = cutlass.Int32(0)
+                            while kf < bw - one_i:
+                                yk = s_y[(p0 + kf) * thirtytwo_i + tc]
+                                rf = kf + one_i
+                                while rf < bw:
+                                    gr = p0 + rf
+                                    lrk = s_s[gr * (gr + one_i) // two_i + (p0 + kf)]
+                                    sy_idx = gr * thirtytwo_i + tc
+                                    s_y[sy_idx] = s_y[sy_idx] - lrk * yk
+                                    rf = rf + one_i
+                                kf = kf + one_i
+                        cute.arch.sync_threads()
+                        r_base_m = p0 + bw + wg * sixteen_i
+                        while r_base_m < n_dim:
+                            r0_m = r_base_m + gid
+                            r1_m = r_base_m + gid + eight_i
+                            v0_m = r0_m < n_dim
+                            v1_m = r1_m < n_dim
+                            rb0_m = r0_m * (r0_m + one_i) // two_i + p0
+                            rb1_m = r1_m * (r1_m + one_i) // two_i + p0
+                            kb_m = cutlass.Int32(0)
+                            while kb_m < bw:
+                                vk0_m = (kb_m + tid) < bw
+                                vk1_m = (kb_m + tid + four_i) < bw
+                                av0 = -s_s[rb0_m + kb_m + tid] if (v0_m and vk0_m) else zero
+                                av1 = -s_s[rb1_m + kb_m + tid] if (v1_m and vk0_m) else zero
+                                av2 = (
+                                    -s_s[rb0_m + kb_m + tid + four_i] if (v0_m and vk1_m) else zero
+                                )
+                                av3 = (
+                                    -s_s[rb1_m + kb_m + tid + four_i] if (v1_m and vk1_m) else zero
+                                )
+                                ah0, al0 = FusedMathComponent.tf32_split_f32(av0)
+                                ah1, al1 = FusedMathComponent.tf32_split_f32(av1)
+                                ah2, al2 = FusedMathComponent.tf32_split_f32(av2)
+                                ah3, al3 = FusedMathComponent.tf32_split_f32(av3)
+                                yb0_m = (p0 + kb_m + tid) * thirtytwo_i
+                                yb1_m = (p0 + kb_m + tid + four_i) * thirtytwo_i
+                                nt_m = cutlass.Int32(0)
+                                while nt_m < four_i:
+                                    nc_m = nt_m * eight_i
+                                    bh0, bl0 = FusedMathComponent.tf32_split_f32(
+                                        s_y[yb0_m + nc_m + gid] if vk0_m else zero
+                                    )
+                                    bh1, bl1 = FusedMathComponent.tf32_split_f32(
+                                        s_y[yb1_m + nc_m + gid] if vk1_m else zero
+                                    )
+                                    sy0_m = r0_m * thirtytwo_i + nc_m + tid * two_i
+                                    sy1_m = r1_m * thirtytwo_i + nc_m + tid * two_i
+                                    d0_m = s_y[sy0_m] if v0_m else zero
+                                    d1_m = s_y[sy0_m + one_i] if v0_m else zero
+                                    d2_m = s_y[sy1_m] if v1_m else zero
+                                    d3_m = s_y[sy1_m + one_i] if v1_m else zero
+                                    d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                        ah0, ah1, ah2, ah3, bh0, bh1, d0_m, d1_m, d2_m, d3_m
+                                    )
+                                    d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                        al0, al1, al2, al3, bh0, bh1, d0_m, d1_m, d2_m, d3_m
+                                    )
+                                    d0_m, d1_m, d2_m, d3_m = FusedMathComponent.mma_m16n8k8_tf32(
+                                        ah0, ah1, ah2, ah3, bl0, bl1, d0_m, d1_m, d2_m, d3_m
+                                    )
+                                    if v0_m:
+                                        s_y[sy0_m] = d0_m
+                                        s_y[sy0_m + one_i] = d1_m
+                                    if v1_m:
+                                        s_y[sy1_m] = d2_m
+                                        s_y[sy1_m + one_i] = d3_m
+                                    nt_m = nt_m + one_i
+                                kb_m = kb_m + eight_i
+                            r_base_m = r_base_m + cutlass.Int32(128)
+                        cute.arch.sync_threads()
+                        p0 = p0 + blk_sz
+
+                    kd = wg
+                    while kd < n_dim:
+                        sy_idx = kd * thirtytwo_i + tc
+                        s_y[sy_idx] = s_y[sy_idx] * s_inv_d[kd]
+                        kd = kd + eight_i
+                    cute.arch.sync_threads()
+
+                    bi = n_blk - one_i
+                    while bi >= cutlass.Int32(0):
+                        p0_b = bi * blk_sz
+                        bw_b = n_dim - p0_b
+                        if bw_b > blk_sz:
+                            bw_b = blk_sz
+                        if wg == cutlass.Int32(0):
+                            kb_d = bw_b - one_i
+                            while kb_d > cutlass.Int32(0):
+                                gkb = p0_b + kb_d
+                                xk = s_y[gkb * thirtytwo_i + tc]
+                                kb_base = gkb * (gkb + one_i) // two_i + p0_b
+                                rb = cutlass.Int32(0)
+                                while rb < kb_d:
+                                    sy_idx = (p0_b + rb) * thirtytwo_i + tc
+                                    s_y[sy_idx] = s_y[sy_idx] - s_s[kb_base + rb] * xk
+                                    rb = rb + one_i
+                                kb_d = kb_d - one_i
+                        cute.arch.sync_threads()
+                        r_base_b = wg * sixteen_i
+                        while r_base_b < p0_b:
+                            r0_b = r_base_b + gid
+                            r1_b = r_base_b + gid + eight_i
+                            v0_b = r0_b < p0_b
+                            v1_b = r1_b < p0_b
+                            kb_m = cutlass.Int32(0)
+                            while kb_m < bw_b:
+                                gk0_b = p0_b + kb_m + tid
+                                gk1_b = p0_b + kb_m + tid + four_i
+                                vk0_b = (kb_m + tid) < bw_b
+                                vk1_b = (kb_m + tid + four_i) < bw_b
+                                tb0_b = gk0_b * (gk0_b + one_i) // two_i
+                                tb1_b = gk1_b * (gk1_b + one_i) // two_i
+                                av0 = -s_s[tb0_b + r0_b] if (v0_b and vk0_b) else zero
+                                av1 = -s_s[tb0_b + r1_b] if (v1_b and vk0_b) else zero
+                                av2 = -s_s[tb1_b + r0_b] if (v0_b and vk1_b) else zero
+                                av3 = -s_s[tb1_b + r1_b] if (v1_b and vk1_b) else zero
+                                ah0, al0 = FusedMathComponent.tf32_split_f32(av0)
+                                ah1, al1 = FusedMathComponent.tf32_split_f32(av1)
+                                ah2, al2 = FusedMathComponent.tf32_split_f32(av2)
+                                ah3, al3 = FusedMathComponent.tf32_split_f32(av3)
+                                yb0_b = gk0_b * thirtytwo_i
+                                yb1_b = gk1_b * thirtytwo_i
+                                nt_b = cutlass.Int32(0)
+                                while nt_b < four_i:
+                                    nc_b = nt_b * eight_i
+                                    bh0, bl0 = FusedMathComponent.tf32_split_f32(
+                                        s_y[yb0_b + nc_b + gid] if vk0_b else zero
+                                    )
+                                    bh1, bl1 = FusedMathComponent.tf32_split_f32(
+                                        s_y[yb1_b + nc_b + gid] if vk1_b else zero
+                                    )
+                                    sy0_b = r0_b * thirtytwo_i + nc_b + tid * two_i
+                                    sy1_b = r1_b * thirtytwo_i + nc_b + tid * two_i
+                                    d0_b = s_y[sy0_b] if v0_b else zero
+                                    d1_b = s_y[sy0_b + one_i] if v0_b else zero
+                                    d2_b = s_y[sy1_b] if v1_b else zero
+                                    d3_b = s_y[sy1_b + one_i] if v1_b else zero
+                                    d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                        ah0, ah1, ah2, ah3, bh0, bh1, d0_b, d1_b, d2_b, d3_b
+                                    )
+                                    d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                        al0, al1, al2, al3, bh0, bh1, d0_b, d1_b, d2_b, d3_b
+                                    )
+                                    d0_b, d1_b, d2_b, d3_b = FusedMathComponent.mma_m16n8k8_tf32(
+                                        ah0, ah1, ah2, ah3, bl0, bl1, d0_b, d1_b, d2_b, d3_b
+                                    )
+                                    if v0_b:
+                                        s_y[sy0_b] = d0_b
+                                        s_y[sy0_b + one_i] = d1_b
+                                    if v1_b:
+                                        s_y[sy1_b] = d2_b
+                                        s_y[sy1_b + one_i] = d3_b
+                                    nt_b = nt_b + one_i
+                                kb_m = kb_m + eight_i
+                            r_base_b = r_base_b + cutlass.Int32(128)
+                        cute.arch.sync_threads()
+                        bi = bi - one_i
+
+                    if c_valid:
+                        rs = wg
+                        while rs < n_dim:
+                            sol_flat.store(s_y[rs * thirtytwo_i + tc], base_r + rs * k_rhs + c_glb)
+                            rs = rs + eight_i
+                    cute.arch.sync_threads()
+                    c0 = c0 + thirtytwo_i
+
+
+# ---------------------------------------------------------------------------
+# Zero-config AotCompiler adapters (infer ALL scalar dims from tensor shapes)
+# ---------------------------------------------------------------------------
+
+
+@aot_kernel("aot_smem_ldlt_narrow_f32")
+class AotSmemLdltNarrowKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = SmemLdltF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready narrow SMEM LDL^T (``n<=128``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        b = SymDim("B", divisibility=1, min_value=1)
+        n = SymDim("N", divisibility=1, min_value=1)
+        k = SymDim("K", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_smem_ldlt_narrow_f32",
+            tensors=(
+                SymbolicTensorSpec("a_mat", "float32", (b, n, n), access="read"),
+                SymbolicTensorSpec("b_mat", "float32", (b, n, k), access="read"),
+                SymbolicTensorSpec("sol_out", "float32", (b, n, k), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        a_mat: CuteTensorLike,
+        b_mat: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        b_sz = a_mat.shape[0]
+        n_dim = a_mat.shape[1]
+        k_rhs = b_mat.shape[2]
+        a_1d = cute.make_tensor(a_mat.iterator, cute.make_layout((b_sz * n_dim * n_dim,)))  # pyright: ignore[reportAttributeAccessIssue]
+        b_1d = cute.make_tensor(b_mat.iterator, cute.make_layout((b_sz * n_dim * k_rhs,)))  # pyright: ignore[reportAttributeAccessIssue]
+        o_1d = cute.make_tensor(sol_out.iterator, cute.make_layout((b_sz * n_dim * k_rhs,)))  # pyright: ignore[reportAttributeAccessIssue]
+        self._inner._k_ldlt_multi_rhs(
+            GMemRead(a_1d, alignment_bytes=16),
+            GMemRead(b_1d, alignment_bytes=16),
+            GMemReadWrite(o_1d, alignment_bytes=16),
+            n_dim,
+            k_rhs,
+        ).launch(grid=(b_sz, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_smem_ldlt_wide_f32")
+class AotSmemLdltWideKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = SmemLdltF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready wide SMEM LDL^T (``128<n<=192``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        b = SymDim("B", divisibility=1, min_value=1)
+        n = SymDim("N", divisibility=1, min_value=1)
+        k = SymDim("K", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_smem_ldlt_wide_f32",
+            tensors=(
+                SymbolicTensorSpec("a_mat", "float32", (b, n, n), access="read"),
+                SymbolicTensorSpec("b_mat", "float32", (b, n, k), access="read"),
+                SymbolicTensorSpec("sol_out", "float32", (b, n, k), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        a_mat: CuteTensorLike,
+        b_mat: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        b_sz = a_mat.shape[0]
+        n_dim = a_mat.shape[1]
+        k_rhs = b_mat.shape[2]
+        a_1d = cute.make_tensor(a_mat.iterator, cute.make_layout((b_sz * n_dim * n_dim,)))  # pyright: ignore[reportAttributeAccessIssue]
+        b_1d = cute.make_tensor(b_mat.iterator, cute.make_layout((b_sz * n_dim * k_rhs,)))  # pyright: ignore[reportAttributeAccessIssue]
+        o_1d = cute.make_tensor(sol_out.iterator, cute.make_layout((b_sz * n_dim * k_rhs,)))  # pyright: ignore[reportAttributeAccessIssue]
+        self._inner._k_ldlt_multi_rhs_wide(
+            GMemRead(a_1d, alignment_bytes=16),
+            GMemRead(b_1d, alignment_bytes=16),
+            GMemReadWrite(o_1d, alignment_bytes=16),
+            n_dim,
+            k_rhs,
+        ).launch(grid=(b_sz, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_smem_bucket_narrow_f32")
+class AotSmemBucketNarrowKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = SmemLdltF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready narrow fused bucket LDL^T (``nx+nu<=128``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        bc = SymDim("BC", divisibility=1, min_value=1)
+        nx = SymDim("NX", divisibility=1, min_value=1)
+        nu = SymDim("NU", divisibility=1, min_value=1)
+        na = SymDim("NA", divisibility=1, min_value=1)
+        kr = SymDim("KR", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_smem_bucket_narrow_f32",
+            tensors=(
+                SymbolicTensorSpec("q_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("r_b", "float32", (bc, nu, nu), access="read"),
+                SymbolicTensorSpec("m_b", "float32", (bc, nx, nu), access="read"),
+                SymbolicTensorSpec("g_x_b", "float32", (bc, nx), access="read"),
+                SymbolicTensorSpec("g_u_b", "float32", (bc, nu), access="read"),
+                SymbolicTensorSpec("e_in_x_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("jsrc_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("ju_b", "float32", (bc, nx, nu), access="read"),
+                SymbolicTensorSpec("sol_out", "float32", (bc, na, kr), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        q_b: CuteTensorLike,
+        r_b: CuteTensorLike,
+        m_b: CuteTensorLike,
+        g_x_b: CuteTensorLike,
+        g_u_b: CuteTensorLike,
+        e_in_x_b: CuteTensorLike,
+        jsrc_b: CuteTensorLike,
+        ju_b: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        bc = q_b.shape[0]
+        nx = q_b.shape[1]
+        nu = r_b.shape[1]
+        n_q = bc * nx * nx
+        n_r = bc * nu * nu
+        n_m = bc * nx * nu
+        n_s = bc * sol_out.shape[1] * sol_out.shape[2]
+        self._inner._k_bucket_ldlt(
+            GMemRead(cute.make_tensor(q_b.iterator, cute.make_layout((n_q,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(r_b.iterator, cute.make_layout((n_r,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(m_b.iterator, cute.make_layout((n_m,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(
+                cute.make_tensor(g_x_b.iterator, cute.make_layout((bc * nx,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(g_u_b.iterator, cute.make_layout((bc * nu,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(e_in_x_b.iterator, cute.make_layout((n_q,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(jsrc_b.iterator, cute.make_layout((n_q,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(cute.make_tensor(ju_b.iterator, cute.make_layout((n_m,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemReadWrite(
+                cute.make_tensor(sol_out.iterator, cute.make_layout((n_s,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            nx,
+            nu,
+        ).launch(grid=(bc, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_smem_bucket_wide_f32")
+class AotSmemBucketWideKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = SmemLdltF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready wide fused bucket LDL^T (``128<nx+nu<=192``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        bc = SymDim("BC", divisibility=1, min_value=1)
+        nx = SymDim("NX", divisibility=1, min_value=1)
+        nu = SymDim("NU", divisibility=1, min_value=1)
+        na = SymDim("NA", divisibility=1, min_value=1)
+        kr = SymDim("KR", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_smem_bucket_wide_f32",
+            tensors=(
+                SymbolicTensorSpec("q_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("r_b", "float32", (bc, nu, nu), access="read"),
+                SymbolicTensorSpec("m_b", "float32", (bc, nx, nu), access="read"),
+                SymbolicTensorSpec("g_x_b", "float32", (bc, nx), access="read"),
+                SymbolicTensorSpec("g_u_b", "float32", (bc, nu), access="read"),
+                SymbolicTensorSpec("e_in_x_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("jsrc_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("ju_b", "float32", (bc, nx, nu), access="read"),
+                SymbolicTensorSpec("sol_out", "float32", (bc, na, kr), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        q_b: CuteTensorLike,
+        r_b: CuteTensorLike,
+        m_b: CuteTensorLike,
+        g_x_b: CuteTensorLike,
+        g_u_b: CuteTensorLike,
+        e_in_x_b: CuteTensorLike,
+        jsrc_b: CuteTensorLike,
+        ju_b: CuteTensorLike,
+        sol_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        bc = q_b.shape[0]
+        nx = q_b.shape[1]
+        nu = r_b.shape[1]
+        n_q = bc * nx * nx
+        n_r = bc * nu * nu
+        n_m = bc * nx * nu
+        n_s = bc * sol_out.shape[1] * sol_out.shape[2]
+        self._inner._k_bucket_ldlt_wide(
+            GMemRead(cute.make_tensor(q_b.iterator, cute.make_layout((n_q,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(r_b.iterator, cute.make_layout((n_r,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(m_b.iterator, cute.make_layout((n_m,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(
+                cute.make_tensor(g_x_b.iterator, cute.make_layout((bc * nx,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(g_u_b.iterator, cute.make_layout((bc * nu,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(e_in_x_b.iterator, cute.make_layout((n_q,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(jsrc_b.iterator, cute.make_layout((n_q,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(cute.make_tensor(ju_b.iterator, cute.make_layout((n_m,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemReadWrite(
+                cute.make_tensor(sol_out.iterator, cute.make_layout((n_s,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            nx,
+            nu,
+        ).launch(grid=(bc, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_persistent_bcr_f32")
+class AotPersistentBcrKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = PersistentBcrF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready 1-node SMEM BCR (``M*n*n<=2048``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        b = SymDim("B", divisibility=1, min_value=1)
+        m = SymDim("M", divisibility=1, min_value=1)
+        n = SymDim("N", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_persistent_bcr_f32",
+            tensors=(
+                SymbolicTensorSpec("d_in", "float32", (b, m, n, n), access="read"),
+                SymbolicTensorSpec("l_in", "float32", (b, m, n, n), access="read"),
+                SymbolicTensorSpec("u_in", "float32", (b, m, n, n), access="read"),
+                SymbolicTensorSpec("r_in", "float32", (b, m, n), access="read"),
+                SymbolicTensorSpec("x_out", "float32", (b, m, n), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        d_in: CuteTensorLike,
+        l_in: CuteTensorLike,
+        u_in: CuteTensorLike,
+        r_in: CuteTensorLike,
+        x_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        b_sz = d_in.shape[0]
+        m_len = d_in.shape[1]
+        n_dim = d_in.shape[2]
+        nm = b_sz * m_len * n_dim * n_dim
+        nv = b_sz * m_len * n_dim
+        self._inner._k_persistent_bcr(
+            GMemRead(cute.make_tensor(d_in.iterator, cute.make_layout((nm,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(l_in.iterator, cute.make_layout((nm,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(u_in.iterator, cute.make_layout((nm,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(cute.make_tensor(r_in.iterator, cute.make_layout((nv,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemReadWrite(
+                cute.make_tensor(x_out.iterator, cute.make_layout((nv,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            m_len,
+            n_dim,
+        ).launch(grid=(b_sz, 1, 1), block=(64, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_twisted_bt_f32")
+class AotTwistedBtKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = TwistedBlockThomasF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready bidirectional Block-Thomas (``n<=128``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        b = SymDim("B", divisibility=1, min_value=1)
+        m = SymDim("M", divisibility=1, min_value=1)
+        n = SymDim("N", divisibility=1, min_value=1)
+        two = 2
+        return AotSpec(
+            name="aot_twisted_bt_f32",
+            tensors=(
+                SymbolicTensorSpec("d_in", "float32", (b, m, n, n), access="read"),
+                SymbolicTensorSpec("l_in", "float32", (b, m, n, n), access="read"),
+                SymbolicTensorSpec("u_in", "float32", (b, m, n, n), access="read"),
+                SymbolicTensorSpec("r_in", "float32", (b, m, n), access="read"),
+                SymbolicTensorSpec("w_buf", "float32", (b, m, n, n), access="readwrite"),
+                SymbolicTensorSpec("y_buf", "float32", (b, m, n), access="readwrite"),
+                SymbolicTensorSpec("mid_d", "float32", (b, two, n, n), access="readwrite"),
+                SymbolicTensorSpec("mid_r", "float32", (b, two, n), access="readwrite"),
+                SymbolicTensorSpec("x_out", "float32", (b, m, n), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        d_in: CuteTensorLike,
+        l_in: CuteTensorLike,
+        u_in: CuteTensorLike,
+        r_in: CuteTensorLike,
+        w_buf: CuteTensorLike,
+        y_buf: CuteTensorLike,
+        mid_d: CuteTensorLike,
+        mid_r: CuteTensorLike,
+        x_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        b_sz = d_in.shape[0]
+        m_len = d_in.shape[1]
+        n_dim = d_in.shape[2]
+        nm = b_sz * m_len * n_dim * n_dim
+        nv = b_sz * m_len * n_dim
+        nmd = b_sz * cutlass.Int32(2) * n_dim * n_dim
+        nmr = b_sz * cutlass.Int32(2) * n_dim
+        g_d: GMemRead[F32] = GMemRead(
+            cute.make_tensor(d_in.iterator, cute.make_layout((nm,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_l: GMemRead[F32] = GMemRead(
+            cute.make_tensor(l_in.iterator, cute.make_layout((nm,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_u: GMemRead[F32] = GMemRead(
+            cute.make_tensor(u_in.iterator, cute.make_layout((nm,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_r: GMemRead[F32] = GMemRead(
+            cute.make_tensor(r_in.iterator, cute.make_layout((nv,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_w: GMemReadWrite[F32] = GMemReadWrite(
+            cute.make_tensor(w_buf.iterator, cute.make_layout((nm,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_y: GMemReadWrite[F32] = GMemReadWrite(
+            cute.make_tensor(y_buf.iterator, cute.make_layout((nv,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_md: GMemReadWrite[F32] = GMemReadWrite(
+            cute.make_tensor(mid_d.iterator, cute.make_layout((nmd,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_mr: GMemReadWrite[F32] = GMemReadWrite(
+            cute.make_tensor(mid_r.iterator, cute.make_layout((nmr,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        g_x: GMemReadWrite[F32] = GMemReadWrite(
+            cute.make_tensor(x_out.iterator, cute.make_layout((nv,))),  # pyright: ignore[reportAttributeAccessIssue]
+            alignment_bytes=16,
+        )
+        self._inner._k_twisted_sweep(g_d, g_l, g_u, g_r, g_w, g_y, g_md, g_mr, m_len, n_dim).launch(
+            grid=(b_sz, 2, 1), block=(256, 1, 1), stream=stream
+        )
+        self._inner._k_twisted_mid_solve(g_d, g_r, g_md, g_mr, g_x, m_len, n_dim).launch(
+            grid=(b_sz, 1, 1), block=(256, 1, 1), stream=stream
+        )
+        self._inner._k_twisted_backsub(g_w, g_y, g_x, m_len, n_dim).launch(
+            grid=(b_sz, 2, 1), block=(256, 1, 1), stream=stream
+        )
+
+
+@aot_kernel("aot_hetero_ldlt_f32")
+class AotHeteroLdltKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = PersistentHeteroLdltF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready persistent LPT hetero LDL^T (``num_ctas = len(work_counter)``)."""
+
+    def aot_signature(self) -> AotSpec:
+        t = SymDim("T", divisibility=1, min_value=1)
+        nh = SymDim("NH", divisibility=1, min_value=1)
+        nr = SymDim("NR", divisibility=1, min_value=1)
+        nc = SymDim("NC", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_hetero_ldlt_f32",
+            tensors=(
+                SymbolicTensorSpec("h_flat", "float32", (nh,), access="read"),
+                SymbolicTensorSpec("rhs_flat", "float32", (nr,), access="read"),
+                SymbolicTensorSpec("sol_flat", "float32", (nr,), access="write"),
+                SymbolicTensorSpec("task_n", "int32", (t,), access="read"),
+                SymbolicTensorSpec("task_k", "int32", (t,), access="read"),
+                SymbolicTensorSpec("task_h_off", "int32", (t,), access="read"),
+                SymbolicTensorSpec("task_rhs_off", "int32", (t,), access="read"),
+                SymbolicTensorSpec("work_counter", "int32", (nc,), access="readwrite"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        h_flat: CuteTensorLike,
+        rhs_flat: CuteTensorLike,
+        sol_flat: CuteTensorLike,
+        task_n: CuteTensorLike,
+        task_k: CuteTensorLike,
+        task_h_off: CuteTensorLike,
+        task_rhs_off: CuteTensorLike,
+        work_counter: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        num_tasks = task_n.shape[0]
+        num_ctas = work_counter.shape[0]
+        self._inner._k_reset_counter(GMemReadWrite(work_counter, alignment_bytes=4)).launch(
+            grid=(1, 1, 1), block=(1, 1, 1), stream=stream
+        )
+        self._inner._k_persistent_hetero_ldlt(
+            GMemRead(h_flat, alignment_bytes=16),
+            GMemRead(rhs_flat, alignment_bytes=16),
+            GMemWrite(sol_flat, alignment_bytes=16),
+            GMemRead(task_n, alignment_bytes=4),
+            GMemRead(task_k, alignment_bytes=4),
+            GMemRead(task_h_off, alignment_bytes=4),
+            GMemRead(task_rhs_off, alignment_bytes=4),
+            work_counter,
+            num_tasks,
+        ).launch(grid=(num_ctas, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_fused_schur_scatter_f32")
+class AotFusedSchurScatterKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = FusedSchurScatterF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready fused Schur + direct scatter (zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        bc = SymDim("BC", divisibility=1, min_value=1)
+        b = SymDim("B", divisibility=1, min_value=1)
+        m = SymDim("M", divisibility=1, min_value=1)
+        cnt = SymDim("CNT", divisibility=1, min_value=1)
+        nx = SymDim("NX", divisibility=1, min_value=1)
+        nu = SymDim("NU", divisibility=1, min_value=1)
+        na = SymDim("NA", divisibility=1, min_value=1)
+        kr = SymDim("KR", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_fused_schur_scatter_f32",
+            tensors=(
+                SymbolicTensorSpec("jsrc_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("ju_b", "float32", (bc, nx, nu), access="read"),
+                SymbolicTensorSpec("e_in_x_b", "float32", (bc, nx, nx), access="read"),
+                SymbolicTensorSpec("sol_b", "float32", (bc, na, kr), access="read"),
+                SymbolicTensorSpec("node_t", "int32", (cnt,), access="read"),
+                SymbolicTensorSpec("d_out_all", "float32", (b, m, nx, nx), access="write"),
+                SymbolicTensorSpec("r_out_all", "float32", (b, m, nx), access="write"),
+                SymbolicTensorSpec("l_all", "float32", (b, m, nx, nx), access="write"),
+                SymbolicTensorSpec("d_in_all", "float32", (b, m, nx, nx), access="write"),
+                SymbolicTensorSpec("r_in_all", "float32", (b, m, nx), access="write"),
+                SymbolicTensorSpec("u_all", "float32", (b, m, nx, nx), access="write"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        jsrc_b: CuteTensorLike,
+        ju_b: CuteTensorLike,
+        e_in_x_b: CuteTensorLike,
+        sol_b: CuteTensorLike,
+        node_t: CuteTensorLike,
+        d_out_all: CuteTensorLike,
+        r_out_all: CuteTensorLike,
+        l_all: CuteTensorLike,
+        d_in_all: CuteTensorLike,
+        r_in_all: CuteTensorLike,
+        u_all: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        bc = jsrc_b.shape[0]
+        nx = jsrc_b.shape[1]
+        nu = ju_b.shape[2]
+        cnt = node_t.shape[0]
+        m_blocks = d_out_all.shape[1]
+        b_sz = d_out_all.shape[0]
+        offset = cutlass.Int32(1)
+        has_init = cutlass.Int32(1)
+        n_q = bc * nx * nx
+        n_m = bc * nx * nu
+        n_s = bc * sol_b.shape[1] * sol_b.shape[2]
+        n_dm = b_sz * m_blocks * nx * nx
+        n_dv = b_sz * m_blocks * nx
+        self._inner._k_fused_schur_scatter(
+            GMemRead(
+                cute.make_tensor(jsrc_b.iterator, cute.make_layout((n_q,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(cute.make_tensor(ju_b.iterator, cute.make_layout((n_m,))), alignment_bytes=16),  # pyright: ignore[reportAttributeAccessIssue]
+            GMemRead(
+                cute.make_tensor(e_in_x_b.iterator, cute.make_layout((n_q,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(sol_b.iterator, cute.make_layout((n_s,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(node_t, alignment_bytes=4),
+            GMemWrite(
+                cute.make_tensor(d_out_all.iterator, cute.make_layout((n_dm,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(r_out_all.iterator, cute.make_layout((n_dv,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(l_all.iterator, cute.make_layout((n_dm,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(d_in_all.iterator, cute.make_layout((n_dm,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(r_in_all.iterator, cute.make_layout((n_dv,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(u_all.iterator, cute.make_layout((n_dm,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            cnt,
+            m_blocks,
+            offset,
+            has_init,
+            nx,
+            nu,
+        ).launch(grid=(bc, 2, 1), block=(256, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_flat_bucket_gather_f32")
+class AotFlatBucketGatherKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = FlatBucketGatherF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready flat bucket gather (zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        b = SymDim("B", divisibility=1, min_value=1)
+        m = SymDim("M", divisibility=1, min_value=1)
+        cnt = SymDim("CNT", divisibility=1, min_value=1)
+        nx = SymDim("NX", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_flat_bucket_gather_f32",
+            tensors=(
+                SymbolicTensorSpec("lam_all", "float32", (b, m, nx), access="read"),
+                SymbolicTensorSpec("node_t", "int32", (cnt,), access="read"),
+                SymbolicTensorSpec("li_out", "float32", (b, cnt, nx), access="write"),
+                SymbolicTensorSpec("lo_out", "float32", (b, cnt, nx), access="write"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        lam_all: CuteTensorLike,
+        node_t: CuteTensorLike,
+        li_out: CuteTensorLike,
+        lo_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        b_sz = lam_all.shape[0]
+        m_blocks = lam_all.shape[1]
+        nx = lam_all.shape[2]
+        cnt = node_t.shape[0]
+        n_lam = b_sz * m_blocks * nx
+        n_out = b_sz * cnt * nx
+        self._inner._k_gather_f32(
+            GMemRead(
+                cute.make_tensor(lam_all.iterator, cute.make_layout((n_lam,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(node_t, alignment_bytes=4),
+            GMemWrite(
+                cute.make_tensor(li_out.iterator, cute.make_layout((n_out,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(lo_out.iterator, cute.make_layout((n_out,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            cnt,
+            m_blocks,
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            nx,
+        ).launch(grid=(cnt, b_sz, 1), block=(128, 1, 1), stream=stream)
+
+
+@aot_kernel("aot_batched_gemm_f32")
+class AotBatchedGemmKernel(CuteKernel[FusedPipelineSpec]):
+    def __init__(self, spec: FusedPipelineSpec) -> None:
+        super().__init__(spec)
+        self._inner = BatchedGemmF32Kernel(spec)
+
+    def launch_config(self, *args: object, **kwargs: object) -> LaunchConfig:
+        return self._inner.launch_config(*args, **kwargs)
+
+    def kernel(self, *args: object, **kwargs: object) -> object:
+        return self._inner.kernel(*args, **kwargs)
+
+    """``AotCompiler``-ready batched GEMM (``C = A @ B``, zero scalar args)."""
+
+    def aot_signature(self) -> AotSpec:
+        b = SymDim("B", divisibility=1, min_value=1)
+        m = SymDim("M", divisibility=1, min_value=1)
+        k = SymDim("K", divisibility=1, min_value=1)
+        n = SymDim("N", divisibility=1, min_value=1)
+        return AotSpec(
+            name="aot_batched_gemm_f32",
+            tensors=(
+                SymbolicTensorSpec("a_mat", "float32", (b, m, k), access="read"),
+                SymbolicTensorSpec("b_mat", "float32", (b, k, n), access="read"),
+                SymbolicTensorSpec("c_out", "float32", (b, m, n), access="write"),
+            ),
+        )
+
+    @cute.jit
+    def launch(
+        self,
+        a_mat: CuteTensorLike,
+        b_mat: CuteTensorLike,
+        c_out: CuteTensorLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        b_sz = a_mat.shape[0]
+        m_dim = a_mat.shape[1]
+        k_dim = a_mat.shape[2]
+        n_dim = b_mat.shape[2]
+        grid_m = (m_dim + cutlass.Int32(63)) // cutlass.Int32(64)
+        grid_n = (n_dim + cutlass.Int32(63)) // cutlass.Int32(64)
+        self._inner._k_batched_gemm_f32(
+            GMemRead(
+                cute.make_tensor(a_mat.iterator, cute.make_layout((b_sz * m_dim * k_dim,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemRead(
+                cute.make_tensor(b_mat.iterator, cute.make_layout((b_sz * k_dim * n_dim,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            GMemWrite(
+                cute.make_tensor(c_out.iterator, cute.make_layout((b_sz * m_dim * n_dim,))),  # pyright: ignore[reportAttributeAccessIssue]
+                alignment_bytes=16,
+            ),
+            m_dim,
+            k_dim,
+            n_dim,
+            cutlass.Int32(0),
+        ).launch(grid=(grid_n, grid_m, b_sz), block=(256, 1, 1), stream=stream)

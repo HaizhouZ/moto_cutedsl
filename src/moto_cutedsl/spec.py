@@ -1729,6 +1729,23 @@ class OCPBuilder(ContractBase):
         self._term_costs.append((fn, node, name))
         return self
 
+    def minimize(
+        self,
+        fn: ContractBase,
+        *,
+        nodes: tuple[str, ...] | None = None,
+        terminal: bool = False,
+        node: str | None = None,
+        name: str | None = None,
+    ) -> OCPBuilder:
+        """Declarative cost entry mirroring :meth:`subject_to`.
+
+        Attaches ``fn`` as a stage cost (default) or terminal cost (when ``terminal=True``).
+        """
+        if terminal:
+            return self.add_terminal_cost(fn, node=node, name=name)
+        return self.add_cost(fn, nodes=nodes, name=name)
+
     def add_constraint(
         self,
         fn: ContractBase,

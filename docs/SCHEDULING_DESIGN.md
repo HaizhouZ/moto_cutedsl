@@ -194,3 +194,32 @@ Measured via **`kCuteDSL.aot.CudaGraphRunner` Graph replay** on RTX 4090 (`tests
 2. **Phase 2 (Kernel 2 Prototype — Biggest Win):** Implement the unified parameterized `(BM, BN, BK)` tiled persistent BCR kernel in a sealed `kCuteDSL` module (`spec/workspace/components/kernel.py`), benchmark directly against the Section 1 baseline (`nx = 4, 16, 64, 100`) on RTX 4090.
 3. **Phase 3 (Kernel 1 & Kernel 3 Fusion):** Fuse node assembly (`Kernel 1`) and tail update + `BranchlessGpuStateMachine` (`Kernel 3`), wire all 3 into `LqOptimizer.run_captured(...)` with L2 `CUaccessPolicyWindow` persistence.
 4. **Phase 4 (Verification):** Run `kcutedsl check --strict-ci` (`6/6 PASS`) and compare accuracy against the independent `float64` reference across all 13 GPU acceptance test files.
+
+---
+
+## 7. Cross-Hardware `HardwareSpec` & `ExecutionDispatchPlan`
+
+`HardwareSpec` (`src/moto_cutedsl/optimizers/fused/spec.py`) captures target GPU capabilities without hardcoding RTX 4090 constants:
+
+- `device_name`, `cc_major`, `cc_minor`, `sms`, `max_smem_optin`, `l2_bytes`
+- `peak_hbm_gbs`, `peak_fp32_tflops`, `peak_tf32_tflops`, `peak_fp64_tflops`, `launch_overhead_us`
+- Serializable via `HardwareSpec.to_dict()` / `HardwareSpec.from_dict(...)`
+
+Measured RTX 4090 baseline (`scripts/calibrate_hardware.py --tune`):
+`cc=8.9`, `sms=128`, `max_smem_optin=101376`, `l2=75497472`, **`920.29 GB/s` HBM**, **`53.26 TFLOPS` FP32**, **`77.89 TFLOPS` TF32**, **`1.1655 TFLOPS` FP64**, **`1.891 µs` launch overhead**.
+
+### 5-GPU Dispatch Matrix (`ScheduleOptimizer.plan_dispatch`)
+
+| GPU | `cc` / `SMs` / `max_smem_optin` | `tiny_mpc (16,17,4)` | `g1_29dof (128,100,70)` | `g1_dex (128,100,118)` | `FEM (128,1,3000)` | `TF32 MMA` |
+|---|---|---|---|---|---|---|
+| **RTX 4090** | `8.9 / 128 / 100 KB` | `persistent_bcr` | `smem_narrow` + `twisted_bt` | `smem_wide` + `twisted_bt` | `blocked_ldlt (nb=128)` | `True` |
+| **RTX 5090** | `12.0 / 170 / 128 KB` | `persistent_bcr` | `smem_narrow` + `twisted_bt` | `smem_wide` + `twisted_bt` | `blocked_ldlt (nb=128)` | `True` |
+| **H100** | `9.0 / 132 / 228 KB` | `persistent_bcr` | `smem_narrow` + `twisted_bt` | `smem_wide` + `twisted_bt` | `blocked_ldlt (nb=128)` | `True` |
+| **Jetson Orin** | `8.7 / 16 / 64 KB` | `persistent_bcr` | `smem_narrow` + `twisted_bt` | `blocked_ldlt` + `twisted_bt` | `blocked_ldlt` | `True` |
+| **T4 (SM75)** | `7.5 / 40 / 64 KB` | `persistent_bcr` | `smem_narrow` + `twisted_bt` | `blocked_ldlt` + `twisted_bt` | `blocked_ldlt` | `False` |
+
+For heterogeneous multi-robot fleets (`heterogeneous=True`):
+- **Small / skewed fleets (`N=256..512`)**: `persistent_hetero` (`PersistentHeteroLdltF32Kernel`, `atomicAdd` LPT refill — **`1.98×`** faster than 4-bucket at `N=256`).
+- **Large saturated fleets (`N=12800`)**: `smem_wide` (static bucketed `2 CTAs/SM` wins at saturation).
+
+`ScheduleAutotuner.tune_dispatch(hw, batch=..., horizon=..., nx=..., measure_fn=..., tuning_table=...)` benchmarks candidate `ExecutionDispatchPlan`s, rejects any candidate failing the residual gate, and caches winners by hardware + shape key.

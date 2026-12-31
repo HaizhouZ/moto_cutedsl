@@ -2,36 +2,61 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 
-Agentic-optimized trajectory optimizer collection based on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), directed-graph `ProblemFormulation` / heterogeneous `OCPGraph` (cycles and nesting allowed), orthogonal `ConstraintHandlingSpec` presets (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), unified `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), fused FP64 `SymmetricLdltKernel` (`n <= 64`), shared `O(log T)` `ParallelAffineScan`, polymorphic `BCE`/`Hybrid` residual fusion (`1.569 ms` end-to-end `T=256` on RTX 4090 `CudaGraphRunner`, `syncs == 0`), `CompiledStageFunc` hot-path guard, out-of-the-box `ScheduleDefaults` + `ScheduleAutotuner`, PMM-backed IPOPT Sec. 3.3 `FeasibilityRestorationPhase`, single generic `SubBlockSolver`, and single unified `LqOptimizer`.
+Agentic-optimized batched trajectory optimization & dense KKT solver collection built on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), zero-config declarative Moto-style **`FactorGraph`** (`sym`/`syms`/`add_node`/`minimize`/`subject_to`/`compile().solve()`), lazy multiple-inheritance **CasADi `SX`** compatibility (zero `.sx()`!), per-factor `hessian="gauss_newton" | "exact"`, **`SolverConfig`**, and **16 canonical CuTe DSL GPU kernels + 10 `Aot*Kernel` adapters** (`SYNCS=0` CUDA Graph replay).
 
-## Quick Start (Declarative, Zero Config)
+## Quick Start (Zero Config, Moto-Style Handle API)
 
 ```python
-from moto_cutedsl import OCPBuilder
-from moto_cutedsl.solver import LqOptimizer
-from moto_cutedsl.symbolic import SymbolicEdgeConstraint
+import casadi as ca
+from moto_cutedsl import FactorGraph, SolverConfig
 
-ocp = OCPBuilder("go2_gait", batch_size=4)
-x_st = ocp.sym("x_stance", 12)
-u_st = ocp.sym("u_stance", 12)
-x_fl = ocp.sym("x_flight", 12)
+# 1. Pure GPU dense SPD — zero runtime bootstrap, zero compiler/backend/stream plumbing
+g = FactorGraph("fem_spd", batch_size=4)
+u = g.sym("u", 70)
+g.minimize(0.5 * u.T @ A @ u - u.T @ b)
+sol = g.compile().solve()
+u_sol = sol(u)
 
-n0 = ocp.add_node("stance", state=x_st, input=u_st, vars=(x_st, u_st))
-n1 = ocp.add_node("flight", state=x_fl, input=0, vars=(x_fl,))
-eq = SymbolicEdgeConstraint(lambda x_k, x_next: x_next - x_k)  # dims inferred
-formulation = ocp.add_edge(n0, n1, eq).build()
+# 2. Direct CasADi nonlinear NLP — FactorVar inherits ca.SX lazily (zero .sx()!)
+g_nl = FactorGraph("nl_pendulum")
+theta = g_nl.sym("theta", 1)
+y = g_nl.sym("y", 1)
+n0 = g_nl.add_node("state", vars=(theta, y))
 
-result = LqOptimizer(spec, formulation, backend=backend, autotune=True).solve()
-state = ocp.node_state_view(n0, flat_solution)
-x_val, u_val = state[x_st], state[u_st]
+r = ca.vertcat(ca.sin(theta) - 0.3, ca.cos(theta) - 0.2, y - 0.5)
+g_nl.minimize(r, vars=(theta, y), hessian="gauss_newton", least_squares=True)
+c = g_nl.subject_to(y - 0.3 * ca.sin(theta) == 0, vars=(theta, y), hessian="exact")
+
+cfg = SolverConfig(tol=1e-9, eq_tol=1e-9, stat_tol=1e-9)
+sol_nl = g_nl.compile(config=cfg).solve(x0=[0.7, 0.0])
+
+# Moto-style handle & StateView retrieval (zero string dict keys!)
+th_val = sol_nl(theta)
+y_val = sol_nl[n0, y]
+lam_c = sol_nl.dual(c)
+res_c = sol_nl.residual(c)
+state = sol_nl.node_state_view(n0)
 ```
+
+For lower-level optimal control graph construction, `OCPBuilder` remains fully supported alongside `FactorGraph`.
+
+## Verified RTX 4090 End-to-End Benchmarks (`CudaGraphRunner`, `SYNCS=0`)
+
+| Scenario | Shape | `e2e_ms` | Throughput / Unit | Peak VRAM | Notes |
+|---|---|---:|---:|---:|---|
+| **`g1_29dof`** (`solve_stacked`) | `B=128, T=100, nx=70, nu=29` | **`42.3 ms`** | **`23.7 Hz` (`0.330 ms/r`)** | **`5.34 GB`** | `SmemLdltF32Kernel` + `TwistedBlockThomas` (`P=2`) |
+| **`g1_dex_53dof`** (`solve_stacked`) | `B=128, T=100, nx=118, nu=53` | **`155.0 ms`** | **`6.5 Hz` (`1.211 ms/r`)** | **`15.19 GB`** | `3xTF32_M` MMA `m16n8k8` wide trailing TRSM |
+| **Dense FEM `3D_H8_Elast`** | `B=128, n=3000` (FP32) | **`143.2 ms`** | **`2.16×` vs `cuSOLVER`** | — | `BlockedLdltKernel` (`nb=128`), **`0` PyTorch nodes** |
+| **Dense FEM `3D_H8_Poiss`** | `B=128, n=1000` (FP32) | **`11.0 ms`** | **`1.28×` vs `cuSOLVER`** | — | `BlockedLdltKernel`, **`0` PyTorch nodes** |
+| **Tiny MPC (`tiny_mpc`)** | `B=16/128, M=17, nx=4` | **`0.062 ms`** | **`16,000+ Hz`** | — | `PersistentBcrF32Kernel` (**`1` Graph node**) |
+| **Hetero Fleet (`LPT`)** | `N=256` (`n=70..171`) | **`1.16 ms`** | **`1.98×` vs 4-Bucket** | **`39 MB`** | `PersistentHeteroLdltF32Kernel` (`atomicAdd` refill) |
 
 ## Documentation
 
-- User Guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- Auto-generated API Reference: [docs/API.md](docs/API.md)
-- Architecture & Mermaid Workflow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Unified Scheduling & Persistence Design: [docs/SCHEDULING_DESIGN.md](docs/SCHEDULING_DESIGN.md)
+- User Manual: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- API Reference: [docs/API.md](docs/API.md)
+- Architecture & Auto-Generated Module Graph: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Scheduling, Cross-Hardware Dispatch & Autotuning: [docs/SCHEDULING_DESIGN.md](docs/SCHEDULING_DESIGN.md)
 - Governance & Domain Rules: [AGENTS.md](AGENTS.md)
 
 ## Quick Verification

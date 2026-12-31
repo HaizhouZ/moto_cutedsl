@@ -1,4 +1,4 @@
-"""Sealed unified fused/persistent CuTe DSL kernels and schedule planner."""
+"""Sealed unified 3-layer fused/persistent CuTe DSL kernels and schedule planner."""
 
 from __future__ import annotations
 
@@ -6,9 +6,18 @@ from moto_cutedsl.optimizers.fused.components import (
     FusedMathComponent as FusedMathComponent,
 )
 from moto_cutedsl.optimizers.fused.kernel import (
+    AotBatchedGemmKernel as AotBatchedGemmKernel,
+    AotFlatBucketGatherKernel as AotFlatBucketGatherKernel,
+    AotFusedSchurScatterKernel as AotFusedSchurScatterKernel,
+    AotHeteroLdltKernel as AotHeteroLdltKernel,
+    AotPersistentBcrKernel as AotPersistentBcrKernel,
+    AotSmemBucketNarrowKernel as AotSmemBucketNarrowKernel,
+    AotSmemBucketWideKernel as AotSmemBucketWideKernel,
+    AotSmemLdltNarrowKernel as AotSmemLdltNarrowKernel,
+    AotSmemLdltWideKernel as AotSmemLdltWideKernel,
+    AotTwistedBtKernel as AotTwistedBtKernel,
     BatchedGemmF32Kernel as BatchedGemmF32Kernel,
     BlockedLdltKernel as BlockedLdltKernel,
-    BlockThomasF32Kernel as BlockThomasF32Kernel,
     BucketedCondenseSchurKernel as BucketedCondenseSchurKernel,
     BucketedRecoveryKernel as BucketedRecoveryKernel,
     FlatBcrBackSubKernel as FlatBcrBackSubKernel,
@@ -17,26 +26,11 @@ from moto_cutedsl.optimizers.fused.kernel import (
     FlatBcrRhsMergeKernel as FlatBcrRhsMergeKernel,
     FlatBcrSchurKernel as FlatBcrSchurKernel,
     FlatBucketGatherF32Kernel as FlatBucketGatherF32Kernel,
-    FlatBucketGatherKernel as FlatBucketGatherKernel,
-    FlatBucketScatterF32Kernel as FlatBucketScatterF32Kernel,
-    FlatBucketScatterKernel as FlatBucketScatterKernel,
-    FusedBcrBackSubKernel as FusedBcrBackSubKernel,
-    FusedBcrSchurKernel as FusedBcrSchurKernel,
     FusedSchurScatterF32Kernel as FusedSchurScatterF32Kernel,
-    MultiCtaPanelTrsmKernel as MultiCtaPanelTrsmKernel,
-    MultiCtaTrailingGemmKernel as MultiCtaTrailingGemmKernel,
-    NodeParallelFusedKernel as NodeParallelFusedKernel,
-    PanelDiagLuKernel as PanelDiagLuKernel,
-    PanelLuTrsmKernel as PanelLuTrsmKernel,
     PersistentBcrF32Kernel as PersistentBcrF32Kernel,
-    PersistentBcrFactorSolveKernel as PersistentBcrFactorSolveKernel,
-    SmemBucketLdltF32Kernel as SmemBucketLdltF32Kernel,
-    SmemBucketLdltWideF32Kernel as SmemBucketLdltWideF32Kernel,
-    SmemLdltMultiRhsF32Kernel as SmemLdltMultiRhsF32Kernel,
-    SmemLdltMultiRhsWideF32Kernel as SmemLdltMultiRhsWideF32Kernel,
+    PersistentHeteroLdltF32Kernel as PersistentHeteroLdltF32Kernel,
+    SmemLdltF32Kernel as SmemLdltF32Kernel,
     SymmetricLdltKernel as SymmetricLdltKernel,
-    TailStateMachineFusedKernel as TailStateMachineFusedKernel,
-    TriSolveKernel as TriSolveKernel,
     TwistedBlockThomasF32Kernel as TwistedBlockThomasF32Kernel,
 )
 from moto_cutedsl.optimizers.fused.model import TileLayoutModel as TileLayoutModel
@@ -45,6 +39,7 @@ from moto_cutedsl.optimizers.fused.spec import (
     CacheBundle,
     CounterAssignment as CounterAssignment,
     EdgeBucketPlan as EdgeBucketPlan,
+    ExecutionDispatchPlan as ExecutionDispatchPlan,
     FusedPipelineSpec as FusedPipelineSpec,
     FusedSolveAdapter as FusedSolveAdapter,
     GraphScheduleSummary,
@@ -68,6 +63,7 @@ from moto_cutedsl.optimizers.fused.workspace import (
 
 __all__ = [
     "CacheBundle",
+    "ExecutionDispatchPlan",
     "GraphScheduleSummary",
     "HardwareSpec",
     "ScheduleAutotuner",

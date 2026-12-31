@@ -68,7 +68,7 @@ flowchart TD
 | `moto_cutedsl.workspace` | `[]` | `OptimizationWorkspace` (`WORLD` / `SOLVER` / `CAPTURE`), `binding_change` |
 | `moto_cutedsl.optimizers.results` | `[]` | `OptimizationResult`, `NodeResult`, `BatchItemResult`, `ConvergenceMetrics`, `OCPGraphResult`, `OCPGraphEdgeResult` |
 | `moto_cutedsl.optimizers.sqp` | `[]` | Sealed CuTe DSL operator (`SqpIpmSpec`, `SqpIpmWorkspace`, `IpmBarrierComponent`, `SqpIpmKernel`) |
-| `moto_cutedsl.optimizers.fused` | `["moto_cutedsl.model"]` | Unified fused/persistent CuTe DSL kernels (`NodeParallelFusedKernel`, `PersistentBcrFactorSolveKernel`, `PanelLuTrsmKernel`, `PanelDiagLuKernel`, `MultiCtaPanelTrsmKernel`, `MultiCtaTrailingGemmKernel`, `TriSolveKernel`, `TailStateMachineFusedKernel`), joint cost-model `ScheduleOptimizer` (`bm`, `fuse_fwd_into_lu`, `lookahead`, `mma_precision`, `use_multi_cta`, `plan_chunks`, `plan_block_op`, `est_total_ms`/`est_hbm_bytes`/`est_sync_count`), `FusedSolveAdapter`, `StructuredBlockOps`, CrossHair `TileLayoutModel` |
+| `moto_cutedsl.optimizers.fused` | `["moto_cutedsl.model"]` | **16 canonical CuTe DSL kernels + 10 `Aot*Kernel` adapters**: `SymmetricLdltKernel`, `BlockedLdltKernel`, `BatchedGemmF32Kernel`, `PersistentBcrF32Kernel`, `TwistedBlockThomasF32Kernel`, `FusedSchurScatterF32Kernel`, `SmemLdltF32Kernel`, `FlatBucketGatherF32Kernel`, `FlatBcrSchurKernel`, `FlatBcrMergeKernel`, `FlatBcrBackSubKernel`, `FlatBcrRhsFwdKernel`, `FlatBcrRhsMergeKernel`, `BucketedCondenseSchurKernel`, `BucketedRecoveryKernel`, `PersistentHeteroLdltF32Kernel`; cross-hardware `HardwareSpec`, `ExecutionDispatchPlan`, `ScheduleOptimizer.plan_dispatch`, `ScheduleAutotuner.tune_dispatch` |
 | `moto_cutedsl.backward_pass` | `["moto_cutedsl.model"]` | Node/edge `RiccatiBackwardPass` (serial `T` levels), vectorized `BlockCyclicElimination` (`(B*T)` Schur assembly + `reduce_batched`, `O(log T)` levels), & 3-stage `(B*P)` batched `HybridRiccatiBceBackwardPass` (`last_stage_levels`) |
 | `moto_cutedsl.rollout` | `[]` | `NullSpaceProjector` + 5 `ForwardRollout` strategies (linear rollouts under unified `SparseLinearAlgebraBackend`; nonlinear keep `DynamicsFunc` callbacks) |
 | `moto_cutedsl.constraint_handling` | `["moto_cutedsl.rollout"]` | Orthogonal `ConstraintHandlingSpec` (`.nullspace_ipm()`, `.pmm()`, `.implicit_pdipm()`, `.piqp()`), `ParamUpdate` (`BarrierUpdate`, `ProximalParamUpdate`, `PmmParamUpdate`, `PiqpParamUpdate`), `FractionToBoundary`, `NullSpaceProjection`, `PmmEquality`, `ExplicitIpm`, `ImplicitIpm`, `PmmInequality` |
@@ -208,3 +208,42 @@ graph TD
 ```
 
 </details>
+
+## 7. Auto-Generated Module Dependency Graph (`tach show --mermaid -o -`)
+
+```mermaid
+graph TD
+    moto_cutedsl["moto_cutedsl"] --> moto_cutedsl_backward_pass["moto_cutedsl.backward_pass"]
+    moto_cutedsl --> moto_cutedsl_model["moto_cutedsl.model"]
+    moto_cutedsl --> moto_cutedsl_optimizers_fused["moto_cutedsl.optimizers.fused"]
+    moto_cutedsl --> moto_cutedsl_optimizers_results["moto_cutedsl.optimizers.results"]
+    moto_cutedsl --> moto_cutedsl_solver["moto_cutedsl.solver"]
+    moto_cutedsl --> moto_cutedsl_workspace["moto_cutedsl.workspace"]
+    moto_cutedsl_model --> moto_cutedsl_spec["moto_cutedsl.spec"]
+    moto_cutedsl_optimizers["moto_cutedsl.optimizers"] --> moto_cutedsl_optimizers_results
+    moto_cutedsl_optimizers_fused --> moto_cutedsl_model
+    moto_cutedsl_backward_pass --> moto_cutedsl_model
+    moto_cutedsl_symbolic["moto_cutedsl.symbolic"] --> moto_cutedsl_model
+    moto_cutedsl_symbolic --> moto_cutedsl_optimizers_fused
+    moto_cutedsl_rollout["moto_cutedsl.rollout"] --> moto_cutedsl_model
+    moto_cutedsl_lqoc["moto_cutedsl.lqoc"] --> moto_cutedsl_backward_pass
+    moto_cutedsl_lqoc --> moto_cutedsl_constraint_handling["moto_cutedsl.constraint_handling"]
+    moto_cutedsl_lqoc --> moto_cutedsl_model
+    moto_cutedsl_lqoc --> moto_cutedsl_optimizers_results
+    moto_cutedsl_lqoc --> moto_cutedsl_optimizers_sqp["moto_cutedsl.optimizers.sqp"]
+    moto_cutedsl_lqoc --> moto_cutedsl_rollout
+    moto_cutedsl_constraint_handling --> moto_cutedsl_model
+    moto_cutedsl_constraint_handling --> moto_cutedsl_rollout
+    moto_cutedsl_globalization["moto_cutedsl.globalization"] --> moto_cutedsl_backward_pass
+    moto_cutedsl_globalization --> moto_cutedsl_constraint_handling
+    moto_cutedsl_globalization --> moto_cutedsl_model
+    moto_cutedsl_globalization --> moto_cutedsl_optimizers_results
+    moto_cutedsl_solver --> moto_cutedsl_backward_pass
+    moto_cutedsl_solver --> moto_cutedsl_constraint_handling
+    moto_cutedsl_solver --> moto_cutedsl_globalization
+    moto_cutedsl_solver --> moto_cutedsl_lqoc
+    moto_cutedsl_solver --> moto_cutedsl_model
+    moto_cutedsl_solver --> moto_cutedsl_optimizers_fused
+    moto_cutedsl_solver --> moto_cutedsl_optimizers_results
+    moto_cutedsl_solver --> moto_cutedsl_optimizers_sqp
+```

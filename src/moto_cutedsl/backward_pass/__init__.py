@@ -7,6 +7,8 @@ from moto_cutedsl.backward_pass.model import (
     BlockCyclicElimination,
     HybridRiccatiBceBackwardPass,
     RiccatiBackwardPass,
+    StackedBucketInput,
+    StackedChainInput,
 )
 
 __all__ = [
@@ -14,4 +16,6 @@ __all__ = [
     "BlockCyclicElimination",
     "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",
+    "StackedBucketInput",
+    "StackedChainInput",
 ]

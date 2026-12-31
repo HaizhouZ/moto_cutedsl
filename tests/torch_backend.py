@@ -78,6 +78,9 @@ class TorchCudaBlockLinalgBackend(BlockLinalgBackend):
     def device_of(self, handle: CuteTensorLike) -> torch.device:
         return unwrap_tensor(handle).device
 
+    def tensor_i32(self, values: list[int], *, device: object) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=device)  # type: ignore[arg-type]
+
     def zeros(self, shape: tuple[int, ...], *, dtype: str, device: object) -> TensorHandle:
         return TensorHandle(torch.zeros(shape, dtype=_DTYPE_MAP[dtype], device=device))  # type: ignore[arg-type]
 

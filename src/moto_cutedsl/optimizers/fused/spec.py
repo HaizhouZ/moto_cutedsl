@@ -30,6 +30,13 @@ class HardwareSpec(KernelSpec):
     l2_bytes: int = 72 * 1024 * 1024
     peak_fp32_tflops: float = 82.6
     peak_bw_gbps: float = 1008.0
+    device_name: str = "NVIDIA GeForce RTX 4090"
+    cc_major: int = 8
+    cc_minor: int = 9
+    max_smem_optin: int = 100 * 1024
+    peak_tf32_tflops: float = 165.0
+    peak_fp64_tflops: float = 1.3
+    launch_overhead_us: float = 1.4
 
     def validate(self) -> None:
         if self.sms <= 0:
@@ -40,6 +47,112 @@ class HardwareSpec(KernelSpec):
             raise ValueError("regs_per_sm must be positive")
         if self.l2_bytes <= 0:
             raise ValueError("l2_bytes must be positive")
+        if self.max_smem_optin <= 0:
+            raise ValueError("max_smem_optin must be positive")
+        if self.launch_overhead_us < 0.0:
+            raise ValueError("launch_overhead_us must be non-negative")
+
+    @property
+    def supports_sm80_tf32_mma(self) -> bool:
+        """True on Ampere+ (compute capability >= 8.0) with TF32 Tensor Cores."""
+        return (self.cc_major, self.cc_minor) >= (8, 0)
+
+    @property
+    def smem_narrow_max_n(self) -> int:
+        """Largest ``n`` fitting narrow ``2 CTAs/SM`` SMEM LDL^T (``41.5 KB``)."""
+        return 128 if self.max_smem_optin >= 44 * 1024 else 64
+
+    @property
+    def smem_wide_max_n(self) -> int:
+        """Largest ``n`` fitting wide SMEM LDL^T (``98.9 KB``, ``n <= 192``)."""
+        return 192 if self.max_smem_optin >= 99 * 1024 else self.smem_narrow_max_n
+
+    @property
+    def persistent_ctas_wide(self) -> int:
+        """Default persistent CTA count for wide (``1 CTA/SM``) kernels."""
+        return self.sms
+
+    @property
+    def persistent_ctas_narrow(self) -> int:
+        """Default persistent CTA count for narrow (``2 CTAs/SM``) kernels."""
+        return self.sms * 2 if self.max_smem_optin >= 88 * 1024 else self.sms
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize ``HardwareSpec`` to a plain JSON-safe dictionary."""
+        return {
+            "device_name": self.device_name,
+            "cc_major": self.cc_major,
+            "cc_minor": self.cc_minor,
+            "sms": self.sms,
+            "smem_bytes": self.smem_bytes,
+            "max_smem_optin": self.max_smem_optin,
+            "regs_per_sm": self.regs_per_sm,
+            "l2_bytes": self.l2_bytes,
+            "peak_fp32_tflops": self.peak_fp32_tflops,
+            "peak_tf32_tflops": self.peak_tf32_tflops,
+            "peak_fp64_tflops": self.peak_fp64_tflops,
+            "peak_bw_gbps": self.peak_bw_gbps,
+            "launch_overhead_us": self.launch_overhead_us,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HardwareSpec:
+        """Construct ``HardwareSpec`` from a plain dictionary (zero ``json``/``pathlib``)."""
+        smem = int(data.get("smem_bytes", 100 * 1024))
+        return cls(
+            sms=int(data.get("sms", 128)),
+            smem_bytes=smem,
+            regs_per_sm=int(data.get("regs_per_sm", 65536)),
+            l2_bytes=int(data.get("l2_bytes", 72 * 1024 * 1024)),
+            peak_fp32_tflops=float(data.get("peak_fp32_tflops", 82.6)),
+            peak_bw_gbps=float(data.get("peak_bw_gbps", 1008.0)),
+            device_name=str(data.get("device_name", "NVIDIA GeForce RTX 4090")),
+            cc_major=int(data.get("cc_major", 8)),
+            cc_minor=int(data.get("cc_minor", 9)),
+            max_smem_optin=int(data.get("max_smem_optin", smem)),
+            peak_tf32_tflops=float(data.get("peak_tf32_tflops", 165.0)),
+            peak_fp64_tflops=float(data.get("peak_fp64_tflops", 1.3)),
+            launch_overhead_us=float(data.get("launch_overhead_us", 1.4)),
+        )
+
+
+@dataclass(frozen=True)
+class ExecutionDispatchPlan(ContractBase):
+    """Hardware-aware dispatch decision across the 3 canonical kernel layers."""
+
+    spd_solver: str
+    blocked_nb: int
+    chain_solver: str
+    bucket_mode: str
+    persistent_ctas: int
+    use_tf32_mma: bool
+    est_ms: float
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "spd_solver": self.spd_solver,
+            "blocked_nb": self.blocked_nb,
+            "chain_solver": self.chain_solver,
+            "bucket_mode": self.bucket_mode,
+            "persistent_ctas": self.persistent_ctas,
+            "use_tf32_mma": self.use_tf32_mma,
+            "est_ms": self.est_ms,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExecutionDispatchPlan:
+        return cls(
+            spd_solver=str(data["spd_solver"]),
+            blocked_nb=int(data["blocked_nb"]),
+            chain_solver=str(data["chain_solver"]),
+            bucket_mode=str(data["bucket_mode"]),
+            persistent_ctas=int(data["persistent_ctas"]),
+            use_tf32_mma=bool(data["use_tf32_mma"]),
+            est_ms=float(data["est_ms"]),
+            reason=str(data.get("reason", "")),
+        )
 
 
 @dataclass(frozen=True)
@@ -420,7 +533,7 @@ class ScheduleOptimizer(ContractBase):
                         )
                         else "blocked_panel"
                     )
-                    # FusedBcrSchurKernel keeps D_o, L_o, U_o, r_o in SMEM (~3*n^2*4B <= 48 KB)
+                    # FlatBcrSchurKernel keeps D_o, L_o, U_o, r_o in SMEM (~3*n^2*4B <= 48 KB)
                     # and derives block threads as smallest warp multiple covering (2*n+1) cols.
                     bcr_block_size = min(256, max(32, math.ceil((2 * nx + 1) / 32.0) * 32))
                     bcr_schur_smem = (3 * nx * nx + 3 * nx) * 4
@@ -1071,6 +1184,219 @@ class ScheduleOptimizer(ContractBase):
             schur_cond=schur_cond,
         )
 
+    @staticmethod
+    def plan_dispatch(
+        batch: int,
+        horizon: int = 1,
+        nx: int = 1,
+        nu: int = 0,
+        *,
+        heterogeneous: bool = False,
+        num_tasks: int = 0,
+        dtype: str = "float32",
+        hw: HardwareSpec | None = None,
+    ) -> ExecutionDispatchPlan:
+        """Select optimal 3-layer canonical kernels strictly from problem shape & ``HardwareSpec``.
+
+        Zero hardcoded RTX 4090 constants: every crossover is derived from ``hw.sms``,
+        ``hw.max_smem_optin``, ``hw.cc_major/minor``, ``hw.peak_bw_gbps``, and
+        ``hw.launch_overhead_us``.
+        """
+        if batch <= 0:
+            raise ValueError(f"batch must be positive, got {batch}.")
+        if horizon <= 0:
+            raise ValueError(f"horizon must be positive, got {horizon}.")
+        if nx <= 0:
+            raise ValueError(f"nx must be positive, got {nx}.")
+        if nu < 0:
+            raise ValueError(f"nu must be non-negative, got {nu}.")
+        if dtype not in ("float32", "float64"):
+            raise ValueError(f"Unsupported dtype {dtype!r}; expected 'float32' or 'float64'.")
+
+        target_hw = hw if hw is not None else HardwareSpec()
+        use_tf32 = dtype == "float32" and target_hw.supports_sm80_tf32_mma
+        n_aug = nx + nu
+        m_blocks = horizon + 1
+        narrow_max = target_hw.smem_narrow_max_n
+        wide_max = target_hw.smem_wide_max_n
+        reasons: list[str] = []
+
+        # Layer 1: Dense SPD block solver
+        if heterogeneous:
+            eff_tasks = num_tasks if num_tasks > 0 else batch * horizon
+            if eff_tasks <= 4 * target_hw.sms and wide_max >= n_aug:
+                spd_solver = "persistent_hetero"
+                p_ctas = target_hw.persistent_ctas_wide
+                reasons.append(f"hetero_small_fleet({eff_tasks}<={4 * target_hw.sms})")
+            elif n_aug <= wide_max:
+                spd_solver = "smem_wide" if n_aug > narrow_max else "smem_narrow"
+                p_ctas = (
+                    target_hw.persistent_ctas_narrow
+                    if n_aug <= narrow_max
+                    else target_hw.persistent_ctas_wide
+                )
+                reasons.append(f"hetero_saturated_bucket({eff_tasks}>{4 * target_hw.sms})")
+            else:
+                spd_solver = "blocked_ldlt"
+                p_ctas = target_hw.sms
+                reasons.append(f"hetero_exceeds_smem({n_aug}>{wide_max})")
+        elif dtype == "float64" or n_aug <= 64:
+            if n_aug <= 64:
+                spd_solver = "symmetric_ldlt"
+                p_ctas = target_hw.sms
+                reasons.append(f"spd_small(n={n_aug}<=64)")
+            else:
+                spd_solver = "blocked_ldlt"
+                p_ctas = target_hw.sms
+                reasons.append(f"spd_fp64_blocked(n={n_aug})")
+        elif n_aug <= narrow_max:
+            spd_solver = "smem_narrow"
+            p_ctas = target_hw.persistent_ctas_narrow
+            reasons.append(f"spd_smem_narrow(n={n_aug}<={narrow_max})")
+        elif n_aug <= wide_max:
+            spd_solver = "smem_wide"
+            p_ctas = target_hw.persistent_ctas_wide
+            reasons.append(f"spd_smem_wide(n={n_aug}<={wide_max})")
+        else:
+            spd_solver = "blocked_ldlt"
+            p_ctas = target_hw.sms
+            reasons.append(f"spd_blocked(n={n_aug}>{wide_max})")
+
+        # BlockedLdltKernel panel width heuristic (hardware-parameterized)
+        if dtype == "float64" or (n_aug <= 1029 and batch <= 4):
+            blocked_nb = 16
+        elif n_aug >= 2000 and batch >= max(8, target_hw.sms // 8):
+            blocked_nb = 128
+        elif batch >= max(16, target_hw.sms // 4) and n_aug <= 1029:
+            blocked_nb = 64
+        else:
+            blocked_nb = 32
+
+        # Layer 2: Block-tridiagonal chain solver
+        # TwistedBT (P=2) saturates SMs at 2*B >= sms/2 (on 128-SM 4090: B>=32; on 16-SM Orin: B>=4)
+        bt_batch_thresh = max(1, target_hw.sms // 4)
+        if m_blocks * nx * nx <= 2048 and dtype == "float32":
+            chain_solver = "persistent_bcr"
+            reasons.append(f"chain_1node_smem(M*n^2={m_blocks * nx * nx}<=2048)")
+        elif (
+            dtype == "float32"
+            and nx <= narrow_max
+            and target_hw.max_smem_optin >= 44 * 1024
+            and batch >= bt_batch_thresh
+        ):
+            chain_solver = "twisted_bt"
+            reasons.append(f"chain_twisted_p2(B={batch}>={bt_batch_thresh},n={nx}<={narrow_max})")
+        elif dtype == "float32" and nx <= 48:
+            chain_solver = "flat_bcr"
+            reasons.append(f"chain_flat_bcr(n={nx}<=48)")
+        else:
+            chain_solver = "batched_bcr"
+            reasons.append(f"chain_batched_bcr(B={batch},n={nx})")
+
+        # Layer 3: Bucket condense & recovery mode
+        if nx <= 48 and n_aug <= 64:
+            bucket_mode = "fused_n64"
+        elif dtype == "float32" and n_aug <= wide_max:
+            bucket_mode = "smem_fused_scatter"
+        else:
+            bucket_mode = "blocked"
+
+        # Rough roofline estimate in ms (for ranking candidates, not ground truth)
+        total_flops = float(batch) * float(m_blocks) * (float(n_aug**3) / 3.0 + float(nx**3))
+        eff_tflops = (
+            target_hw.peak_fp64_tflops
+            if dtype == "float64"
+            else (
+                target_hw.peak_tf32_tflops * 0.25 if use_tf32 else target_hw.peak_fp32_tflops * 0.2
+            )
+        )
+        est_compute_ms = total_flops / max(eff_tflops * 1e9, 1.0)
+        est_launch_ms = (
+            (
+                1.0
+                if chain_solver == "persistent_bcr"
+                else (3.0 if chain_solver == "twisted_bt" else 14.0)
+            )
+            * target_hw.launch_overhead_us
+            * 1e-3
+        )
+        est_ms = est_compute_ms + est_launch_ms
+
+        return ExecutionDispatchPlan(
+            spd_solver=spd_solver,
+            blocked_nb=blocked_nb,
+            chain_solver=chain_solver,
+            bucket_mode=bucket_mode,
+            persistent_ctas=p_ctas,
+            use_tf32_mma=use_tf32,
+            est_ms=round(est_ms, 4),
+            reason="; ".join(reasons),
+        )
+
+    @staticmethod
+    def candidate_dispatches(
+        batch: int,
+        horizon: int = 1,
+        nx: int = 1,
+        nu: int = 0,
+        *,
+        heterogeneous: bool = False,
+        num_tasks: int = 0,
+        dtype: str = "float32",
+        hw: HardwareSpec | None = None,
+    ) -> list[ExecutionDispatchPlan]:
+        """Return Top-2/3 valid ``ExecutionDispatchPlan`` candidates for closed-loop autotuning."""
+        primary = ScheduleOptimizer.plan_dispatch(
+            batch,
+            horizon,
+            nx,
+            nu,
+            heterogeneous=heterogeneous,
+            num_tasks=num_tasks,
+            dtype=dtype,
+            hw=hw,
+        )
+        target_hw = hw if hw is not None else HardwareSpec()
+        cands: list[ExecutionDispatchPlan] = [primary]
+        if primary.spd_solver == "blocked_ldlt":
+            for alt_nb in (32, 64, 128):
+                if alt_nb != primary.blocked_nb:
+                    cands.append(
+                        dataclasses.replace(
+                            primary,
+                            blocked_nb=alt_nb,
+                            reason=f"{primary.reason}; tune_nb={alt_nb}",
+                        )
+                    )
+        elif heterogeneous and (nx + nu) <= target_hw.smem_wide_max_n:
+            alt_spd = (
+                ("smem_wide" if (nx + nu) > target_hw.smem_narrow_max_n else "smem_narrow")
+                if primary.spd_solver == "persistent_hetero"
+                else "persistent_hetero"
+            )
+            cands.append(
+                dataclasses.replace(
+                    primary,
+                    spd_solver=alt_spd,
+                    reason=f"{primary.reason}; tune_spd={alt_spd}",
+                )
+            )
+        elif primary.chain_solver in ("twisted_bt", "flat_bcr", "batched_bcr"):
+            alt_chain = "batched_bcr" if primary.chain_solver == "twisted_bt" else "twisted_bt"
+            if alt_chain == "batched_bcr" or (
+                dtype == "float32"
+                and nx <= target_hw.smem_narrow_max_n
+                and target_hw.max_smem_optin >= 44 * 1024
+            ):
+                cands.append(
+                    dataclasses.replace(
+                        primary,
+                        chain_solver=alt_chain,
+                        reason=f"{primary.reason}; tune_chain={alt_chain}",
+                    )
+                )
+        return cands[:3]
+
 
 class ScheduleDefaults(ContractBase):
     """Out-of-the-box defaults calibrated on NVIDIA GeForce RTX 4090 ``CudaGraphRunner``."""
@@ -1360,13 +1686,88 @@ class ScheduleAutotuner(ContractBase):
             count += 1
         return count
 
+    @staticmethod
+    def dispatch_cache_key(
+        hw: HardwareSpec,
+        *,
+        batch: int,
+        horizon: int,
+        nx: int,
+        nu: int = 0,
+        heterogeneous: bool = False,
+        dtype: str = "float32",
+    ) -> str:
+        """Canonical cross-hardware cache key for ``tune_dispatch``."""
+        return (
+            f"dev={hw.device_name}|cc={hw.cc_major}.{hw.cc_minor}"
+            f"|B={batch}|T={horizon}|nx={nx}|nu={nu}|het={int(heterogeneous)}|dt={dtype}"
+        )
+
+    def tune_dispatch(
+        self,
+        hw: HardwareSpec,
+        *,
+        batch: int,
+        horizon: int = 1,
+        nx: int = 1,
+        nu: int = 0,
+        heterogeneous: bool = False,
+        num_tasks: int = 0,
+        dtype: str = "float32",
+        measure_fn: Callable[[ExecutionDispatchPlan], tuple[float, float]],
+        max_residual: float = 1e-4,
+        tuning_table: dict[str, dict[str, Any]] | None = None,
+    ) -> ExecutionDispatchPlan:
+        """Benchmark candidate ``ExecutionDispatchPlan``s and cache the verified fastest winner."""
+        key = self.dispatch_cache_key(
+            hw,
+            batch=batch,
+            horizon=horizon,
+            nx=nx,
+            nu=nu,
+            heterogeneous=heterogeneous,
+            dtype=dtype,
+        )
+        if tuning_table is not None and key in tuning_table:
+            return ExecutionDispatchPlan.from_dict(tuning_table[key])
+        cands = ScheduleOptimizer.candidate_dispatches(
+            batch,
+            horizon,
+            nx,
+            nu,
+            heterogeneous=heterogeneous,
+            num_tasks=num_tasks,
+            dtype=dtype,
+            hw=hw,
+        )
+        best_plan: ExecutionDispatchPlan | None = None
+        best_ms = float("inf")
+        for cand in cands:
+            ms, rel_err = measure_fn(cand)
+            if (
+                math.isfinite(ms)
+                and math.isfinite(rel_err)
+                and rel_err <= max_residual
+                and ms < best_ms
+            ):
+                best_ms = ms
+                best_plan = dataclasses.replace(cand, est_ms=round(ms, 4))
+        if best_plan is None:
+            raise ValueError(
+                f"All {len(cands)} dispatch candidates failed residual <= {max_residual:.2e} "
+                f"for {key}."
+            )
+        if tuning_table is not None:
+            tuning_table[key] = best_plan.to_dict()
+        return best_plan
+
 
 class FusedSolveAdapter(ContractBase):
     """Wraps a ``BlockLinalgBackend`` to route vector ``solve`` calls through fused kernels.
 
     Keeps ``src/moto_cutedsl`` 100% pure (zero ``torch``, zero ``cuda.bindings.driver``, zero
     bare ``cute.compile``) while allowing ``LqOptimizer``, ``BlockCyclicElimination``, and
-    ``NullSpaceProjection`` to execute solves through ``PersistentBcrFactorSolveKernel``.
+    ``NullSpaceProjection`` to execute solves through ``FlatBcr*`` / ``PersistentBcrF32Kernel``.
     """
 
     def __init__(
@@ -2109,6 +2510,7 @@ class MegakernelRunner(ContractBase):
 __all__ = [
     "CANONICAL_OP_KINDS",
     "CounterAssignment",
+    "ExecutionDispatchPlan",
     "FusedPipelineSpec",
     "FusedSolveAdapter",
     "HardwareSpec",

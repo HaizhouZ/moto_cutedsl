@@ -5,8 +5,11 @@ forbid_circular_dependencies = true
 [[modules]]
 path = "moto_cutedsl"
 depends_on = [
+    "moto_cutedsl.backward_pass",
     "moto_cutedsl.model",
+    "moto_cutedsl.optimizers.fused",
     "moto_cutedsl.optimizers.results",
+    "moto_cutedsl.solver",
     "moto_cutedsl.workspace",
 ]
 
@@ -211,6 +214,8 @@ expose = [
     "BlockCyclicElimination",
     "HybridRiccatiBceBackwardPass",
     "RiccatiBackwardPass",
+    "StackedBucketInput",
+    "StackedChainInput",
 ]
 from = ["moto_cutedsl.backward_pass"]
 
@@ -258,8 +263,19 @@ from = ["moto_cutedsl.globalization"]
 [[interfaces]]
 expose = [
     "BranchlessGpuStateMachine",
+    "CompiledFactorGraph",
+    "FactorConstraint",
+    "FactorExpr",
+    "FactorFieldVar",
+    "FactorGraph",
+    "FactorNode",
+    "FactorSolution",
+    "FactorVar",
+    "FactorVarSeq",
+    "FactorVarSlice",
     "GpuPipelineState",
     "LqOptimizer",
+    "SolverConfig",
 ]
 from = ["moto_cutedsl.solver"]
 
