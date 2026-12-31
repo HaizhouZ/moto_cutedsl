@@ -330,7 +330,7 @@ Pure device-side barrier/positivity helpers (auto-frozen after ``__init__``).
 
 ## `moto_cutedsl.optimizers.fused.kernel`
 
-**63 `@aot_kernel` classes** in `optimizers/fused/kernel.py` (`24` canonical core + `39` shape-inferring `Aot*Kernel` adapters, incl. `AotFusedSocp{Condense,CondenseRhsOnly,RecoverFtb}F64Kernel` and `17` unified factor-reusing / fused Schur-scatter / RHS-assembly / primal-recovery / KKT-IR kernels), **2** in `optimizers/sqp/kernel.py` (`SqpIpmKernel`, `AotSqpIpmF64Kernel`), and **1** in `symbolic/kernel.py` (**66 total `@aot_kernel` classes**, `enforced_modules = ["src/moto_cutedsl"]`).
+**55 `@aot_kernel` classes** in `optimizers/fused/kernel.py` (parameterized FP32/FP64 & narrow/wide single-inheritance bases, incl. `AotFusedSocp{Condense,CondenseRhsOnly,RecoverFtb}F64Kernel` and unified factor-reusing / Schur-scatter / RHS-assembly / primal-recovery / KKT-IR kernels), **2** in `optimizers/sqp/kernel.py` (`SqpIpmKernel`, `AotSqpIpmF64Kernel`), and **1** in `symbolic/kernel.py` (**58 total `@aot_kernel` classes**, `enforced_modules = ["src/moto_cutedsl"]`).
 
 ### Canonical Kernels (16)
 

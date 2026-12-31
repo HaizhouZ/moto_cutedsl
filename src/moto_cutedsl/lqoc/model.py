@@ -108,35 +108,229 @@ class _AotBceRunners(ContractBase):
             raise ValueError(f"compile_fn required to lazily compile {name}")
         return self._compile_fn(name, kernel_cls)
 
-    def ldlt_f64(self, a_mat: Any, b_mat: Any) -> Any:
-        key: tuple[Any, ...] = (
-            "ldlt64",
-            int(a_mat.shape[0]),
-            int(a_mat.shape[1]),
-            int(b_mat.shape[2]),
+    def _cached(self, key: tuple[Any, ...], factory: Any) -> dict[str, Any]:
+        bufs = self._ws.get(key)
+        if bufs is None:
+            bufs = factory()
+            self._ws[key] = bufs
+        return bufs
+
+    def _bucket_factor(
+        self,
+        tag: str,
+        art_name: str,
+        kernel_cls: Any,
+        q_b: Any,
+        r_b: Any,
+        m_b: Any,
+        g_x_b: Any,
+        g_u_b: Any,
+        e_in_x_b: Any,
+        jsrc_b: Any,
+        ju_b: Any,
+        bc: int,
+        nx: int,
+        nu: int,
+    ) -> tuple[Any, Any, Any]:
+        na, kr = nx + nu, 1 + 2 * nx
+        npk = na * (na + 1) // 2
+        bufs = self._cached(
+            (tag, bc, nx, nu),
+            lambda: {
+                "sol": q_b.new_empty((bc, na, kr)),
+                "ld": q_b.new_empty((bc, npk)),
+                "id": q_b.new_empty((bc, na)),
+            },
         )
-        out = self._ws.get(key)
-        if out is None or out.get("out") is None:
-            self._ws[key] = {
-                "out": b_mat.new_empty(
-                    (int(a_mat.shape[0]), int(a_mat.shape[1]), int(b_mat.shape[2]))
-                )
-            }
-        buf = self._ws[key]["out"]
-        self._art_ldlt(a_mat.contiguous(), b_mat.contiguous(), buf, stream=self._stream_box["st"])
-        return buf
+        self._get_art(art_name, kernel_cls)(
+            q_b,
+            r_b,
+            m_b,
+            g_x_b,
+            g_u_b,
+            e_in_x_b,
+            jsrc_b,
+            ju_b,
+            bufs["sol"],
+            bufs["ld"],
+            bufs["id"],
+            stream=self._stream_box["st"],
+        )
+        return bufs["sol"], bufs["ld"], bufs["id"]
+
+    def _ldlt_factor(
+        self, tag: str, art_name: str, kernel_cls: Any, a_mat: Any, b_mat: Any
+    ) -> tuple[Any, Any, Any]:
+        b_sz, n_dim, k_rhs = int(a_mat.shape[0]), int(a_mat.shape[1]), int(b_mat.shape[2])
+        npk = n_dim * (n_dim + 1) // 2
+        bufs = self._cached(
+            (tag, b_sz, n_dim, k_rhs),
+            lambda: {
+                "sol": a_mat.new_empty((b_sz, n_dim, k_rhs)),
+                "ld": a_mat.new_empty((b_sz, npk)),
+                "id": a_mat.new_empty((b_sz, n_dim)),
+            },
+        )
+        self._get_art(art_name, kernel_cls)(
+            a_mat.contiguous(),
+            b_mat.contiguous(),
+            bufs["sol"],
+            bufs["ld"],
+            bufs["id"],
+            stream=self._stream_box["st"],
+        )
+        return bufs["sol"], bufs["ld"], bufs["id"]
+
+    def _ldlt_rhs(
+        self, tag: str, art_name: str, kernel_cls: Any, ld_pack: Any, inv_d: Any, g_in: Any
+    ) -> Any:
+        b_sz, n_dim = int(g_in.shape[0]), int(g_in.shape[1])
+        bufs = self._cached((tag, b_sz, n_dim), lambda: {"out": g_in.new_empty((b_sz, n_dim))})
+        self._get_art(art_name, kernel_cls)(
+            ld_pack, inv_d, g_in.contiguous(), bufs["out"], stream=self._stream_box["st"]
+        )
+        return bufs["out"]
+
+    def _tbt_factor(
+        self, tag: str, art_name: str, kernel_cls: Any, d: Any, l_m: Any, u_m: Any, r_v: Any
+    ) -> tuple[Any, dict[str, Any]]:
+        b_sz, m_len, n_dim = int(d.shape[0]), int(d.shape[1]), int(d.shape[2])
+        npk = n_dim * (n_dim + 1) // 2
+        bufs = self._cached(
+            (tag, b_sz, m_len, n_dim),
+            lambda: {
+                "w": d.new_empty((b_sz, m_len, n_dim, n_dim)),
+                "y": r_v.new_empty((b_sz, m_len, n_dim)),
+                "md": d.new_empty((b_sz, 2, n_dim, n_dim)),
+                "mr": r_v.new_empty((b_sz, 2, n_dim)),
+                "ld": d.new_empty((b_sz, m_len, npk)),
+                "id": d.new_empty((b_sz, m_len, n_dim)),
+                "xo": r_v.new_empty((b_sz, m_len, n_dim)),
+                "l": l_m,
+                "u": u_m,
+            },
+        )
+        l_c, u_c = l_m.contiguous(), u_m.contiguous()
+        bufs["l"], bufs["u"] = l_c, u_c
+        self._get_art(art_name, kernel_cls)(
+            d.contiguous(),
+            l_c,
+            u_c,
+            r_v.contiguous(),
+            bufs["w"],
+            bufs["y"],
+            bufs["md"],
+            bufs["mr"],
+            bufs["ld"],
+            bufs["id"],
+            bufs["xo"],
+            stream=self._stream_box["st"],
+        )
+        return bufs["xo"], bufs
+
+    def _tbt_rhs(self, art_name: str, kernel_cls: Any, bufs: dict[str, Any], r_v: Any) -> Any:
+        self._get_art(art_name, kernel_cls)(
+            bufs["l"],
+            bufs["u"],
+            bufs["ld"],
+            bufs["id"],
+            bufs["w"],
+            r_v.contiguous(),
+            bufs["y"],
+            bufs["mr"],
+            bufs["xo"],
+            stream=self._stream_box["st"],
+        )
+        return bufs["xo"]
+
+    def _asm_rhs(
+        self,
+        tag: str,
+        art_name: str,
+        kernel_cls: Any,
+        jsrc: Any,
+        ju: Any,
+        e_in_x: Any,
+        e_in_term: Any,
+        hinv_g_s: Any,
+        hinv_g_t: Any,
+        res_e: Any,
+        r_init: Any,
+        m_blocks: int,
+    ) -> Any:
+        b_sz, nx = int(jsrc.shape[0]), int(jsrc.shape[2])
+        bufs = self._cached(
+            (tag, b_sz, m_blocks, nx), lambda: {"rhs": jsrc.new_empty((b_sz, m_blocks, nx))}
+        )
+        self._get_art(art_name, kernel_cls)(
+            jsrc,
+            ju,
+            e_in_x,
+            e_in_term,
+            hinv_g_s,
+            hinv_g_t,
+            res_e,
+            r_init,
+            bufs["rhs"],
+            stream=self._stream_box["st"],
+        )
+        return bufs["rhs"]
+
+    def _rec_primal(
+        self,
+        tag: str,
+        art_name: str,
+        kernel_cls: Any,
+        hinv_g_s: Any,
+        hinv_in_s: Any,
+        hinv_out_s: Any,
+        hinv_g_t: Any,
+        hinv_in_term: Any,
+        lam_all: Any,
+        nu: int,
+    ) -> tuple[Any, Any, Any]:
+        b_sz, h_len, nx = int(hinv_g_s.shape[0]), int(hinv_g_s.shape[1]), int(hinv_g_t.shape[1])
+        bufs = self._cached(
+            (tag, b_sz, h_len, nx, nu),
+            lambda: {
+                "dx": hinv_g_s.new_empty((b_sz, h_len, nx)),
+                "du": hinv_g_s.new_empty((b_sz, h_len, nu)),
+                "dxt": hinv_g_s.new_empty((b_sz, nx)),
+            },
+        )
+        self._get_art(art_name, kernel_cls)(
+            hinv_g_s,
+            hinv_in_s,
+            hinv_out_s,
+            hinv_g_t,
+            hinv_in_term,
+            lam_all,
+            bufs["dx"],
+            bufs["du"],
+            bufs["dxt"],
+            stream=self._stream_box["st"],
+        )
+        return bufs["dx"], bufs["du"], bufs["dxt"]
+
+    def ldlt_f64(self, a_mat: Any, b_mat: Any) -> Any:
+        b_sz, n_dim, k_rhs = int(a_mat.shape[0]), int(a_mat.shape[1]), int(b_mat.shape[2])
+        bufs = self._cached(
+            ("ldlt64", b_sz, n_dim, k_rhs),
+            lambda: {"out": b_mat.new_empty((b_sz, n_dim, k_rhs))},
+        )
+        self._art_ldlt(
+            a_mat.contiguous(), b_mat.contiguous(), bufs["out"], stream=self._stream_box["st"]
+        )
+        return bufs["out"]
 
     def smem_ldlt_f32(self, a_mat: Any, b_rhs: Any) -> Any:
         squeezed = b_rhs.ndim == 2
         b_3d = b_rhs.unsqueeze(-1) if squeezed else b_rhs
-        b_sz = int(a_mat.shape[0])
-        n_dim = int(a_mat.shape[1])
-        k_rhs = int(b_3d.shape[2])
-        key: tuple[Any, ...] = ("smem_ldlt32", b_sz, n_dim, k_rhs)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {"out": a_mat.new_empty((b_sz, n_dim, k_rhs))}
-            self._ws[key] = bufs
+        b_sz, n_dim, k_rhs = int(a_mat.shape[0]), int(a_mat.shape[1]), int(b_3d.shape[2])
+        bufs = self._cached(
+            ("smem_ldlt32", b_sz, n_dim, k_rhs),
+            lambda: {"out": a_mat.new_empty((b_sz, n_dim, k_rhs))},
+        )
         art = (
             self._get_art("smem_ldlt_narrow_f32", AotSmemLdltNarrowKernel)
             if n_dim <= 128
@@ -151,18 +345,9 @@ class _AotBceRunners(ContractBase):
         )
 
     def pbcr_f32(self, d: Any, l_m: Any, u_m: Any, r_v: Any) -> Any:
-        key: tuple[Any, ...] = (
-            "pbcr32",
-            int(r_v.shape[0]),
-            int(r_v.shape[1]),
-            int(r_v.shape[2]),
-        )
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {"x_out": r_v.new_empty(tuple(int(s) for s in r_v.shape))}
-            self._ws[key] = bufs
-        art = self._get_art("persistent_bcr_f32", AotPersistentBcrKernel)
-        art(
+        shape = tuple(int(s) for s in r_v.shape)
+        bufs = self._cached(("pbcr32", *shape), lambda: {"x_out": r_v.new_empty(shape)})
+        self._get_art("persistent_bcr_f32", AotPersistentBcrKernel)(
             d.contiguous(),
             l_m.contiguous(),
             u_m.contiguous(),
@@ -194,8 +379,7 @@ class _AotBceRunners(ContractBase):
         nu: int,
     ) -> None:
         _ = (batch, cnt, m_blocks, offset, has_init, nx, nu)
-        art = self._get_art("fused_schur_scatter_f32", AotFusedSchurScatterKernel)
-        art(
+        self._get_art("fused_schur_scatter_f32", AotFusedSchurScatterKernel)(
             jsrc_b.contiguous(),
             ju_b.contiguous(),
             e_in_x_b.contiguous(),
@@ -213,17 +397,16 @@ class _AotBceRunners(ContractBase):
     def tbt_f32(
         self, d: Any, l_m: Any, u_m: Any, r_v: Any, batch: int, m_len: int, n_dim: int
     ) -> Any:
-        key: tuple[Any, ...] = ("tbt32", batch, m_len, n_dim)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
+        bufs = self._cached(
+            ("tbt32", batch, m_len, n_dim),
+            lambda: {
                 "w": d.new_empty((batch, m_len, n_dim, n_dim)),
                 "y": r_v.new_empty((batch, m_len, n_dim)),
                 "md": d.new_empty((batch, 2, n_dim, n_dim)),
                 "mr": r_v.new_empty((batch, 2, n_dim)),
                 "xo": r_v.new_empty((batch, m_len, n_dim)),
-            }
-            self._ws[key] = bufs
+            },
+        )
         self._art_tbt(
             d.contiguous(),
             l_m.contiguous(),
@@ -252,24 +435,27 @@ class _AotBceRunners(ContractBase):
         nx: int,
         nu: int,
     ) -> tuple[Any, Any, Any]:
-        na = nx + nu
-        kr = 1 + 2 * nx
-        npk = na * (na + 1) // 2
-        key: tuple[Any, ...] = ("bkt_fac32", bc, nx, nu)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "sol": q_b.new_empty((bc, na, kr)),
-                "ld": q_b.new_empty((bc, npk)),
-                "id": q_b.new_empty((bc, na)),
-            }
-            self._ws[key] = bufs
-        art = (
-            self._get_art("bkt_fac_narrow_f32", AotSmemBucketFactorNarrowKernel)
-            if na <= 128
-            else self._get_art("bkt_fac_wide_f32", AotSmemBucketFactorWideKernel)
-        )
-        art(
+        if nx + nu <= 128:
+            return self._bucket_factor(
+                "bkt_fac32",
+                "bkt_fac_narrow_f32",
+                AotSmemBucketFactorNarrowKernel,
+                q_b,
+                r_b,
+                m_b,
+                g_x_b,
+                g_u_b,
+                e_in_x_b,
+                jsrc_b,
+                ju_b,
+                bc,
+                nx,
+                nu,
+            )
+        return self._bucket_factor(
+            "bkt_fac32",
+            "bkt_fac_wide_f32",
+            AotSmemBucketFactorWideKernel,
             q_b,
             r_b,
             m_b,
@@ -278,206 +464,46 @@ class _AotBceRunners(ContractBase):
             e_in_x_b,
             jsrc_b,
             ju_b,
-            bufs["sol"],
-            bufs["ld"],
-            bufs["id"],
-            stream=self._stream_box["st"],
+            bc,
+            nx,
+            nu,
         )
-        return bufs["sol"], bufs["ld"], bufs["id"]
 
     def smem_ldlt_factor(self, a_mat: Any, b_mat: Any) -> tuple[Any, Any, Any]:
-        b_sz = int(a_mat.shape[0])
-        n_dim = int(a_mat.shape[1])
-        k_rhs = int(b_mat.shape[2])
-        npk = n_dim * (n_dim + 1) // 2
-        key: tuple[Any, ...] = ("ldlt_fac32", b_sz, n_dim, k_rhs)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "sol": a_mat.new_empty((b_sz, n_dim, k_rhs)),
-                "ld": a_mat.new_empty((b_sz, npk)),
-                "id": a_mat.new_empty((b_sz, n_dim)),
-            }
-            self._ws[key] = bufs
-        art = self._get_art("smem_ldlt_fac_f32", AotSmemLdltFactorF32Kernel)
-        art(
-            a_mat.contiguous(),
-            b_mat.contiguous(),
-            bufs["sol"],
-            bufs["ld"],
-            bufs["id"],
-            stream=self._stream_box["st"],
+        return self._ldlt_factor(
+            "ldlt_fac32", "smem_ldlt_fac_f32", AotSmemLdltFactorF32Kernel, a_mat, b_mat
         )
-        return bufs["sol"], bufs["ld"], bufs["id"]
 
     def smem_ldlt_rhs_f32(self, ld_pack: Any, inv_d: Any, g_in: Any) -> Any:
-        b_sz = int(g_in.shape[0])
-        n_dim = int(g_in.shape[1])
-        key: tuple[Any, ...] = ("ldlt_rhs32", b_sz, n_dim)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {"out": g_in.new_empty((b_sz, n_dim))}
-            self._ws[key] = bufs
-        art = self._get_art("smem_ldlt_rhs_f32", AotSmemLdltRhsOnlyF32Kernel)
-        art(
-            ld_pack,
-            inv_d,
-            g_in.contiguous(),
-            bufs["out"],
-            stream=self._stream_box["st"],
+        return self._ldlt_rhs(
+            "ldlt_rhs32", "smem_ldlt_rhs_f32", AotSmemLdltRhsOnlyF32Kernel, ld_pack, inv_d, g_in
         )
-        return bufs["out"]
 
     def ldlt_factor_f64(self, a_mat: Any, b_mat: Any) -> tuple[Any, Any, Any]:
-        bt = int(a_mat.shape[0])
-        n_dim = int(a_mat.shape[1])
-        k_rhs = int(b_mat.shape[2])
-        npk = n_dim * (n_dim + 1) // 2
-        key: tuple[Any, ...] = ("ldlt_fac64", bt, n_dim, k_rhs)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "sol": a_mat.new_empty((bt, n_dim, k_rhs)),
-                "ld": a_mat.new_empty((bt, npk)),
-                "id": a_mat.new_empty((bt, n_dim)),
-            }
-            self._ws[key] = bufs
-        art = self._get_art("sym_ldlt_fac_f64", AotSymmetricLdltFactorF64Kernel)
-        art(
-            a_mat.contiguous(),
-            b_mat.contiguous(),
-            bufs["sol"],
-            bufs["ld"],
-            bufs["id"],
-            stream=self._stream_box["st"],
+        return self._ldlt_factor(
+            "ldlt_fac64", "sym_ldlt_fac_f64", AotSymmetricLdltFactorF64Kernel, a_mat, b_mat
         )
-        return bufs["sol"], bufs["ld"], bufs["id"]
 
     def ldlt_rhs_f64(self, ld_pack: Any, inv_d: Any, g_in: Any) -> Any:
-        bt = int(g_in.shape[0])
-        n_dim = int(g_in.shape[1])
-        key: tuple[Any, ...] = ("ldlt_rhs64", bt, n_dim)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {"out": g_in.new_empty((bt, n_dim))}
-            self._ws[key] = bufs
-        art = self._get_art("sym_ldlt_rhs_f64", AotSymmetricLdltRhsOnlyF64Kernel)
-        art(ld_pack, inv_d, g_in.contiguous(), bufs["out"], stream=self._stream_box["st"])
-        return bufs["out"]
+        return self._ldlt_rhs(
+            "ldlt_rhs64", "sym_ldlt_rhs_f64", AotSymmetricLdltRhsOnlyF64Kernel, ld_pack, inv_d, g_in
+        )
 
     def tbt_factor_f32(self, d: Any, l_m: Any, u_m: Any, r_v: Any) -> tuple[Any, dict[str, Any]]:
-        b_sz = int(d.shape[0])
-        m_len = int(d.shape[1])
-        n_dim = int(d.shape[2])
-        npk = n_dim * (n_dim + 1) // 2
-        key: tuple[Any, ...] = ("tbt_fac32", b_sz, m_len, n_dim)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "w": d.new_empty((b_sz, m_len, n_dim, n_dim)),
-                "y": r_v.new_empty((b_sz, m_len, n_dim)),
-                "md": d.new_empty((b_sz, 2, n_dim, n_dim)),
-                "mr": r_v.new_empty((b_sz, 2, n_dim)),
-                "ld": d.new_empty((b_sz, m_len, npk)),
-                "id": d.new_empty((b_sz, m_len, n_dim)),
-                "xo": r_v.new_empty((b_sz, m_len, n_dim)),
-                "l": l_m,
-                "u": u_m,
-            }
-            self._ws[key] = bufs
-        l_c = l_m.contiguous()
-        u_c = u_m.contiguous()
-        bufs["l"] = l_c
-        bufs["u"] = u_c
-        art = self._get_art("tbt_fac_f32", AotTwistedBtFactorKernel)
-        art(
-            d.contiguous(),
-            l_c,
-            u_c,
-            r_v.contiguous(),
-            bufs["w"],
-            bufs["y"],
-            bufs["md"],
-            bufs["mr"],
-            bufs["ld"],
-            bufs["id"],
-            bufs["xo"],
-            stream=self._stream_box["st"],
+        return self._tbt_factor(
+            "tbt_fac32", "tbt_fac_f32", AotTwistedBtFactorKernel, d, l_m, u_m, r_v
         )
-        return bufs["xo"], bufs
 
     def tbt_rhs_f32(self, bufs: dict[str, Any], r_v: Any) -> Any:
-        art = self._get_art("tbt_rhs_f32", AotTwistedBtRhsOnlyKernel)
-        art(
-            bufs["l"],
-            bufs["u"],
-            bufs["ld"],
-            bufs["id"],
-            bufs["w"],
-            r_v.contiguous(),
-            bufs["y"],
-            bufs["mr"],
-            bufs["xo"],
-            stream=self._stream_box["st"],
-        )
-        return bufs["xo"]
+        return self._tbt_rhs("tbt_rhs_f32", AotTwistedBtRhsOnlyKernel, bufs, r_v)
 
     def tbt_factor_f64(self, d: Any, l_m: Any, u_m: Any, r_v: Any) -> tuple[Any, dict[str, Any]]:
-        b_sz = int(d.shape[0])
-        m_len = int(d.shape[1])
-        n_dim = int(d.shape[2])
-        npk = n_dim * (n_dim + 1) // 2
-        key: tuple[Any, ...] = ("tbt_fac64", b_sz, m_len, n_dim)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "w": d.new_empty((b_sz, m_len, n_dim, n_dim)),
-                "y": r_v.new_empty((b_sz, m_len, n_dim)),
-                "md": d.new_empty((b_sz, 2, n_dim, n_dim)),
-                "mr": r_v.new_empty((b_sz, 2, n_dim)),
-                "ld": d.new_empty((b_sz, m_len, npk)),
-                "id": d.new_empty((b_sz, m_len, n_dim)),
-                "xo": r_v.new_empty((b_sz, m_len, n_dim)),
-                "l": l_m,
-                "u": u_m,
-            }
-            self._ws[key] = bufs
-        l_c = l_m.contiguous()
-        u_c = u_m.contiguous()
-        bufs["l"] = l_c
-        bufs["u"] = u_c
-        art = self._get_art("tbt_fac_f64", AotTwistedBtFactorF64Kernel)
-        art(
-            d.contiguous(),
-            l_c,
-            u_c,
-            r_v.contiguous(),
-            bufs["w"],
-            bufs["y"],
-            bufs["md"],
-            bufs["mr"],
-            bufs["ld"],
-            bufs["id"],
-            bufs["xo"],
-            stream=self._stream_box["st"],
+        return self._tbt_factor(
+            "tbt_fac64", "tbt_fac_f64", AotTwistedBtFactorF64Kernel, d, l_m, u_m, r_v
         )
-        return bufs["xo"], bufs
 
     def tbt_rhs_f64(self, bufs: dict[str, Any], r_v: Any) -> Any:
-        art = self._get_art("tbt_rhs_f64", AotTwistedBtRhsOnlyF64Kernel)
-        art(
-            bufs["l"],
-            bufs["u"],
-            bufs["ld"],
-            bufs["id"],
-            bufs["w"],
-            r_v.contiguous(),
-            bufs["y"],
-            bufs["mr"],
-            bufs["xo"],
-            stream=self._stream_box["st"],
-        )
-        return bufs["xo"]
+        return self._tbt_rhs("tbt_rhs_f64", AotTwistedBtRhsOnlyF64Kernel, bufs, r_v)
 
     def kkt_res_f64(
         self,
@@ -503,10 +529,8 @@ class _AotBceRunners(ContractBase):
         dx_term: Any,
         lam_all: Any,
     ) -> tuple[Any, Any, Any, Any, Any, Any]:
-        b_sz = int(q_mat.shape[0])
-        h_len = int(q_mat.shape[1])
-        nx = int(q_mat.shape[2])
-        nu = int(r_mat.shape[2])
+        b_sz, h_len = int(q_mat.shape[0]), int(q_mat.shape[1])
+        nx, nu = int(q_mat.shape[2]), int(r_mat.shape[2])
         key: tuple[Any, ...] = (
             "kkt_res64",
             b_sz,
@@ -518,6 +542,7 @@ class _AotBceRunners(ContractBase):
             int(has_init),
             int(has_term),
         )
+
         bufs = self._ws.get(key)
         if bufs is None:
             reg_b = q_mat.new_empty((2,))
@@ -537,8 +562,7 @@ class _AotBceRunners(ContractBase):
                 "rt": q_mat.new_empty((b_sz, nx)),
             }
             self._ws[key] = bufs
-        art = self._get_art("kkt_res_f64", AotKktResidualF64Kernel)
-        art(
+        self._get_art("kkt_res_f64", AotKktResidualF64Kernel)(
             q_mat,
             r_mat,
             m_mat,
@@ -582,20 +606,10 @@ class _AotBceRunners(ContractBase):
         nx: int,
         nu: int,
     ) -> tuple[Any, Any, Any]:
-        na = nx + nu
-        kr = 1 + 2 * nx
-        npk = na * (na + 1) // 2
-        key: tuple[Any, ...] = ("bkt_fac64", bc, nx, nu)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "sol": q_b.new_empty((bc, na, kr)),
-                "ld": q_b.new_empty((bc, npk)),
-                "id": q_b.new_empty((bc, na)),
-            }
-            self._ws[key] = bufs
-        art = self._get_art("bkt_fac_f64", AotSmemBucketFactorF64Kernel)
-        art(
+        return self._bucket_factor(
+            "bkt_fac64",
+            "bkt_fac_f64",
+            AotSmemBucketFactorF64Kernel,
             q_b,
             r_b,
             m_b,
@@ -604,12 +618,10 @@ class _AotBceRunners(ContractBase):
             e_in_x_b,
             jsrc_b,
             ju_b,
-            bufs["sol"],
-            bufs["ld"],
-            bufs["id"],
-            stream=self._stream_box["st"],
+            bc,
+            nx,
+            nu,
         )
-        return bufs["sol"], bufs["ld"], bufs["id"]
 
     def fss_f64(
         self,
@@ -624,8 +636,7 @@ class _AotBceRunners(ContractBase):
         r_in_all: Any,
         u_all: Any,
     ) -> None:
-        art = self._get_art("fused_schur_scatter_f64", AotFusedSchurScatterF64Kernel)
-        art(
+        self._get_art("fused_schur_scatter_f64", AotFusedSchurScatterF64Kernel)(
             jsrc_b,
             ju_b,
             e_in_x_b,
@@ -651,15 +662,10 @@ class _AotBceRunners(ContractBase):
         r_init: Any,
         m_blocks: int,
     ) -> Any:
-        b_sz = int(jsrc.shape[0])
-        nx = int(jsrc.shape[2])
-        key: tuple[Any, ...] = ("asm_rhs64", b_sz, m_blocks, nx)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {"rhs": jsrc.new_empty((b_sz, m_blocks, nx))}
-            self._ws[key] = bufs
-        art = self._get_art("bce_asm_rhs_f64", AotBceAssembleRhsF64Kernel)
-        art(
+        return self._asm_rhs(
+            "asm_rhs64",
+            "bce_asm_rhs_f64",
+            AotBceAssembleRhsF64Kernel,
             jsrc,
             ju,
             e_in_x,
@@ -668,10 +674,8 @@ class _AotBceRunners(ContractBase):
             hinv_g_t,
             res_e,
             r_init,
-            bufs["rhs"],
-            stream=self._stream_box["st"],
+            m_blocks,
         )
-        return bufs["rhs"]
 
     def bce_assemble_rhs_f32(
         self,
@@ -685,15 +689,10 @@ class _AotBceRunners(ContractBase):
         r_init: Any,
         m_blocks: int,
     ) -> Any:
-        b_sz = int(jsrc.shape[0])
-        nx = int(jsrc.shape[2])
-        key: tuple[Any, ...] = ("asm_rhs32", b_sz, m_blocks, nx)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {"rhs": jsrc.new_empty((b_sz, m_blocks, nx))}
-            self._ws[key] = bufs
-        art = self._get_art("bce_asm_rhs_f32", AotBceAssembleRhsF32Kernel)
-        art(
+        return self._asm_rhs(
+            "asm_rhs32",
+            "bce_asm_rhs_f32",
+            AotBceAssembleRhsF32Kernel,
             jsrc,
             ju,
             e_in_x,
@@ -702,10 +701,8 @@ class _AotBceRunners(ContractBase):
             hinv_g_t,
             res_e,
             r_init,
-            bufs["rhs"],
-            stream=self._stream_box["st"],
+            m_blocks,
         )
-        return bufs["rhs"]
 
     def bce_recover_primal_f64(
         self,
@@ -717,32 +714,18 @@ class _AotBceRunners(ContractBase):
         lam_all: Any,
         nu: int,
     ) -> tuple[Any, Any, Any]:
-        b_sz = int(hinv_g_s.shape[0])
-        h_len = int(hinv_g_s.shape[1])
-        nx = int(hinv_g_t.shape[1])
-        key: tuple[Any, ...] = ("rec_p64", b_sz, h_len, nx, nu)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "dx": hinv_g_s.new_empty((b_sz, h_len, nx)),
-                "du": hinv_g_s.new_empty((b_sz, h_len, nu)),
-                "dxt": hinv_g_s.new_empty((b_sz, nx)),
-            }
-            self._ws[key] = bufs
-        art = self._get_art("bce_rec_p_f64", AotBceRecoverPrimalF64Kernel)
-        art(
+        return self._rec_primal(
+            "rec_p64",
+            "bce_rec_p_f64",
+            AotBceRecoverPrimalF64Kernel,
             hinv_g_s,
             hinv_in_s,
             hinv_out_s,
             hinv_g_t,
             hinv_in_term,
             lam_all,
-            bufs["dx"],
-            bufs["du"],
-            bufs["dxt"],
-            stream=self._stream_box["st"],
+            nu,
         )
-        return bufs["dx"], bufs["du"], bufs["dxt"]
 
     def bce_recover_primal_f32(
         self,
@@ -754,32 +737,18 @@ class _AotBceRunners(ContractBase):
         lam_all: Any,
         nu: int,
     ) -> tuple[Any, Any, Any]:
-        b_sz = int(hinv_g_s.shape[0])
-        h_len = int(hinv_g_s.shape[1])
-        nx = int(hinv_g_t.shape[1])
-        key: tuple[Any, ...] = ("rec_p32", b_sz, h_len, nx, nu)
-        bufs = self._ws.get(key)
-        if bufs is None:
-            bufs = {
-                "dx": hinv_g_s.new_empty((b_sz, h_len, nx)),
-                "du": hinv_g_s.new_empty((b_sz, h_len, nu)),
-                "dxt": hinv_g_s.new_empty((b_sz, nx)),
-            }
-            self._ws[key] = bufs
-        art = self._get_art("bce_rec_p_f32", AotBceRecoverPrimalF32Kernel)
-        art(
+        return self._rec_primal(
+            "rec_p32",
+            "bce_rec_p_f32",
+            AotBceRecoverPrimalF32Kernel,
             hinv_g_s,
             hinv_in_s,
             hinv_out_s,
             hinv_g_t,
             hinv_in_term,
             lam_all,
-            bufs["dx"],
-            bufs["du"],
-            bufs["dxt"],
-            stream=self._stream_box["st"],
+            nu,
         )
-        return bufs["dx"], bufs["du"], bufs["dxt"]
 
 
 class _BackendOps(ContractBase):
@@ -2946,54 +2915,19 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             "r_term": nodes[t].r_term.double().contiguous() if nodes[t].has_term_anchor else None,
         }
 
-    def run_stacked_ipm_graph_step(
+    def _run_stacked_stationarity(
         self,
         stk: dict[str, Any],
+        ws: dict[str, Any],
         s_3d: Any,
         z_3d: Any,
         mu: Any,
-        *,
-        mehrotra: bool,
-        primal_reg: float = 1e-10,
-        dual_reg: float = 1e-10,
         stream: CuteStreamLike,
-    ) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
-        """Unified zero-``cat``, zero-``.item()``, ``SYNCS=0`` stacked AOT IPM step.
-
-        Runs:
-        1. ``AotFusedIpmStationarityF64Kernel`` (1 launch)
-        2. ``AotFusedIpmCondenseF64Kernel`` (1 launch)
-        3. ``BlockCyclicElimination.factor_and_solve_stacked`` (``AotSymmetricLdltF64Kernel`` +
-           ``AotTwistedBtKernel`` + FP64 IR, zero ``bk.cat`` over ``T``)
-        4. ``AotFusedIpmRecoverFtbF64Kernel`` (1 launch)
-        5. (Mehrotra) ``AotFusedIpmCondenseRhsOnlyF64Kernel`` + ``solve_stacked_with_factors`` +
-           ``AotFusedIpmRecoverFtbF64Kernel`` (0 Hessian work, 0 refactorizations!)
-        6. (Gondzio MCC) branchless per-batch ``.where`` loop (0 extra factorizations!)
-
-        Returns ``(dx_all, du_all, dx_term, lam_all, ds_all, dz_all, ap, ad)``.
-        """
-        bp = self._backward_pass
-        assert isinstance(bp, BlockCyclicElimination)
-        b = self._batch_size
-        t = int(stk["q_mat"].shape[1])
-        nx = int(stk["q_mat"].shape[2])
-        nu = int(stk["r_mat"].shape[2])
-        ni = int(s_3d.shape[2])
-        ws = self._ensure_fused_ws(b, t, nx, nu, ni, s_3d)
-        rho_f = (
-            self._row_rho_vec.double().contiguous()
-            if self._row_rho_vec is not None
-            else ws["rho_zero"]
-        )
+    ) -> None:
+        """Single source of truth for stacked stationarity + barrier KKT error evaluation."""
         li_f = stk["lam_init"] if stk["lam_init"] is not None else ws["zero_init"]
         lt_f = stk["lam_term"] if stk["lam_term"] is not None else ws["zero_term"]
-
-        stat_art = self._get_ipm_aot("ipm_stat_f64", AotFusedIpmStationarityF64Kernel)
-        cond_art = self._get_ipm_aot("ipm_cond_f64", AotFusedIpmCondenseF64Kernel)
-        rhs_art = self._get_ipm_aot("ipm_rhs_f64", AotFusedIpmCondenseRhsOnlyF64Kernel)
-        rec_art = self._get_ipm_aot("ipm_rec_f64", AotFusedIpmRecoverFtbF64Kernel)
-
-        stat_art(
+        self._get_ipm_aot("ipm_stat_f64", AotFusedIpmStationarityF64Kernel)(
             stk["q_vec"],
             stk["r_vec"],
             stk["q_term_vec"],
@@ -3011,11 +2945,42 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
             ws["rx_term"],
             stream=stream,
         )
-        mu_3d = mu.double().view(b, 1, 1)
         if self._barrier.requires_barrier_kkt_err():
             self._last_barrier_kkt_err = self._compute_stacked_barrier_kkt_err(
                 stk, ws, s_3d, z_3d, mu
             )
+
+    def run_stacked_ipm_graph_step(
+        self,
+        stk: dict[str, Any],
+        s_3d: Any,
+        z_3d: Any,
+        mu: Any,
+        *,
+        mehrotra: bool,
+        primal_reg: float = 1e-10,
+        dual_reg: float = 1e-10,
+        stream: CuteStreamLike,
+    ) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
+        """Unified zero-``cat``, zero-``.item()``, ``SYNCS=0`` stacked AOT IPM step."""
+        bp = self._backward_pass
+        assert isinstance(bp, BlockCyclicElimination)
+        b = self._batch_size
+        t = int(stk["q_mat"].shape[1])
+        nx = int(stk["q_mat"].shape[2])
+        nu = int(stk["r_mat"].shape[2])
+        ni = int(s_3d.shape[2])
+        ws = self._ensure_fused_ws(b, t, nx, nu, ni, s_3d)
+        rho_f = (
+            self._row_rho_vec.double().contiguous()
+            if self._row_rho_vec is not None
+            else ws["rho_zero"]
+        )
+        cond_art = self._get_ipm_aot("ipm_cond_f64", AotFusedIpmCondenseF64Kernel)
+        rhs_art = self._get_ipm_aot("ipm_rhs_f64", AotFusedIpmCondenseRhsOnlyF64Kernel)
+        rec_art = self._get_ipm_aot("ipm_rec_f64", AotFusedIpmRecoverFtbF64Kernel)
+        self._run_stacked_stationarity(stk, ws, s_3d, z_3d, mu, stream)
+        mu_3d = mu.double().view(b, 1, 1)
         rc_init = (s_3d * z_3d).contiguous() if mehrotra else (s_3d * z_3d - mu_3d).contiguous()
         cond_art(
             stk["q_mat"],
@@ -3387,28 +3352,7 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         nx = int(stk["q_mat"].shape[2])
         nu = int(stk["r_mat"].shape[2])
         ws = self._ensure_fused_ws(b, t, nx, nu, ni_st, s_3d)
-        li_f = stk["lam_init"] if stk["lam_init"] is not None else ws["zero_init"]
-        lt_f = stk["lam_term"] if stk["lam_term"] is not None else ws["zero_term"]
-
-        stat_art = self._get_ipm_aot("ipm_stat_f64", AotFusedIpmStationarityF64Kernel)
-        stat_art(
-            stk["q_vec"],
-            stk["r_vec"],
-            stk["q_term_vec"],
-            stk["jsrc"],
-            stk["jdst"],
-            stk["ju"],
-            stk["cx"],
-            stk["cu"],
-            stk["lam"],
-            li_f,
-            lt_f,
-            z_3d,
-            ws["rx"],
-            ws["ru"],
-            ws["rx_term"],
-            stream=stream,
-        )
+        self._run_stacked_stationarity(stk, ws, s_3d, z_3d, mu, stream)
         s_bt = s_3d.reshape(bt, ni_st)
         z_bt = z_3d.reshape(bt, ni_st)
         c_bt = stk["c_ineq"].reshape(bt, ni_st)
@@ -3417,10 +3361,6 @@ class _BaseFormulationLqocSolver(LQOCSubBlockSolver, ContractBase):
         rx_bt = ws["rx"].reshape(bt, nx)
         ru_bt = ws["ru"].reshape(bt, nu)
         mu_bt = mu.double().view(b, 1, 1).expand(b, t, 1).reshape(bt, 1)
-        if self._barrier.requires_barrier_kkt_err():
-            self._last_barrier_kkt_err = self._compute_stacked_barrier_kkt_err(
-                stk, ws, s_3d, z_3d, mu
-            )
 
         if self._can_use_fused_socp3d():
             rho_f = (

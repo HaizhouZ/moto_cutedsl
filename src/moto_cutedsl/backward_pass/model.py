@@ -788,6 +788,164 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             "bce_recover_primal_f32": cls._bce_recover_primal_f32_runner,
         }
 
+    def _build_e_in_x(
+        self,
+        batch: int,
+        horizon: int,
+        nx: int,
+        eye_x: Any,
+        jdst: Any,
+        has_init: bool,
+        tmpl: Any,
+    ) -> Any:
+        e_in_x = tmpl.new_zeros((batch, horizon, nx, nx))
+        if has_init:
+            e_in_x[:, 0] = eye_x.expand(batch, nx, nx)
+        if horizon > 1:
+            e_in_x[:, 1:] = jdst[:, : horizon - 1]
+        return e_in_x
+
+    def _solve_tridiag_dispatch(
+        self,
+        d_all: Any,
+        l_all: Any,
+        u_all: Any,
+        rhs_all: Any,
+        *,
+        batch: int,
+        m_blocks: int,
+        nx: int,
+        wrap: Any,
+        prefer_fp64_tbt: bool = False,
+    ) -> tuple[Any, str, Any, Any, Any, Any, Any]:
+        """Shared tridiagonal factor+solve+IR dispatch across block and stacked BCE paths."""
+        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+        bt_runner = BlockCyclicElimination._block_thomas_runner
+        tbt_fac64 = BlockCyclicElimination._tbt_factor_f64_runner
+        d_all_f32: Any = None
+        l_all_f32: Any = None
+        u_all_f32: Any = None
+        bcr_factors: Any = None
+        tbt_f64_saved: Any = None
+        if (
+            self._precision_mode == "mixed_fp32_ir"
+            and pbcr_runner is not None
+            and nx <= 8
+            and m_blocks <= 32
+            and m_blocks * nx * nx <= 2048
+        ):
+            d_all_f32 = d_all.float().contiguous()
+            l_all_f32 = l_all.float().contiguous()
+            u_all_f32 = u_all.float().contiguous()
+            lam_all = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous()).to(
+                d_all.dtype
+            )
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                lam_all = lam_all + pbcr_runner(
+                    d_all_f32, l_all_f32, u_all_f32, res_ir.float().contiguous()
+                ).to(d_all.dtype)
+            bcr_kind = "pbcr_f32_ir"
+        elif prefer_fp64_tbt and tbt_fac64 is not None and nx <= 64:
+            lam_all, tbt_f64_saved = tbt_fac64(d_all, l_all, u_all, rhs_all)
+            bcr_kind = "tbt_f64"
+        elif self._precision_mode == "mixed_fp32_ir" and bt_runner is not None and nx <= 128:
+            d_all_f32 = d_all.float().contiguous()
+            l_all_f32 = l_all.float().contiguous()
+            u_all_f32 = u_all.float().contiguous()
+            lam_all = bt_runner(
+                d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous(), batch, m_blocks, nx
+            ).to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                lam_all = lam_all + bt_runner(
+                    d_all_f32,
+                    l_all_f32,
+                    u_all_f32,
+                    res_ir.float().contiguous(),
+                    batch,
+                    m_blocks,
+                    nx,
+                ).to(d_all.dtype)
+            bcr_kind = "tbt_f32_ir"
+        elif self._precision_mode == "mixed_fp32_ir":
+            lam_f32, bcr_factors = self._factor_solve_batched(
+                d_all.float(), l_all.float(), u_all.float(), rhs_all.float(), wrap
+            )
+            lam_all = lam_f32.to(d_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
+                lam_all = lam_all + self._solve_with_factors_batched(
+                    bcr_factors, res_ir.float(), wrap
+                ).to(d_all.dtype)
+            bcr_kind = "f32_ir"
+        else:
+            lam_all, bcr_factors = self._factor_solve_batched(d_all, l_all, u_all, rhs_all, wrap)
+            bcr_kind = "exact"
+        return lam_all, bcr_kind, d_all_f32, l_all_f32, u_all_f32, bcr_factors, tbt_f64_saved
+
+    def _solve_tridiag_rhs_dispatch(
+        self, sf: dict[str, Any], rhs_all: Any, *, batch: int, m_blocks: int, nx: int, wrap: Any
+    ) -> Any:
+        """Shared tridiagonal RHS-only + IR dispatch reusing saved factors."""
+        bkind = sf["bcr_kind"]
+        if bkind == "tbt_f64":
+            return sf["tbt_rhs64_fn"](sf["tbt_f64_saved"], rhs_all.contiguous())
+        if bkind == "pbcr_f32_ir":
+            pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
+            assert pbcr_runner is not None
+            lam_all = pbcr_runner(
+                sf["d_all_f32"], sf["l_all_f32"], sf["u_all_f32"], rhs_all.float().contiguous()
+            ).to(rhs_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
+                )
+                lam_all = lam_all + pbcr_runner(
+                    sf["d_all_f32"], sf["l_all_f32"], sf["u_all_f32"], res_ir.float().contiguous()
+                ).to(rhs_all.dtype)
+            return lam_all
+        if bkind == "tbt_f32_ir":
+            bt_runner = BlockCyclicElimination._block_thomas_runner
+            assert bt_runner is not None
+            lam_all = bt_runner(
+                sf["d_all_f32"],
+                sf["l_all_f32"],
+                sf["u_all_f32"],
+                rhs_all.float().contiguous(),
+                batch,
+                m_blocks,
+                nx,
+            ).to(rhs_all.dtype)
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
+                )
+                lam_all = lam_all + bt_runner(
+                    sf["d_all_f32"],
+                    sf["l_all_f32"],
+                    sf["u_all_f32"],
+                    res_ir.float().contiguous(),
+                    batch,
+                    m_blocks,
+                    nx,
+                ).to(rhs_all.dtype)
+            return lam_all
+        if bkind == "f32_ir":
+            bcr_factors = sf["bcr_factors"]
+            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all.float(), wrap).to(
+                rhs_all.dtype
+            )
+            for _ in range(self._ir_iters):
+                res_ir = rhs_all - self._tridiag_matvec(
+                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
+                )
+                lam_all = lam_all + self._solve_with_factors_batched(
+                    bcr_factors, res_ir.float(), wrap
+                ).to(rhs_all.dtype)
+            return lam_all
+        return self._solve_with_factors_batched(sf["bcr_factors"], rhs_all, wrap)
+
     @classmethod
     def set_persistent_bcr_runner(cls, fn: Any) -> None:
         """Register 1-launch persistent SMEM ``AotPersistentBcrKernel`` runner (or ``None``)."""
@@ -1947,63 +2105,11 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             l_all[:, t_idx] = hinv_in_term
 
         self._last_plan = self._build_bcr_plan(m_blocks)
-        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
-        bt_runner = BlockCyclicElimination._block_thomas_runner
-        d_all_f32: Any = None
-        l_all_f32: Any = None
-        u_all_f32: Any = None
-        bcr_factors: Any = None
-        if (
-            self._precision_mode == "mixed_fp32_ir"
-            and pbcr_runner is not None
-            and nx <= 8
-            and m_blocks <= 32
-            and m_blocks * nx * nx <= 2048
-        ):
-            d_all_f32 = d_all.float().contiguous()
-            l_all_f32 = l_all.float().contiguous()
-            u_all_f32 = u_all.float().contiguous()
-            lam_f32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous())
-            lam_all = lam_f32.to(d_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
-                dx32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, res_ir.float().contiguous())
-                lam_all = lam_all + dx32.to(d_all.dtype)
-            bcr_kind = "pbcr_f32_ir"
-        elif self._precision_mode == "mixed_fp32_ir" and bt_runner is not None and nx <= 128:
-            d_all_f32 = d_all.float().contiguous()
-            l_all_f32 = l_all.float().contiguous()
-            u_all_f32 = u_all.float().contiguous()
-            lam_f32 = bt_runner(
-                d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous(), batch, m_blocks, nx
+        lam_all, bcr_kind, d_all_f32, l_all_f32, u_all_f32, bcr_factors, _ = (
+            self._solve_tridiag_dispatch(
+                d_all, l_all, u_all, rhs_all, batch=batch, m_blocks=m_blocks, nx=nx, wrap=wrap
             )
-            lam_all = lam_f32.to(d_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
-                dx32 = bt_runner(
-                    d_all_f32,
-                    l_all_f32,
-                    u_all_f32,
-                    res_ir.float().contiguous(),
-                    batch,
-                    m_blocks,
-                    nx,
-                )
-                lam_all = lam_all + dx32.to(d_all.dtype)
-            bcr_kind = "tbt_f32_ir"
-        elif self._precision_mode == "mixed_fp32_ir":
-            lam_f32, bcr_factors = self._factor_solve_batched(
-                d_all.float(), l_all.float(), u_all.float(), rhs_all.float(), wrap
-            )
-            lam_all = lam_f32.to(d_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
-                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
-                lam_all = lam_all + dx32.to(d_all.dtype)
-            bcr_kind = "f32_ir"
-        else:
-            lam_all, bcr_factors = self._factor_solve_batched(d_all, l_all, u_all, rhs_all, wrap)
-            bcr_kind = "exact"
+        )
 
         node_steps, edge_dlams, dlam_init, dlam_term = self._recover_vec_from_lam(
             hinv_g_s,
@@ -2174,65 +2280,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         if has_term:
             rhs_all[:, offset + horizon] = unwrap(nodes[horizon].r_term) - hinv_g_term
 
-        bcr_factors = sf["bcr_factors"]
-        if sf["bcr_kind"] == "pbcr_f32_ir":
-            pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
-            assert pbcr_runner is not None
-            lam_all = pbcr_runner(
-                sf["d_all_f32"],
-                sf["l_all_f32"],
-                sf["u_all_f32"],
-                rhs_all.float().contiguous(),
-            ).to(rhs_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(
-                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
-                )
-                dx32 = pbcr_runner(
-                    sf["d_all_f32"],
-                    sf["l_all_f32"],
-                    sf["u_all_f32"],
-                    res_ir.float().contiguous(),
-                )
-                lam_all = lam_all + dx32.to(rhs_all.dtype)
-        elif sf["bcr_kind"] == "tbt_f32_ir":
-            bt_runner = BlockCyclicElimination._block_thomas_runner
-            assert bt_runner is not None
-            lam_all = bt_runner(
-                sf["d_all_f32"],
-                sf["l_all_f32"],
-                sf["u_all_f32"],
-                rhs_all.float().contiguous(),
-                batch,
-                m_blocks,
-                nx,
-            ).to(rhs_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(
-                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
-                )
-                dx32 = bt_runner(
-                    sf["d_all_f32"],
-                    sf["l_all_f32"],
-                    sf["u_all_f32"],
-                    res_ir.float().contiguous(),
-                    batch,
-                    m_blocks,
-                    nx,
-                )
-                lam_all = lam_all + dx32.to(rhs_all.dtype)
-        elif sf["bcr_kind"] == "f32_ir":
-            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all.float(), wrap).to(
-                rhs_all.dtype
-            )
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(
-                    sf["d_all"], sf["l_all"], sf["u_all"], lam_all, wrap
-                )
-                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
-                lam_all = lam_all + dx32.to(rhs_all.dtype)
-        else:
-            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all, wrap)
+        lam_all = self._solve_tridiag_rhs_dispatch(
+            sf, rhs_all, batch=batch, m_blocks=m_blocks, nx=nx, wrap=wrap
+        )
 
         return self._recover_vec_from_lam(
             hinv_g_s,
@@ -2347,6 +2397,8 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             )
 
         # Unified mixed_fp32_ir fast path (SAME engine as unconstrained solve_stacked!)
+        asm_rhs32_g = BlockCyclicElimination._bce_assemble_rhs_f32_runner
+        rec_p32_g = BlockCyclicElimination._bce_recover_primal_f32_runner
         if (
             not prefer_fp64_uni
             and self._precision_mode == "mixed_fp32_ir"
@@ -2359,6 +2411,8 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             and ldlt_rhs32 is not None
             and fss_runner is not None
             and kkt_res_fn is not None
+            and asm_rhs32_g is not None
+            and rec_p32_g is not None
             and (tbt_fac32 is not None or pbcr_runner is not None)
         ):
             return self._factor_and_solve_stacked_unified_f32(
@@ -2576,69 +2630,20 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             l_all[:, t_idx] = hinv_in_term
 
         self._last_plan = self._build_bcr_plan(m_blocks)
-        pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
-        bt_runner = BlockCyclicElimination._block_thomas_runner
-        tbt_fac64 = BlockCyclicElimination._tbt_factor_f64_runner
         tbt_rhs64 = BlockCyclicElimination._tbt_rhs_f64_runner
-        d_all_f32: Any = None
-        l_all_f32: Any = None
-        u_all_f32: Any = None
-        bcr_factors: Any = None
-        tbt_f64_saved: Any = None
-        if (
-            self._precision_mode == "mixed_fp32_ir"
-            and pbcr_runner is not None
-            and nx <= 8
-            and m_blocks <= 32
-            and m_blocks * nx * nx <= 2048
-        ):
-            d_all_f32 = d_all.float().contiguous()
-            l_all_f32 = l_all.float().contiguous()
-            u_all_f32 = u_all.float().contiguous()
-            lam_f32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous())
-            lam_all = lam_f32.to(d_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
-                dx32 = pbcr_runner(d_all_f32, l_all_f32, u_all_f32, res_ir.float().contiguous())
-                lam_all = lam_all + dx32.to(d_all.dtype)
-            bcr_kind = "pbcr_f32_ir"
-        elif prefer_fp64_uni and tbt_fac64 is not None and nx <= 64:
-            lam_all, tbt_f64_saved = tbt_fac64(d_all, l_all, u_all, rhs_all)
-            bcr_kind = "tbt_f64"
-        elif self._precision_mode == "mixed_fp32_ir" and bt_runner is not None and nx <= 128:
-            d_all_f32 = d_all.float().contiguous()
-            l_all_f32 = l_all.float().contiguous()
-            u_all_f32 = u_all.float().contiguous()
-            lam_f32 = bt_runner(
-                d_all_f32, l_all_f32, u_all_f32, rhs_all.float().contiguous(), batch, m_blocks, nx
+        lam_all, bcr_kind, d_all_f32, l_all_f32, u_all_f32, bcr_factors, tbt_f64_saved = (
+            self._solve_tridiag_dispatch(
+                d_all,
+                l_all,
+                u_all,
+                rhs_all,
+                batch=batch,
+                m_blocks=m_blocks,
+                nx=nx,
+                wrap=wrap,
+                prefer_fp64_tbt=prefer_fp64_uni,
             )
-            lam_all = lam_f32.to(d_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
-                dx32 = bt_runner(
-                    d_all_f32,
-                    l_all_f32,
-                    u_all_f32,
-                    res_ir.float().contiguous(),
-                    batch,
-                    m_blocks,
-                    nx,
-                )
-                lam_all = lam_all + dx32.to(d_all.dtype)
-            bcr_kind = "tbt_f32_ir"
-        elif self._precision_mode == "mixed_fp32_ir":
-            lam_f32, bcr_factors = self._factor_solve_batched(
-                d_all.float(), l_all.float(), u_all.float(), rhs_all.float(), wrap
-            )
-            lam_all = lam_f32.to(d_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(d_all, l_all, u_all, lam_all, wrap)
-                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
-                lam_all = lam_all + dx32.to(d_all.dtype)
-            bcr_kind = "f32_ir"
-        else:
-            lam_all, bcr_factors = self._factor_solve_batched(d_all, l_all, u_all, rhs_all, wrap)
-            bcr_kind = "exact"
+        )
 
         lam_in_s = hinv_g_s.new_zeros((batch, horizon, nx))
         if has_init:
@@ -2747,11 +2752,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         ju_c = ju.contiguous()
         jsrc_b = jsrc_c.reshape(bt, nx, nx)
         ju_b = ju_c.reshape(bt, nx, nu)
-        e_in_x = q_b.new_zeros((batch, horizon, nx, nx))
-        if has_init:
-            e_in_x[:, 0] = eye_x.expand(batch, nx, nx)
-        if horizon > 1:
-            e_in_x[:, 1:] = jdst[:, : horizon - 1]
+        e_in_x = self._build_e_in_x(batch, horizon, nx, eye_x, jdst, has_init, q_b)
         e_in_x_c = e_in_x.contiguous()
         e_in_x_b = e_in_x_c.reshape(bt, nx, nx)
         e_in_term = jdst[:, horizon - 1].contiguous()
@@ -2874,9 +2875,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         batch = saved["batch"]
         bt = batch * horizon
         has_init = saved["has_init"]
-        offset = saved["offset"]
         m_blocks = saved["m_blocks"]
-        last_e = saved["last_e"]
         ldlt_rhs32 = saved["ldlt_rhs32"]
         g_s_f32 = unwrap(
             bk.cat(
@@ -2891,42 +2890,23 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         hinv_g_t = ldlt_rhs32(
             saved["ld_qt"], saved["inv_d_qt"], unwrap(g_term).float().contiguous()
         )
-        asm_rhs32 = saved.get("asm_rhs32")
-        if asm_rhs32 is not None:
-            ri_f32 = (
-                unwrap(r_init).float().contiguous()
-                if (has_init and r_init is not None)
-                else saved["zero_ri_f32"]
-            )
-            rhs_all = asm_rhs32(
-                saved["jsrc_f32"],
-                saved["ju_f32"],
-                saved["e_in_x_f32"],
-                saved["e_in_term_f32"],
-                hinv_g_s.view(batch, horizon, ny).contiguous(),
-                hinv_g_t.contiguous(),
-                unwrap(res_e).float().contiguous(),
-                ri_f32,
-                m_blocks,
-            )
-        else:
-            r_out_s = self._bmm_f32(saved["e_out_f32"], hinv_g_s.unsqueeze(-1), wrap).reshape(
-                batch, horizon, nx
-            )
-            r_in_s = self._bmm_f32(saved["e_in_f32"], hinv_g_s.unsqueeze(-1), wrap).reshape(
-                batch, horizon, nx
-            )
-            rhs_all = r_out_s.new_zeros((batch, m_blocks, nx))
-            rhs_all[:, offset : offset + horizon] = unwrap(res_e).float() - r_out_s
-            if horizon > 1:
-                rhs_all[:, offset : offset + horizon - 1] = (
-                    rhs_all[:, offset : offset + horizon - 1] - r_in_s[:, 1:]
-                )
-            if has_init and r_init is not None:
-                rhs_all[:, 0] = unwrap(r_init).float() - r_in_s[:, 0]
-            rhs_all[:, last_e] = rhs_all[:, last_e] - self._bmm_f32(
-                saved["e_in_term_f32"], hinv_g_t.unsqueeze(-1), wrap
-            ).squeeze(-1)
+        asm_rhs32 = saved["asm_rhs32"]
+        ri_f32 = (
+            unwrap(r_init).float().contiguous()
+            if (has_init and r_init is not None)
+            else saved["zero_ri_f32"]
+        )
+        rhs_all = asm_rhs32(
+            saved["jsrc_f32"],
+            saved["ju_f32"],
+            saved["e_in_x_f32"],
+            saved["e_in_term_f32"],
+            hinv_g_s.view(batch, horizon, ny).contiguous(),
+            hinv_g_t.contiguous(),
+            unwrap(res_e).float().contiguous(),
+            ri_f32,
+            m_blocks,
+        )
         bkind = saved["bcr_kind"]
         if bkind == "pbcr_f32":
             lam_f32 = saved["pbcr_runner"](
@@ -2936,33 +2916,16 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             lam_f32 = saved["tbt_rhs32"](saved["tbt_saved"], rhs_all.contiguous())
         else:
             lam_f32 = self._solve_with_factors_batched(saved["bcr_factors"], rhs_all, wrap)
-        rec_p32 = saved.get("rec_p32")
-        if rec_p32 is not None:
-            dx_f, du_f, dx_t_f = rec_p32(
-                hinv_g_s.view(batch, horizon, ny).contiguous(),
-                saved["hinv_in_f32"].view(batch, horizon, ny, nx),
-                saved["hinv_out_f32"].view(batch, horizon, ny, nx),
-                hinv_g_t.contiguous(),
-                saved["hinv_in_term_f32"],
-                lam_f32.contiguous(),
-                nu,
-            )
-            return dx_f, du_f, dx_t_f, lam_f32
-        lam_in_s = lam_f32.new_zeros((batch, horizon, nx))
-        if has_init:
-            lam_in_s[:, 0] = lam_f32[:, 0]
-        if horizon > 1:
-            lam_in_s[:, 1:] = lam_f32[:, offset : offset + horizon - 1]
-        lam_out_s = lam_f32[:, offset : offset + horizon]
-        dy_s = (
-            -hinv_g_s
-            - self._bmm_f32(saved["hinv_in_f32"], lam_in_s.reshape(bt, nx, 1), wrap).squeeze(-1)
-            - self._bmm_f32(saved["hinv_out_f32"], lam_out_s.reshape(bt, nx, 1), wrap).squeeze(-1)
-        ).reshape(batch, horizon, ny)
-        dx_t = -hinv_g_t - self._bmm_f32(
-            saved["hinv_in_term_f32"], lam_f32[:, last_e].unsqueeze(-1), wrap
-        ).squeeze(-1)
-        return dy_s[:, :, :nx], dy_s[:, :, nx:ny], dx_t, lam_f32
+        dx_f, du_f, dx_t_f = saved["rec_p32"](
+            hinv_g_s.view(batch, horizon, ny).contiguous(),
+            saved["hinv_in_f32"].view(batch, horizon, ny, nx),
+            saved["hinv_out_f32"].view(batch, horizon, ny, nx),
+            hinv_g_t.contiguous(),
+            saved["hinv_in_term_f32"],
+            lam_f32.contiguous(),
+            nu,
+        )
+        return dx_f, du_f, dx_t_f, lam_f32
 
     def _factor_and_solve_stacked_unified_f32(
         self,
@@ -3010,11 +2973,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         jsrc_b = jsrc.float().reshape(bt, nx, nx).contiguous()
         ju_b = ju.float().reshape(bt, nx, nu).contiguous()
         jdst_f32 = jdst.float()
-        e_in_x = q_b.new_zeros((batch, horizon, nx, nx))
-        if has_init:
-            e_in_x[:, 0] = eye_x_f32.expand(batch, nx, nx)
-        if horizon > 1:
-            e_in_x[:, 1:] = jdst_f32[:, : horizon - 1]
+        e_in_x = self._build_e_in_x(batch, horizon, nx, eye_x_f32, jdst_f32, has_init, q_b)
         e_in_x_b = e_in_x.reshape(bt, nx, nx).contiguous()
 
         bkt_fac = BlockCyclicElimination._smem_bucket_factor_runner
@@ -3119,50 +3078,23 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             )
             bcr_kind = "f32_bcr"
 
-        if rec_p32 is not None:
-            dx_f, du_f, dx_t = rec_p32(
-                hinv_g_s.view(batch, horizon, ny).contiguous(),
-                hinv_in_f32.view(batch, horizon, ny, nx),
-                hinv_out_f32.view(batch, horizon, ny, nx),
-                hinv_g_t.contiguous(),
-                hinv_in_term_f32,
-                lam_f32.contiguous(),
-                nu,
-            )
-            f64_dt = q_mat.dtype
-            dx = dx_f.to(f64_dt).contiguous()
-            du = du_f.to(f64_dt).contiguous()
-            dx_term = dx_t.to(f64_dt).contiguous()
-            lam_all = lam_f32.to(f64_dt).contiguous()
-        else:
-            lam_in_s = lam_f32.new_zeros((batch, horizon, nx))
-            if has_init:
-                lam_in_s[:, 0] = lam_f32[:, 0]
-            if horizon > 1:
-                lam_in_s[:, 1:] = lam_f32[:, offset : offset + horizon - 1]
-            lam_out_s = lam_f32[:, offset : offset + horizon]
-            dy_s = (
-                -hinv_g_s
-                - self._bmm_f32(hinv_in_f32, lam_in_s.reshape(bt, nx, 1), wrap).squeeze(-1)
-                - self._bmm_f32(hinv_out_f32, lam_out_s.reshape(bt, nx, 1), wrap).squeeze(-1)
-            ).reshape(batch, horizon, ny)
-            dx_t = -hinv_g_t - self._bmm_f32(
-                hinv_in_term_f32, lam_f32[:, last_e].unsqueeze(-1), wrap
-            ).squeeze(-1)
-            f64_dt = q_mat.dtype
-            dx = dy_s[:, :, :nx].to(f64_dt).contiguous()
-            du = dy_s[:, :, nx:ny].to(f64_dt).contiguous()
-            dx_term = dx_t.to(f64_dt).contiguous()
-            lam_all = lam_f32.to(f64_dt).contiguous()
+        assert rec_p32 is not None
+        dx_f, du_f, dx_t = rec_p32(
+            hinv_g_s.view(batch, horizon, ny).contiguous(),
+            hinv_in_f32.view(batch, horizon, ny, nx),
+            hinv_out_f32.view(batch, horizon, ny, nx),
+            hinv_g_t.contiguous(),
+            hinv_in_term_f32,
+            lam_f32.contiguous(),
+            nu,
+        )
+        f64_dt = q_mat.dtype
+        dx = dx_f.to(f64_dt).contiguous()
+        du = du_f.to(f64_dt).contiguous()
+        dx_term = dx_t.to(f64_dt).contiguous()
+        lam_all = lam_f32.to(f64_dt).contiguous()
 
-        e_out_f32: Any = None
-        e_in_f32: Any = None
         zero_ri_f32 = q_b.new_zeros((batch, nx))
-        if asm_rhs32 is None:
-            e_out_f32 = unwrap(bk.cat((wrap(jsrc_b), wrap(ju_b)), dim=-1)).contiguous()
-            e_in_f32 = unwrap(
-                bk.cat((wrap(e_in_x_b), wrap(q_b.new_zeros((bt, nx, nu)))), dim=-1)
-            ).contiguous()
         saved: dict[str, Any] = {
             "kind": "bce_stacked_unified_f32",
             "bcr_kind": bcr_kind,
@@ -3182,8 +3114,6 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
             "hinv_in_f32": hinv_in_f32,
             "hinv_out_f32": hinv_out_f32,
             "hinv_in_term_f32": hinv_in_term_f32,
-            "e_out_f32": e_out_f32,
-            "e_in_f32": e_in_f32,
             "jsrc_f32": jsrc_b.view(batch, horizon, nx, nx),
             "ju_f32": ju_b.view(batch, horizon, nx, nu),
             "e_in_x_f32": e_in_x_b.view(batch, horizon, nx, nx),
@@ -3418,67 +3348,9 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         if has_term:
             rhs_all[:, offset + horizon] = unwrap(r_term) - hinv_g_term
 
-        if saved["bcr_kind"] == "tbt_f64":
-            lam_all = saved["tbt_rhs64_fn"](saved["tbt_f64_saved"], rhs_all.contiguous())
-        elif saved["bcr_kind"] == "pbcr_f32_ir":
-            pbcr_runner = BlockCyclicElimination._persistent_bcr_runner
-            assert pbcr_runner is not None
-            lam_all = pbcr_runner(
-                saved["d_all_f32"],
-                saved["l_all_f32"],
-                saved["u_all_f32"],
-                rhs_all.float().contiguous(),
-            ).to(rhs_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(
-                    saved["d_all"], saved["l_all"], saved["u_all"], lam_all, wrap
-                )
-                dx32 = pbcr_runner(
-                    saved["d_all_f32"],
-                    saved["l_all_f32"],
-                    saved["u_all_f32"],
-                    res_ir.float().contiguous(),
-                )
-                lam_all = lam_all + dx32.to(rhs_all.dtype)
-        elif saved["bcr_kind"] == "tbt_f32_ir":
-            bt_runner = BlockCyclicElimination._block_thomas_runner
-            assert bt_runner is not None
-            lam_all = bt_runner(
-                saved["d_all_f32"],
-                saved["l_all_f32"],
-                saved["u_all_f32"],
-                rhs_all.float().contiguous(),
-                batch,
-                m_blocks,
-                nx,
-            ).to(rhs_all.dtype)
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(
-                    saved["d_all"], saved["l_all"], saved["u_all"], lam_all, wrap
-                )
-                dx32 = bt_runner(
-                    saved["d_all_f32"],
-                    saved["l_all_f32"],
-                    saved["u_all_f32"],
-                    res_ir.float().contiguous(),
-                    batch,
-                    m_blocks,
-                    nx,
-                )
-                lam_all = lam_all + dx32.to(rhs_all.dtype)
-        elif saved["bcr_kind"] == "f32_ir":
-            bcr_factors = saved["bcr_factors"]
-            lam_all = self._solve_with_factors_batched(bcr_factors, rhs_all.float(), wrap).to(
-                rhs_all.dtype
-            )
-            for _ in range(self._ir_iters):
-                res_ir = rhs_all - self._tridiag_matvec(
-                    saved["d_all"], saved["l_all"], saved["u_all"], lam_all, wrap
-                )
-                dx32 = self._solve_with_factors_batched(bcr_factors, res_ir.float(), wrap)
-                lam_all = lam_all + dx32.to(rhs_all.dtype)
-        else:
-            lam_all = self._solve_with_factors_batched(saved["bcr_factors"], rhs_all, wrap)
+        lam_all = self._solve_tridiag_rhs_dispatch(
+            saved, rhs_all, batch=batch, m_blocks=m_blocks, nx=nx, wrap=wrap
+        )
 
         lam_in_s = hinv_g_s.new_zeros((batch, horizon, nx))
         if has_init:

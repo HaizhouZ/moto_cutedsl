@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 
-Agentic-optimized batched trajectory optimization & dense KKT solver collection built on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), zero-config declarative Moto-style **`FactorGraph`** (`sym`/`syms`/`add_node`/`minimize`/`subject_to`/`compile().solve()`), mixed per-constraint `handling=` (including native 3D Lorentz **`SocpConeHandling`**), lazy multiple-inheritance **CasADi `SX`** compatibility (zero `.sx()`!), per-factor `hessian="gauss_newton" | "exact"`, **`SolverConfig`**, and **66 `@aot_kernel` CuTe DSL GPU kernels** (`63` fused incl. `17` unified factor-reusing/Schur/RHS/primal/KKT-IR + `3` FP64 3D SOCP + `2` SQP incl. `AotSqpIpmF64Kernel` + `1` symbolic; `SYNCS=0` CUDA Graph replay).
+Agentic-optimized batched trajectory optimization & dense KKT solver collection built on **`kCuteDSL`** with a 100% sealed `src/moto_cutedsl` package (`enforced_modules = ["src/moto_cutedsl"]`), zero-config declarative Moto-style **`FactorGraph`** (`sym`/`syms`/`add_node`/`minimize`/`subject_to`/`compile().solve()`), mixed per-constraint `handling=` (including native 3D Lorentz **`SocpConeHandling`**), lazy multiple-inheritance **CasADi `SX`** compatibility (zero `.sx()`!), per-factor `hessian="gauss_newton" | "exact"`, **`SolverConfig`**, and **58 `@aot_kernel` CuTe DSL GPU kernels** (`55` fused incl. parameterized FP32/FP64 & narrow/wide bases + `3` FP64 3D SOCP + `2` SQP incl. `AotSqpIpmF64Kernel` + `1` symbolic; `SYNCS=0` CUDA Graph replay).
 
 ## Quick Start (Zero Config, Moto-Style Handle API)
 
