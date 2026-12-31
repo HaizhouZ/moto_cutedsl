@@ -44,6 +44,8 @@ uv run --no-sync kcutedsl check --strict-ci
 
 The minimal pure-Python CasADi `SXFunction` → `SerialProgram` / `LevelPlan` extractor in [`src/moto_cutedsl/symbolic/_vendor_cusadi2/`](src/moto_cutedsl/symbolic/_vendor_cusadi2/NOTICE.md) is vendored from [`johnviljoen/cusadi2`](https://github.com/johnviljoen/cusadi2) (commit `2c54db97d4f64263601cc157060e77724b26faa3`) under the [MIT License](src/moto_cutedsl/symbolic/_vendor_cusadi2/LICENSE).
 
+The agentic kernel optimization harness under [`tools/ako/`](tools/ako/LICENSE) is adapted from [`TongmingLAIC/AKO4ALL`](https://github.com/TongmingLAIC/AKO4ALL) under the [MIT License](tools/ako/LICENSE).
+
 ## License
 
 Licensed under [MITNC-1.1](LICENSE).
