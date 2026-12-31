@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from kCuteDSL.aot import AotSpec, SymbolicTensorSpec, SymDim, aot_kernel
 from kCuteDSL.core import CuteKernel, GMemRead, GMemReadWrite, GMemWrite, KernelSpec, LaunchConfig
 from kCuteDSL.dsl import cute, cutlass
-from kCuteDSL.types import F64, I32, CuteStreamLike, CuteTensorLike, IndexLike
+from kCuteDSL.types import F32, F64, I32, CuteStreamLike, CuteTensorLike, IndexLike
 
 ARITH_CASADI_OPCODES: frozenset[int] = frozenset(
     {
@@ -573,6 +573,374 @@ class Cusadi2BytecodeKernel(CuteKernel[Cusadi2KernelSpec]):
                     outputs.store(s_work[o_idx], out_base + out_off + b_idx)
                 else:
                     s_work[o_idx] = self._eval_trig_op(op, s_work[a_idx], s_work[b_idx])
+                j = j + bdim
+            cute.arch.sync_threads()
+            lv = lv + cutlass.Int32(1)
+
+    @cute.jit
+    def _eval_arith_op_f32(
+        self,
+        op: int,
+        va: float,
+        vb: float,
+    ) -> float:
+        """24-op FP32 dispatcher (zero transcendental device calls, half register pressure)."""
+        zero = cutlass.Float32(0.0)
+        one = cutlass.Float32(1.0)
+        two = cutlass.Float32(2.0)
+        res = va
+        if op == cutlass.Int32(0):
+            res = va
+        elif op == cutlass.Int32(1):
+            res = va + vb
+        elif op == cutlass.Int32(2):
+            res = va - vb
+        elif op == cutlass.Int32(3):
+            res = va * vb
+        elif op == cutlass.Int32(4):
+            res = va / vb
+        elif op == cutlass.Int32(5):
+            res = -va
+        elif op == cutlass.Int32(11):
+            res = va * va
+        elif op == cutlass.Int32(12):
+            res = two * va
+        elif op == cutlass.Int32(19):
+            res = one if va < vb else zero
+        elif op == cutlass.Int32(20):
+            res = one if va <= vb else zero
+        elif op == cutlass.Int32(21):
+            res = one if va == vb else zero
+        elif op == cutlass.Int32(22):
+            res = one if va != vb else zero
+        elif op == cutlass.Int32(23):
+            res = one if va == zero else zero
+        elif op == cutlass.Int32(24):
+            res = one if (va != zero and vb != zero) else zero
+        elif op == cutlass.Int32(25):
+            res = one if (va != zero or vb != zero) else zero
+        elif op == cutlass.Int32(29):
+            res = -va if va < zero else va
+        elif op == cutlass.Int32(30):
+            s_pos = one if va > zero else zero
+            s_neg = one if va < zero else zero
+            res = s_pos - s_neg
+        elif op == cutlass.Int32(32):
+            res = zero if va == zero else vb
+        elif op == cutlass.Int32(34):
+            res = va if va < vb else vb
+        elif op == cutlass.Int32(35):
+            res = va if va > vb else vb
+        elif op == cutlass.Int32(36):
+            res = one / va
+        return res
+
+    @cute.jit
+    def _eval_trig_op_f32(
+        self,
+        op: int,
+        va: float,
+        vb: float,
+    ) -> float:
+        """27-op FP32 dispatcher (24 arith + ``sqrt``/``sin``/``cos``)."""
+        res = va
+        if op == cutlass.Int32(10):
+            res = cute.math.sqrt(va)
+        elif op == cutlass.Int32(13):
+            res = cute.math.sin(va)
+        elif op == cutlass.Int32(14):
+            res = cute.math.cos(va)
+        else:
+            res = self._eval_arith_op_f32(op, va, vb)
+        return res
+
+    @cute.jit
+    def launch_arith_f32(
+        self,
+        ops: CuteTensorLike,
+        outs: CuteTensorLike,
+        in_a: CuteTensorLike,
+        in_b: CuteTensorLike,
+        in_offsets: CuteTensorLike,
+        out_offsets: CuteTensorLike,
+        const_vals: CuteTensorLike,
+        inputs: CuteTensorLike,
+        work: CuteTensorLike,
+        outputs: CuteTensorLike,
+        batch_size: IndexLike,
+        n_instr: IndexLike,
+        sz_w: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        """Fast 24-op FP32 batch/stage bytecode launch."""
+        threads = self.spec.block_size
+        blocks = (batch_size + threads - 1) // threads
+        self.kernel_arith_f32(
+            GMemRead[I32](ops, alignment_bytes=16),
+            GMemRead[I32](outs, alignment_bytes=16),
+            GMemRead[I32](in_a, alignment_bytes=16),
+            GMemRead[I32](in_b, alignment_bytes=16),
+            GMemRead[I32](in_offsets, alignment_bytes=16),
+            GMemRead[I32](out_offsets, alignment_bytes=16),
+            GMemRead[F32](const_vals, alignment_bytes=16),
+            GMemRead[F32](inputs, alignment_bytes=16),
+            GMemReadWrite[F32](work, alignment_bytes=16),
+            GMemWrite[F32](outputs, alignment_bytes=16),
+            batch_size,
+            n_instr,
+            sz_w,
+            total_in,
+            total_out,
+        ).launch(grid=(blocks, 1, 1), block=(threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel_arith_f32(
+        self,
+        ops: GMemRead[I32],
+        outs: GMemRead[I32],
+        in_a: GMemRead[I32],
+        in_b: GMemRead[I32],
+        in_offsets: GMemRead[I32],
+        out_offsets: GMemRead[I32],
+        const_vals: GMemRead[F32],
+        inputs: GMemRead[F32],
+        work: GMemReadWrite[F32],
+        outputs: GMemWrite[F32],
+        batch_size: IndexLike,
+        n_instr: IndexLike,
+        sz_w: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        gid = bidx * bdim + tidx
+        if gid < batch_size:
+            in_base = gid * total_in
+            w_base = gid * sz_w
+            out_base = gid * total_out
+            pc = cutlass.Int32(0)
+            while pc < n_instr:
+                op = cutlass.Int32(ops.load(pc))
+                o_idx = cutlass.Int32(outs.load(pc))
+                a_idx = cutlass.Int32(in_a.load(pc))
+                b_idx = cutlass.Int32(in_b.load(pc))
+                if op == cutlass.Int32(44):
+                    work.store(cutlass.Float32(const_vals.load(a_idx)), w_base + o_idx)
+                elif op == cutlass.Int32(45):
+                    arg_off = cutlass.Int32(in_offsets.load(a_idx))
+                    work.store(
+                        cutlass.Float32(inputs.load(in_base + arg_off + b_idx)),
+                        w_base + o_idx,
+                    )
+                elif op == cutlass.Int32(46):
+                    out_off = cutlass.Int32(out_offsets.load(a_idx))
+                    outputs.store(
+                        cutlass.Float32(work.load(w_base + o_idx)), out_base + out_off + b_idx
+                    )
+                else:
+                    va = cutlass.Float32(work.load(w_base + a_idx))
+                    vb = cutlass.Float32(work.load(w_base + b_idx))
+                    work.store(self._eval_arith_op_f32(op, va, vb), w_base + o_idx)
+                pc = pc + cutlass.Int32(1)
+
+    @cute.jit
+    def launch_level_arith_f32(
+        self,
+        level_offsets: CuteTensorLike,
+        level_widths: CuteTensorLike,
+        node_ops: CuteTensorLike,
+        node_outs: CuteTensorLike,
+        node_in_a: CuteTensorLike,
+        node_in_b: CuteTensorLike,
+        const_slots: CuteTensorLike,
+        const_vals: CuteTensorLike,
+        in_offsets: CuteTensorLike,
+        out_offsets: CuteTensorLike,
+        inputs: CuteTensorLike,
+        outputs: CuteTensorLike,
+        batch_size: IndexLike,
+        n_levels: IndexLike,
+        n_consts: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        """Fast 24-op FP32 ``stage x level`` SMEM launch (16 KB SMEM)."""
+        threads = self.spec.block_size
+        self.kernel_level_arith_f32(
+            GMemRead[I32](level_offsets, alignment_bytes=16),
+            GMemRead[I32](level_widths, alignment_bytes=16),
+            GMemRead[I32](node_ops, alignment_bytes=16),
+            GMemRead[I32](node_outs, alignment_bytes=16),
+            GMemRead[I32](node_in_a, alignment_bytes=16),
+            GMemRead[I32](node_in_b, alignment_bytes=16),
+            GMemRead[I32](const_slots, alignment_bytes=16),
+            GMemRead[F32](const_vals, alignment_bytes=16),
+            GMemRead[I32](in_offsets, alignment_bytes=16),
+            GMemRead[I32](out_offsets, alignment_bytes=16),
+            GMemRead[F32](inputs, alignment_bytes=16),
+            GMemWrite[F32](outputs, alignment_bytes=16),
+            n_levels,
+            n_consts,
+            total_in,
+            total_out,
+        ).launch(grid=(batch_size, 1, 1), block=(threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel_level_arith_f32(
+        self,
+        level_offsets: GMemRead[I32],
+        level_widths: GMemRead[I32],
+        node_ops: GMemRead[I32],
+        node_outs: GMemRead[I32],
+        node_in_a: GMemRead[I32],
+        node_in_b: GMemRead[I32],
+        const_slots: GMemRead[I32],
+        const_vals: GMemRead[F32],
+        in_offsets: GMemRead[I32],
+        out_offsets: GMemRead[I32],
+        inputs: GMemRead[F32],
+        outputs: GMemWrite[F32],
+        n_levels: IndexLike,
+        n_consts: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        smem = cutlass.utils.SmemAllocator()
+        s_work = smem.allocate_tensor(cutlass.Float32, cute.make_layout((4096,)), 16)
+        in_base = bidx * total_in
+        out_base = bidx * total_out
+        c_idx = cutlass.Int32(tidx)
+        while c_idx < n_consts:
+            slot = cutlass.Int32(const_slots.load(c_idx))
+            s_work[slot] = cutlass.Float32(const_vals.load(c_idx))
+            c_idx = c_idx + bdim
+        cute.arch.sync_threads()
+        lv = cutlass.Int32(0)
+        while lv < n_levels:
+            off = cutlass.Int32(level_offsets.load(lv))
+            wid = cutlass.Int32(level_widths.load(lv))
+            j = cutlass.Int32(tidx)
+            while j < wid:
+                nid = off + j
+                op = cutlass.Int32(node_ops.load(nid))
+                o_idx = cutlass.Int32(node_outs.load(nid))
+                a_idx = cutlass.Int32(node_in_a.load(nid))
+                b_idx = cutlass.Int32(node_in_b.load(nid))
+                if op == cutlass.Int32(45):
+                    arg_off = cutlass.Int32(in_offsets.load(a_idx))
+                    s_work[o_idx] = cutlass.Float32(inputs.load(in_base + arg_off + b_idx))
+                elif op == cutlass.Int32(46):
+                    out_off = cutlass.Int32(out_offsets.load(a_idx))
+                    outputs.store(s_work[o_idx], out_base + out_off + b_idx)
+                else:
+                    s_work[o_idx] = self._eval_arith_op_f32(op, s_work[a_idx], s_work[b_idx])
+                j = j + bdim
+            cute.arch.sync_threads()
+            lv = lv + cutlass.Int32(1)
+
+    @cute.jit
+    def launch_level_trig_f32(
+        self,
+        level_offsets: CuteTensorLike,
+        level_widths: CuteTensorLike,
+        node_ops: CuteTensorLike,
+        node_outs: CuteTensorLike,
+        node_in_a: CuteTensorLike,
+        node_in_b: CuteTensorLike,
+        const_slots: CuteTensorLike,
+        const_vals: CuteTensorLike,
+        in_offsets: CuteTensorLike,
+        out_offsets: CuteTensorLike,
+        inputs: CuteTensorLike,
+        outputs: CuteTensorLike,
+        batch_size: IndexLike,
+        n_levels: IndexLike,
+        n_consts: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        """Fast 27-op FP32 ``stage x level`` SMEM launch (16 KB SMEM)."""
+        threads = self.spec.block_size
+        self.kernel_level_trig_f32(
+            GMemRead[I32](level_offsets, alignment_bytes=16),
+            GMemRead[I32](level_widths, alignment_bytes=16),
+            GMemRead[I32](node_ops, alignment_bytes=16),
+            GMemRead[I32](node_outs, alignment_bytes=16),
+            GMemRead[I32](node_in_a, alignment_bytes=16),
+            GMemRead[I32](node_in_b, alignment_bytes=16),
+            GMemRead[I32](const_slots, alignment_bytes=16),
+            GMemRead[F32](const_vals, alignment_bytes=16),
+            GMemRead[I32](in_offsets, alignment_bytes=16),
+            GMemRead[I32](out_offsets, alignment_bytes=16),
+            GMemRead[F32](inputs, alignment_bytes=16),
+            GMemWrite[F32](outputs, alignment_bytes=16),
+            n_levels,
+            n_consts,
+            total_in,
+            total_out,
+        ).launch(grid=(batch_size, 1, 1), block=(threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel_level_trig_f32(
+        self,
+        level_offsets: GMemRead[I32],
+        level_widths: GMemRead[I32],
+        node_ops: GMemRead[I32],
+        node_outs: GMemRead[I32],
+        node_in_a: GMemRead[I32],
+        node_in_b: GMemRead[I32],
+        const_slots: GMemRead[I32],
+        const_vals: GMemRead[F32],
+        in_offsets: GMemRead[I32],
+        out_offsets: GMemRead[I32],
+        inputs: GMemRead[F32],
+        outputs: GMemWrite[F32],
+        n_levels: IndexLike,
+        n_consts: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        smem = cutlass.utils.SmemAllocator()
+        s_work = smem.allocate_tensor(cutlass.Float32, cute.make_layout((4096,)), 16)
+        in_base = bidx * total_in
+        out_base = bidx * total_out
+        c_idx = cutlass.Int32(tidx)
+        while c_idx < n_consts:
+            slot = cutlass.Int32(const_slots.load(c_idx))
+            s_work[slot] = cutlass.Float32(const_vals.load(c_idx))
+            c_idx = c_idx + bdim
+        cute.arch.sync_threads()
+        lv = cutlass.Int32(0)
+        while lv < n_levels:
+            off = cutlass.Int32(level_offsets.load(lv))
+            wid = cutlass.Int32(level_widths.load(lv))
+            j = cutlass.Int32(tidx)
+            while j < wid:
+                nid = off + j
+                op = cutlass.Int32(node_ops.load(nid))
+                o_idx = cutlass.Int32(node_outs.load(nid))
+                a_idx = cutlass.Int32(node_in_a.load(nid))
+                b_idx = cutlass.Int32(node_in_b.load(nid))
+                if op == cutlass.Int32(45):
+                    arg_off = cutlass.Int32(in_offsets.load(a_idx))
+                    s_work[o_idx] = cutlass.Float32(inputs.load(in_base + arg_off + b_idx))
+                elif op == cutlass.Int32(46):
+                    out_off = cutlass.Int32(out_offsets.load(a_idx))
+                    outputs.store(s_work[o_idx], out_base + out_off + b_idx)
+                else:
+                    s_work[o_idx] = self._eval_trig_op_f32(op, s_work[a_idx], s_work[b_idx])
                 j = j + bdim
             cute.arch.sync_threads()
             lv = lv + cutlass.Int32(1)

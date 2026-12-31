@@ -44,16 +44,18 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
     compiled_cache: dict[tuple[str, int], Any] = {}
 
     def _get_plan_bufs(rt: Cusadi2PlanRuntime, device: torch.device) -> dict[str, Any]:
-        key = rt.name
+        rt_dtype = torch.float32 if getattr(rt, "dtype", "float64") == "float32" else torch.float64
+        key = (rt.name, rt_dtype)
         if key not in plan_bufs:
             plan_bufs[key] = {
+                "dtype": rt_dtype,
                 "ops": torch.tensor(rt.ops, dtype=torch.int32, device=device),
                 "outs": torch.tensor(rt.outs, dtype=torch.int32, device=device),
                 "in_a": torch.tensor(rt.in_a, dtype=torch.int32, device=device),
                 "in_b": torch.tensor(rt.in_b, dtype=torch.int32, device=device),
                 "in_offsets": torch.tensor(rt.in_offsets, dtype=torch.int32, device=device),
                 "out_offsets": torch.tensor(rt.out_offsets, dtype=torch.int32, device=device),
-                "const_vals": torch.tensor(rt.const_vals, dtype=torch.float64, device=device),
+                "const_vals": torch.tensor(rt.const_vals, dtype=rt_dtype, device=device),
                 "level_offsets": torch.tensor(rt.level_offsets, dtype=torch.int32, device=device),
                 "level_widths": torch.tensor(rt.level_widths, dtype=torch.int32, device=device),
                 "level_ops": torch.tensor(rt.level_ops, dtype=torch.int32, device=device),
@@ -64,7 +66,7 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
                     rt.level_const_slots, dtype=torch.int32, device=device
                 ),
                 "level_const_vals": torch.tensor(
-                    rt.level_const_vals, dtype=torch.float64, device=device
+                    rt.level_const_vals, dtype=rt_dtype, device=device
                 ),
                 "out_idx": [
                     torch.tensor(idx_list, dtype=torch.int64, device=device)
@@ -92,17 +94,19 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
         batch = raw_b // horizon if (parallel_mode == "stage" and horizon > 1) else raw_b
         total_lanes = raw_b
         bufs = _get_plan_bufs(rt, device)
+        rt_dtype = bufs["dtype"]
+        dt_tag = "f32" if rt_dtype == torch.float32 else "f64"
 
-        # Pack all inputs on-device into contiguous (total_lanes, total_in) FP64 buffer
-        flat_parts = [t.to(dtype=torch.float64).reshape(total_lanes, -1) for t in input_tensors]
+        # Pack all inputs on-device into contiguous (total_lanes, total_in) buffer
+        flat_parts = [t.to(dtype=rt_dtype).reshape(total_lanes, -1) for t in input_tensors]
         in_cat = torch.cat(flat_parts, dim=1).contiguous()
         in_flat = in_cat.reshape(-1)
         if total_lanes not in bufs["work"]:
             bufs["work"][total_lanes] = torch.zeros(
-                (total_lanes * rt.sz_w,), dtype=torch.float64, device=device
+                (total_lanes * rt.sz_w,), dtype=rt_dtype, device=device
             )
             bufs["outputs"][total_lanes] = torch.zeros(
-                (total_lanes * rt.total_out,), dtype=torch.float64, device=device
+                (total_lanes * rt.total_out,), dtype=rt_dtype, device=device
             )
         work_buf = bufs["work"][total_lanes]
         out_buf = bufs["outputs"][total_lanes]
@@ -177,9 +181,18 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
             dl_lcs = from_dlpack(bufs["level_const_slots"], assumed_align=16)
             dl_lcv = from_dlpack(bufs["level_const_vals"], assumed_align=16)
             tier = getattr(rt, "opcode_tier", "full")
-            ck_l = (f"{rt.name}_level_{tier}", total_lanes)
+            ck_l = (f"{rt.name}_level_{tier}_{dt_tag}", total_lanes)
             if ck_l not in compiled_cache:
-                if tier == "arith":
+                if rt_dtype == torch.float32:
+                    if tier == "arith":
+                        lv_fn = kernel_op.launch_level_arith_f32
+                    elif tier == "trig":
+                        lv_fn = kernel_op.launch_level_trig_f32
+                    else:
+                        raise ValueError(
+                            f"FP32 level kernel does not support tier={tier!r} yet; use float64."
+                        )
+                elif tier == "arith":
                     lv_fn = kernel_op.launch_level_arith
                 elif tier == "trig":
                     lv_fn = kernel_op.launch_level_trig
@@ -360,7 +373,7 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
             off = rt.out_offsets[idx]
             flat_idx = bufs["out_idx"][idx]
             nnz = int(flat_idx.numel())
-            dst_dense = torch.zeros((total_lanes, rows * cols), dtype=torch.float64, device=device)
+            dst_dense = torch.zeros((total_lanes, rows * cols), dtype=rt_dtype, device=device)
             if nnz > 0:
                 vals = out_2d[:, off : off + nnz]
                 dst_dense.scatter_(1, flat_idx.unsqueeze(0).expand(total_lanes, nnz), vals)

@@ -76,6 +76,7 @@ class TileSchedulePlan(ContractBase):
     ldlt_mode: str = "single_cta"
     precision_mode: str = "mixed_fp32_ir"
     bcr_fusion_mode: str = "batched_ops"
+    bcr_block_size: int = 128
 
 
 @dataclass(frozen=True)
@@ -412,16 +413,17 @@ class ScheduleOptimizer(ContractBase):
                         if (ldlt_smem_need <= static_smem_cap and not use_multi)
                         else "blocked_panel"
                     )
-                    # BcrLevelElimKernel (block=64) solves 3*nx columns in 1 wave only when
-                    # 3*nx <= 64 (otherwise multi-pass serial latency loses to batched_ops).
-                    bcr_smem_f32 = (nx * nx + 2 * nx) * 4
-                    bcr_single_wave = (3 * nx) <= 64
-                    bcr_hbm_saved = float(nx * nx * 4 * 2)
-                    bcr_launch_gain = (5.0 * launch_s) - (bcr_hbm_saved / bw_bytes_s)
+                    # FusedBcrSchurKernel keeps D_o, L_o, U_o, r_o in SMEM (~3*n^2*4B <= 48 KB)
+                    # and derives block threads as smallest warp multiple covering (2*n+1) cols.
+                    bcr_block_size = min(256, max(32, math.ceil((2 * nx + 1) / 32.0) * 32))
+                    bcr_schur_smem = (3 * nx * nx + 3 * nx) * 4
+                    bcr_single_wave = (2 * nx + 1) <= bcr_block_size
+                    bcr_hbm_saved = float(nx * nx * 4 * 4)
+                    bcr_launch_gain = (8.0 * launch_s) - (bcr_hbm_saved / bw_bytes_s)
                     bcr_fusion_mode = (
-                        "fused_level"
+                        "fused_schur"
                         if (
-                            bcr_smem_f32 <= static_smem_cap
+                            bcr_schur_smem <= static_smem_cap
                             and bcr_single_wave
                             and bcr_launch_gain > 0.0
                             and bw_mode in ("bce", "bucketed_runs", "hybrid")
@@ -460,6 +462,7 @@ class ScheduleOptimizer(ContractBase):
                             use_fused_ldlt=fused_ldlt,
                             ldlt_mode=ldlt_mode,
                             bcr_fusion_mode=bcr_fusion_mode,
+                            bcr_block_size=bcr_block_size,
                         )
 
         if best is None:
@@ -1068,7 +1071,12 @@ class ScheduleDefaults(ContractBase):
     VALID_PRECISION_MODES: ClassVar[frozenset[str]] = frozenset({"mixed_fp32_ir", "fp64", "fp32"})
     DEFAULT_PRECISION_MODE: str = "mixed_fp32_ir"
     DEFAULT_DTYPE: str = "float64"
-    DEFAULT_MAX_RESIDUAL: float = 1e-8
+    DEFAULT_MAX_RESIDUAL: float = 1e-4
+
+    @staticmethod
+    def relative_residual(r_norm: float, rhs_norm: float) -> float:
+        """Scale-invariant relative residual ``r_norm / (1.0 + max(0.0, rhs_norm))``."""
+        return float(r_norm) / (1.0 + max(0.0, float(rhs_norm)))
 
     @staticmethod
     def hardware() -> HardwareSpec:

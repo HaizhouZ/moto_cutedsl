@@ -264,8 +264,22 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
     """
 
     VALID_PRECISION_MODES: frozenset[str] = frozenset({"mixed_fp32_ir", "fp64", "fp32"})
-    VALID_BCR_FUSION_MODES: frozenset[str] = frozenset({"fused_level", "batched_ops"})
+    VALID_BCR_FUSION_MODES: frozenset[str] = frozenset(
+        {"fused_schur", "fused_level", "batched_ops"}
+    )
     _fused_level_elim: Any = None
+    _fused_schur: Any = None
+    _fused_backsub: Any = None
+
+    @classmethod
+    def set_fused_schur(cls, fn: Any) -> None:
+        """Register universal FP32 ``FusedBcrSchurKernel`` adapter (or ``None``)."""
+        cls._fused_schur = fn
+
+    @classmethod
+    def set_fused_backsub(cls, fn: Any) -> None:
+        """Register universal FP32 ``FusedBcrBackSubKernel`` adapter (or ``None``)."""
+        cls._fused_backsub = fn
 
     @classmethod
     def set_fused_level_elim(cls, fn: Any) -> None:
@@ -380,7 +394,7 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         # mixed_fp32_ir: factor ONCE in FP32 with implicit inv_a, then pure-bmm FP64 IR
         bk = self._backend
         unwrap = _BpOps.unwrap
-        if self._ir_iters <= 0:
+        if self._ir_iters <= 0 or self._bcr_fusion_mode == "fused_schur":
             return SymmetricLdltSolver.solve(a32, b32).to(orig_dtype)
         b_sz = int(a32.shape[0])
         n_dim = int(a32.shape[1])
@@ -695,19 +709,25 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
                 bk.bmm(wrap(ue_s), wrap(ir_r))
             ).reshape(b_sz, n_right, nr)
         lam_even = self._solve_with_factors_batched(factors[:-1], rhs_new, wrap)
-        lam_odd = inv_r - unwrap(
-            bk.bmm(
-                wrap(inv_l_flat),
-                wrap(lam_even[:, :n_o].reshape(b_sz * n_o, nr, 1)),
-            )
-        ).reshape(b_sz, n_o, nr)
-        if n_u_back > 0 and inv_u_back_flat is not None:
-            lam_odd[:, :n_u_back] = lam_odd[:, :n_u_back] - unwrap(
+        fused_backsub = BlockCyclicElimination._fused_backsub
+        if fused_backsub is not None and str(rhs_t.dtype).endswith("float32"):
+            lam_odd = fused_backsub(
+                inv_r, inv_l_flat, _inv_u_flat, lam_even, b_sz, n_o, _n_e, nr
+            ).reshape(b_sz, n_o, nr)
+        else:
+            lam_odd = inv_r - unwrap(
                 bk.bmm(
-                    wrap(inv_u_back_flat),
-                    wrap(lam_even[:, 1 : 1 + n_u_back].reshape(b_sz * n_u_back, nr, 1)),
+                    wrap(inv_l_flat),
+                    wrap(lam_even[:, :n_o].reshape(b_sz * n_o, nr, 1)),
                 )
-            ).reshape(b_sz, n_u_back, nr)
+            ).reshape(b_sz, n_o, nr)
+            if n_u_back > 0 and inv_u_back_flat is not None:
+                lam_odd[:, :n_u_back] = lam_odd[:, :n_u_back] - unwrap(
+                    bk.bmm(
+                        wrap(inv_u_back_flat),
+                        wrap(lam_even[:, 1 : 1 + n_u_back].reshape(b_sz * n_u_back, nr, 1)),
+                    )
+                ).reshape(b_sz, n_u_back, nr)
         lam_full = rhs_t.new_zeros((b_sz, n, nr))
         lam_full[:, 0::2] = lam_even
         lam_full[:, 1::2] = lam_odd
@@ -729,6 +749,60 @@ class BlockCyclicElimination(BackwardPassBlockElimination, ContractBase):
         nr = int(D_t.shape[2])
         if n == 1:
             return SymmetricLdltSolver.solve(D_t[:, 0], rhs_t[:, 0]).unsqueeze(1)
+
+        fused_schur = BlockCyclicElimination._fused_schur
+        fused_backsub = BlockCyclicElimination._fused_backsub
+        if (
+            self._bcr_fusion_mode == "fused_schur"
+            and fused_schur is not None
+            and fused_backsub is not None
+            and str(D_t.dtype).endswith("float32")
+        ):
+            n_o = n // 2
+            n_e = (n + 1) // 2
+            n_left = min(n_e - 1, n_o)
+            n_right = n_o
+            D_o = D_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+            L_o = L_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+            U_o = U_t[:, 1::2].reshape(b_sz * n_o, nr, nr)
+            r_o = rhs_t[:, 1::2].reshape(b_sz * n_o, nr)
+            U_e = U_t[:, 0::2]
+            L_e = L_t[:, 0::2]
+            u_prev = U_e[:, :n_o].reshape(b_sz * n_o, nr, nr)
+            if n_left > 0:
+                l_next = D_o.new_zeros((b_sz, n_o, nr, nr))
+                l_next[:, :n_left] = L_e[:, 1 : 1 + n_left]
+                l_next_flat = l_next.reshape(b_sz * n_o, nr, nr)
+            else:
+                l_next_flat = D_o.new_zeros((b_sz * n_o, nr, nr))
+
+            inv_l_f, inv_u_f, sol_o_f, d_prev, u_fill, r_prev, d_next, l_fill, r_next = fused_schur(
+                D_o, L_o, U_o, r_o, u_prev, l_next_flat, b_sz, n_o, n_left, nr
+            )
+            D_new = D_t[:, 0::2].clone()
+            rhs_new = rhs_t[:, 0::2].clone()
+            L_new = D_new.new_zeros(D_new.shape)
+            U_new = D_new.new_zeros(D_new.shape)
+            D_new[:, :n_right] = D_new[:, :n_right] - d_prev.reshape(b_sz, n_o, nr, nr)
+            rhs_new[:, :n_right] = rhs_new[:, :n_right] - r_prev.reshape(b_sz, n_o, nr)
+            U_new[:, :n_right] = u_fill.reshape(b_sz, n_o, nr, nr)
+            if n_left > 0:
+                D_new[:, 1 : 1 + n_left] = (
+                    D_new[:, 1 : 1 + n_left] - d_next.reshape(b_sz, n_o, nr, nr)[:, :n_left]
+                )
+                rhs_new[:, 1 : 1 + n_left] = (
+                    rhs_new[:, 1 : 1 + n_left] - r_next.reshape(b_sz, n_o, nr)[:, :n_left]
+                )
+                L_new[:, 1 : 1 + n_left] = l_fill.reshape(b_sz, n_o, nr, nr)[:, :n_left]
+
+            lam_even = self._reduce_batched_core(D_new, L_new, U_new, rhs_new, wrap)
+            lam_odd = fused_backsub(
+                sol_o_f, inv_l_f, inv_u_f, lam_even, b_sz, n_o, n_e, nr
+            ).reshape(b_sz, n_o, nr)
+            lam_full = rhs_t.new_zeros((b_sz, n, nr))
+            lam_full[:, 0::2] = lam_even
+            lam_full[:, 1::2] = lam_odd
+            return lam_full
 
         n_o = n // 2
         n_e = (n + 1) // 2

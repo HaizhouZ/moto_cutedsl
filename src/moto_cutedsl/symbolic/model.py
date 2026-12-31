@@ -131,6 +131,8 @@ class Cusadi2PlanRuntime(ContractBase):
         parallel_mode: str = "auto",
     ) -> None:
         super().__init__()
+        if dtype not in ("float32", "float64"):
+            raise ValueError(f"Unsupported dtype={dtype!r}; expected 'float32' or 'float64'.")
         if parallel_mode not in Cusadi2PlanRuntime.VALID_PARALLEL_MODES:
             raise ValueError(
                 f"Invalid parallel_mode {parallel_mode!r}; "
@@ -142,6 +144,7 @@ class Cusadi2PlanRuntime(ContractBase):
             else casadi_fn
         )
         self._fn = fn
+        self.dtype: str = dtype
         self.name: str = str(fn.name())
         self.parallel_mode: str = parallel_mode
         self.plan_hash: str = Cusadi2PlanRuntime._compute_plan_hash(fn, dtype=dtype)
