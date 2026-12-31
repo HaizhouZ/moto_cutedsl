@@ -143,4 +143,15 @@ uv run --no-sync pytest -m cuda -q
   - [ ] `#3` JVP / Gauss-Newton HVP kernels
   - [ ] `#4` Adaptive Hessian regularization strategy
 
+## Cache Persistence (`scripts/cache_io.py`)
+
+To persist `autotuner`, `plan_graph`, and `cusadi2_plans` across restarts without introducing `json`/`pathlib` inside sealed `src/moto_cutedsl/`:
+
+```python
+from scripts.cache_io import load_cache_bundle, save_cache_bundle
+
+save_cache_bundle("~/.cache/moto_cutedsl/bundle.json", autotuner=tuner, cusadi2_plans=plans)
+counts = load_cache_bundle("~/.cache/moto_cutedsl/bundle.json", autotuner=tuner)
+```
+
 See [API.md](API.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [SCHEDULING_DESIGN.md](SCHEDULING_DESIGN.md) for full details.

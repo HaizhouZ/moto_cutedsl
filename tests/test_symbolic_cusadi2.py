@@ -167,7 +167,7 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
                 rt.total_out,
                 cu_st,
             )
-        elif parallel_mode == "level":
+        elif parallel_mode in ("level", "stage_level"):
             dl_loff = from_dlpack(bufs["level_offsets"], assumed_align=16)
             dl_lw = from_dlpack(bufs["level_widths"], assumed_align=16)
             dl_lops = from_dlpack(bufs["level_ops"], assumed_align=16)
@@ -179,7 +179,12 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
             tier = getattr(rt, "opcode_tier", "full")
             ck_l = (f"{rt.name}_level_{tier}", total_lanes)
             if ck_l not in compiled_cache:
-                lv_fn = kernel_op.launch_level_arith if tier == "arith" else kernel_op.launch_level
+                if tier == "arith":
+                    lv_fn = kernel_op.launch_level_arith
+                elif tier == "trig":
+                    lv_fn = kernel_op.launch_level_trig
+                else:
+                    lv_fn = kernel_op.launch_level
                 compiled_cache[ck_l] = cute.compile(
                     lv_fn,
                     dl_loff,
@@ -1338,8 +1343,8 @@ def test_resolve_parallel_mode_via_schedule_optimizer() -> None:
 
     assert rt.resolve_parallel_mode(batch_size=1, horizon=1, hw=hw) == "level"
     assert rt.resolve_parallel_mode(batch_size=4, horizon=1, hw=hw) == "level"
-    assert rt.resolve_parallel_mode(batch_size=1, horizon=64, hw=hw) == "stage"
-    assert rt.resolve_parallel_mode(batch_size=4, horizon=64, hw=hw) == "stage"
+    assert rt.resolve_parallel_mode(batch_size=1, horizon=64, hw=hw) == "stage_level"
+    assert rt.resolve_parallel_mode(batch_size=4, horizon=64, hw=hw) == "stage_level"
     # On RTX 4090 Go2 SRBD (width=66, 9 levels), level remains faster than batch past B=512
     assert rt.resolve_parallel_mode(batch_size=512, horizon=1, hw=hw) == "level"
     # Exceeding SMEM slot budget or narrow graphs fall back cleanly to batch

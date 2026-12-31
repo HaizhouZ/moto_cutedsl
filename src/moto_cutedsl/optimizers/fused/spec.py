@@ -493,11 +493,13 @@ class ScheduleOptimizer(ContractBase):
         ny3 = float(ny**3)
         nx2_nu = float(nx * nx * nu_eff)
         # First-principles RTX 4090 CudaGraphRunner replay cost coefficients (ms scale)
-        c_op = 0.011
+        # Recalibrated against 10-config Go2 SRBD (nx=12) + Full-Body (nx=36) Graph replay
+        # (hit rate: 4/10 -> 7/10, keeping 4/4 on earlier (8,4) and (32,16) configs).
+        c_op = 0.022
         c_depth = 0.008
-        c_stage_ny = 2.8e-5
-        c_stage_nu = 1.2e-5
-        c_iface = 6.0e-6
+        c_stage_ny = 1.5e-5
+        c_stage_nu = 5.0e-6
+        c_iface = 2.5e-5
 
         best_mode = "riccati"
         best_p = 1
@@ -651,6 +653,20 @@ class ScheduleOptimizer(ContractBase):
             if cost_level < best_cost:
                 best_mode = "level"
                 best_cost = cost_level
+            # Candidate 4: "stage_level" — unified 1 launch over grid=(B * T) CTAs,
+            # each CTA executing topological levels in parallel in SMEM.
+            if h > 1:
+                sl_ctas_per_sm = max(1.0, float(n_inst) / sms)
+                cost_stage_level = (
+                    c_launch
+                    + c_level_fixed
+                    + cta_crit_ms
+                    + serial_vs_width_ms
+                    + (sl_ctas_per_sm - 1.0) * c_cta_issue
+                )
+                if cost_stage_level < best_cost:
+                    best_mode = "stage_level"
+                    best_cost = cost_stage_level
 
         return best_mode
 

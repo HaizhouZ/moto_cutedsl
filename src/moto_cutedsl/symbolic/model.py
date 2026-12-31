@@ -80,7 +80,9 @@ class Cusadi2PlanRuntime(ContractBase):
     """
 
     OPCODE_SCHEMA_VERSION: str = "4"
-    VALID_PARALLEL_MODES: ClassVar[frozenset[str]] = frozenset({"auto", "batch", "stage", "level"})
+    VALID_PARALLEL_MODES: ClassVar[frozenset[str]] = frozenset(
+        {"auto", "batch", "stage", "level", "stage_level"}
+    )
     MAX_LEVEL_SMEM_SLOTS: int = 4096
     _gpu_launcher: Callable[..., None] | None = None
     _plan_cache: ClassVar[dict[str, dict[str, Any]]] = {}
@@ -289,7 +291,7 @@ class Cusadi2PlanRuntime(ContractBase):
         self.n_level_consts: int = int(entry["n_level_consts"])
 
         if (
-            self.parallel_mode == "level"
+            self.parallel_mode in ("level", "stage_level")
             and self.peak_live_slots > Cusadi2PlanRuntime.MAX_LEVEL_SMEM_SLOTS
         ):
             raise ValueError(

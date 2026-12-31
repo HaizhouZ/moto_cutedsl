@@ -53,7 +53,7 @@ combine-as-imports = true
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --dist loadgroup"
 markers = [
     "cuda: tests requiring live NVIDIA CUDA GPU and nvidia-cutlass-dsl runtime",
     "symbolic: tests invoking CrossHair Z3 symbolic execution",

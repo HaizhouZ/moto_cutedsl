@@ -567,3 +567,251 @@ def test_pinocchio_quadruped_mpc_horizon100_trot_rtx4090() -> None:
         )
     finally:
         SymmetricLdltSolver.set_fused_solver(None)
+
+
+def _sx_quat_to_rot(quat: Any) -> Any:
+    """Pinocchio quaternion [x, y, z, w] -> 3x3 rotation matrix R_{W<-B}."""
+    x, y, z, w = quat[0], quat[1], quat[2], quat[3]
+    return ca.vertcat(
+        ca.horzcat(1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        ca.horzcat(2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        ca.horzcat(2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+
+
+def _sx_rx(theta: Any) -> Any:
+    c, s = ca.cos(theta), ca.sin(theta)
+    return ca.vertcat(
+        ca.horzcat(1, 0, 0),
+        ca.horzcat(0, c, -s),
+        ca.horzcat(0, s, c),
+    )
+
+
+def _sx_ry(theta: Any) -> Any:
+    c, s = ca.cos(theta), ca.sin(theta)
+    return ca.vertcat(
+        ca.horzcat(c, 0, s),
+        ca.horzcat(0, 1, 0),
+        ca.horzcat(-s, 0, c),
+    )
+
+
+def _sx_se3_action_inv(rot: Any, p: Any, vec: Any) -> Any:
+    """Inverse SE3 motion action X^{-1} vec in Pinocchio [linear, angular] convention."""
+    lin, ang = vec[:3], vec[3:]
+    rt = rot.T
+    return ca.vertcat(rt @ (lin - ca.cross(p, ang)), rt @ ang)
+
+
+def _sx_se3_dual_action(rot: Any, p: Any, frc: Any) -> Any:
+    """Dual SE3 force action X^* frc in Pinocchio [force, torque] convention."""
+    f, tau = frc[:3], frc[3:]
+    rf = rot @ f
+    return ca.vertcat(rf, rot @ tau + ca.cross(p, rf))
+
+
+def _sx_motion_cross(v: Any, m: Any) -> Any:
+    """Spatial motion cross product v x m in Pinocchio [linear, angular] convention."""
+    lv, av = v[:3], v[3:]
+    lm, am = m[:3], m[3:]
+    return ca.vertcat(ca.cross(av, lm) + ca.cross(lv, am), ca.cross(av, am))
+
+
+def _sx_force_cross(v: Any, f: Any) -> Any:
+    """Spatial force cross product v x^* f in Pinocchio [force, torque] convention."""
+    lv, av = v[:3], v[3:]
+    fl, ft = f[:3], f[3:]
+    return ca.vertcat(ca.cross(av, fl), ca.cross(av, ft) + ca.cross(lv, fl))
+
+
+def _sx_inertia_mul(m: float, c_np: np.ndarray, ic_np: np.ndarray, vec: Any) -> Any:
+    """Spatial inertia product I * vec in Pinocchio [linear, angular] convention."""
+    c_sx = ca.DM(c_np)
+    ic_sx = ca.DM(ic_np)
+    lv, av = vec[:3], vec[3:]
+    f = m * (lv - ca.cross(c_sx, av))
+    tau = ic_sx @ av + m * ca.cross(c_sx, lv - ca.cross(c_sx, av))
+    return ca.vertcat(f, tau)
+
+
+def _build_casadi_go2_rnea_function() -> Any:
+    """Build exact CasADi SX articulated RNEA matching ``_build_go2_pinocchio_model``."""
+    q = ca.SX.sym("q", 19)
+    v = ca.SX.sym("v", 18)
+    a = ca.SX.sym("a", 18)
+
+    # Trunk inertia & gravity in base local frame (Pinocchio: a_0 = -g_world = [0, 0, +9.81, 0,0,0])
+    m_base = 6.921
+    c_base = np.array([0.021112, 0.0, -0.005366])
+    i_base = np.diag([0.02448, 0.098077, 0.107])
+
+    m_hip = 0.678
+    c_hip = np.zeros(3)
+    i_hip = np.diag([0.00048, 0.00088, 0.00060])
+
+    m_thigh = 1.152
+    c_thigh = np.array([0.0, 0.0, -0.09])
+    i_thigh = np.diag([0.0058, 0.0059, 0.0012])
+
+    m_calf = 0.154
+    c_calf = np.array([0.0, 0.0, -0.10])
+    i_calf = np.diag([0.0011, 0.0011, 0.0001])
+
+    r_wb = _sx_quat_to_rot(q[3:7])
+    a0_world = ca.vertcat(0.0, 0.0, 9.81, 0.0, 0.0, 0.0)
+
+    # Floating base (body 1): v_1, a_1 are already in base local frame
+    v1 = v[:6]
+    a1 = a[:6] + _sx_se3_action_inv(r_wb, ca.DM.zeros(3), a0_world)
+    f1 = _sx_inertia_mul(m_base, c_base, i_base, a1) + _sx_force_cross(
+        v1, _sx_inertia_mul(m_base, c_base, i_base, v1)
+    )
+
+    hip_offsets = (
+        (np.array([0.1934, 0.0465, 0.0]), 0.0955),
+        (np.array([0.1934, -0.0465, 0.0]), -0.0955),
+        (np.array([-0.1934, 0.0465, 0.0]), 0.0955),
+        (np.array([-0.1934, -0.0465, 0.0]), -0.0955),
+    )
+    sx_x = ca.DM([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    sx_y = ca.DM([0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    p_thigh_off = ca.DM([0.0, 0.0, -0.213])
+
+    leg_taus: list[Any] = []
+    for leg_idx, (hip_off_np, hip_y) in enumerate(hip_offsets):
+        qi = 7 + 3 * leg_idx
+        vi = 6 + 3 * leg_idx
+        q_h, q_t, q_c = q[qi], q[qi + 1], q[qi + 2]
+        v_h, v_t, v_c = v[vi], v[vi + 1], v[vi + 2]
+        a_h, a_t, a_c = a[vi], a[vi + 1], a[vi + 2]
+
+        # Hip (RX)
+        p_h = ca.DM(hip_off_np)
+        r_h = _sx_rx(q_h)
+        vj_h = sx_x * v_h
+        vh = _sx_se3_action_inv(r_h, p_h, v1) + vj_h
+        ah = _sx_se3_action_inv(r_h, p_h, a1) + sx_x * a_h + _sx_motion_cross(vh, vj_h)
+        fh = _sx_inertia_mul(m_hip, c_hip, i_hip, ah) + _sx_force_cross(
+            vh, _sx_inertia_mul(m_hip, c_hip, i_hip, vh)
+        )
+
+        # Thigh (RY)
+        p_t = ca.DM([0.0, hip_y, 0.0])
+        r_t = _sx_ry(q_t)
+        vj_t = sx_y * v_t
+        vt = _sx_se3_action_inv(r_t, p_t, vh) + vj_t
+        at = _sx_se3_action_inv(r_t, p_t, ah) + sx_y * a_t + _sx_motion_cross(vt, vj_t)
+        ft = _sx_inertia_mul(m_thigh, c_thigh, i_thigh, at) + _sx_force_cross(
+            vt, _sx_inertia_mul(m_thigh, c_thigh, i_thigh, vt)
+        )
+
+        # Calf (RY)
+        r_c = _sx_ry(q_c)
+        vj_c = sx_y * v_c
+        vc = _sx_se3_action_inv(r_c, p_thigh_off, vt) + vj_c
+        ac = _sx_se3_action_inv(r_c, p_thigh_off, at) + sx_y * a_c + _sx_motion_cross(vc, vj_c)
+        fc = _sx_inertia_mul(m_calf, c_calf, i_calf, ac) + _sx_force_cross(
+            vc, _sx_inertia_mul(m_calf, c_calf, i_calf, vc)
+        )
+
+        # Backward pass
+        ft = ft + _sx_se3_dual_action(r_c, p_thigh_off, fc)
+        fh = fh + _sx_se3_dual_action(r_t, p_t, ft)
+        f1 = f1 + _sx_se3_dual_action(r_h, p_h, fh)
+
+        leg_taus.extend([ca.dot(sx_x, fh), ca.dot(sx_y, ft), ca.dot(sx_y, fc)])
+
+    tau = ca.vertcat(f1, *leg_taus)
+    return ca.Function("go2_full_body_rnea", [q, v, a], [tau], ["q", "v", "a"], ["tau"])
+
+
+@pytest.mark.cuda
+def test_casadi_gpu_rnea_parity_and_stage100_rtx4090() -> None:
+    """Real articulated Go2 RNEA in CasADi SX on GPU: ``stage`` vs unified ``stage_level``."""
+    assert torch.cuda.is_available()
+    device = torch.device("cuda")
+    model, data, _ = _build_go2_pinocchio_model()
+    rnea_fn = _build_casadi_go2_rnea_function()
+    rt = Cusadi2PlanRuntime(rnea_fn, parallel_mode="auto")
+    hints = rt.perf_hints()
+
+    batch = 4
+    horizon = 100
+    selected_mode = rt.resolve_parallel_mode(batch, horizon)
+    assert selected_mode == "stage_level"
+
+    rng = np.random.default_rng(7)
+    q_np = np.zeros((batch * horizon, 19), dtype=np.float64)
+    v_np = rng.uniform(-0.8, 0.8, size=(batch * horizon, 18))
+    a_np = rng.uniform(-2.0, 2.0, size=(batch * horizon, 18))
+    q_ref, _, _ = _nominal_standing_state(model)
+    for idx in range(batch * horizon):
+        dq = rng.uniform(-0.2, 0.2, size=18)
+        q_np[idx] = pin.integrate(model, q_ref, dq)
+
+    launcher, _ = _make_gpu_launcher()
+    Cusadi2PlanRuntime.set_gpu_launcher(launcher)
+    try:
+        q_gpu = torch.tensor(q_np, dtype=torch.float64, device=device)
+        v_gpu = torch.tensor(v_np, dtype=torch.float64, device=device)
+        a_gpu = torch.tensor(a_np, dtype=torch.float64, device=device)
+        tau_stage = torch.empty((batch * horizon, 18), dtype=torch.float64, device=device)
+        tau_sl = torch.empty((batch * horizon, 18), dtype=torch.float64, device=device)
+
+        ts = torch.cuda.Stream(device=device)
+        cs = CudaStream.from_raw(ts)
+        replays = 30
+
+        def _bench(mode: str, out_buf: torch.Tensor) -> float:
+            with CudaGraphRunner(cs, warmup_iters=2) as runner:
+
+                def _cap(_s: CudaStream) -> None:
+                    with torch.cuda.stream(ts):
+                        rt.eval_gpu(
+                            (q_gpu, v_gpu, a_gpu),
+                            (out_buf,),
+                            stream=cs,
+                            parallel_mode=mode,
+                            horizon=horizon,
+                            bypass_cache=True,
+                        )
+
+                runner.capture(_cap)
+                ev0 = torch.cuda.Event(enable_timing=True)
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev0.record(ts)
+                for _ in range(replays):
+                    runner.replay(sync=False)
+                ev1.record(ts)
+                torch.cuda.synchronize(device)
+                return float(ev0.elapsed_time(ev1) / replays)
+
+        stage_ms = _bench("stage", tau_stage)
+        stage_level_ms = _bench("stage_level", tau_sl)
+
+        # Verify numerical parity vs Pinocchio C++ pin.rnea on sample points
+        tau_s_cpu = tau_stage.cpu().numpy()
+        tau_sl_cpu = tau_sl.cpu().numpy()
+        max_diff_s = 0.0
+        max_diff_sl = 0.0
+        for idx in (0, 17, 99, 250, batch * horizon - 1):
+            tau_pin = pin.rnea(model, data, q_np[idx], v_np[idx], a_np[idx])
+            max_diff_s = max(max_diff_s, float(np.max(np.abs(tau_s_cpu[idx] - tau_pin))))
+            max_diff_sl = max(max_diff_sl, float(np.max(np.abs(tau_sl_cpu[idx] - tau_pin))))
+
+        speedup = stage_ms / stage_level_ms
+        print(
+            f"[GPU CasADi Articulated Go2 RNEA T={horizon} B={batch} RTX 4090] "
+            f"auto={selected_mode} n_instr={rt.n_instr} tier={rt.opcode_tier} "
+            f"levels={rt.num_levels} max_width={rt.max_level_width} "
+            f"peak_slots={rt.peak_live_slots} "
+            f"stage_ms={stage_ms:.4f} stage_level_ms={stage_level_ms:.4f} "
+            f"speedup={speedup:.2f}x max_diff_s={max_diff_s:.2e} "
+            f"max_diff_sl={max_diff_sl:.2e} syncs=0"
+        )
+        print(f"  [perf_hints] heavy={hints['heavy_opcodes']} hints={hints['hints']}")
+        assert max_diff_s < 1e-12
+        assert max_diff_sl < 1e-12
+    finally:
+        Cusadi2PlanRuntime.set_gpu_launcher(None)

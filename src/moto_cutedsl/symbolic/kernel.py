@@ -448,6 +448,136 @@ class Cusadi2BytecodeKernel(CuteKernel[Cusadi2KernelSpec]):
             lv = lv + cutlass.Int32(1)
 
     @cute.jit
+    def _eval_trig_op(
+        self,
+        op: int,
+        va: float,
+        vb: float,
+    ) -> float:
+        """27-op FP64 dispatcher (24 arith + ``sqrt``/``sin``/``cos``) for low register pressure."""
+        res = va
+        if op == cutlass.Int32(10):  # OP_SQRT
+            res = cute.math.sqrt(va)
+        elif op == cutlass.Int32(13):  # OP_SIN
+            res = cute.math.sin(va)
+        elif op == cutlass.Int32(14):  # OP_COS
+            res = cute.math.cos(va)
+        else:
+            res = self._eval_arith_op(op, va, vb)
+        return res
+
+    @cute.jit
+    def launch_level_trig(
+        self,
+        level_offsets: CuteTensorLike,
+        level_widths: CuteTensorLike,
+        node_ops: CuteTensorLike,
+        node_outs: CuteTensorLike,
+        node_in_a: CuteTensorLike,
+        node_in_b: CuteTensorLike,
+        const_slots: CuteTensorLike,
+        const_vals: CuteTensorLike,
+        in_offsets: CuteTensorLike,
+        out_offsets: CuteTensorLike,
+        inputs: CuteTensorLike,
+        outputs: CuteTensorLike,
+        batch_size: IndexLike,
+        n_levels: IndexLike,
+        n_consts: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        """Unified 27-op ``stage x level`` SMEM launch (``grid = batch_size * horizon``)."""
+        g_loff: GMemRead[I32] = GMemRead(level_offsets, alignment_bytes=16)
+        g_lw: GMemRead[I32] = GMemRead(level_widths, alignment_bytes=16)
+        g_ops: GMemRead[I32] = GMemRead(node_ops, alignment_bytes=16)
+        g_outs: GMemRead[I32] = GMemRead(node_outs, alignment_bytes=16)
+        g_ina: GMemRead[I32] = GMemRead(node_in_a, alignment_bytes=16)
+        g_inb: GMemRead[I32] = GMemRead(node_in_b, alignment_bytes=16)
+        g_cs: GMemRead[I32] = GMemRead(const_slots, alignment_bytes=16)
+        g_cv: GMemRead[F64] = GMemRead(const_vals, alignment_bytes=16)
+        g_ioff: GMemRead[I32] = GMemRead(in_offsets, alignment_bytes=16)
+        g_ooff: GMemRead[I32] = GMemRead(out_offsets, alignment_bytes=16)
+        g_in: GMemRead[F64] = GMemRead(inputs, alignment_bytes=16)
+        g_out: GMemWrite[F64] = GMemWrite(outputs, alignment_bytes=16)
+        threads = self.spec.block_size
+        self.kernel_level_trig(
+            g_loff,
+            g_lw,
+            g_ops,
+            g_outs,
+            g_ina,
+            g_inb,
+            g_cs,
+            g_cv,
+            g_ioff,
+            g_ooff,
+            g_in,
+            g_out,
+            n_levels,
+            n_consts,
+            total_in,
+            total_out,
+        ).launch(grid=(batch_size, 1, 1), block=(threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel_level_trig(
+        self,
+        level_offsets: GMemRead[I32],
+        level_widths: GMemRead[I32],
+        node_ops: GMemRead[I32],
+        node_outs: GMemRead[I32],
+        node_in_a: GMemRead[I32],
+        node_in_b: GMemRead[I32],
+        const_slots: GMemRead[I32],
+        const_vals: GMemRead[F64],
+        in_offsets: GMemRead[I32],
+        out_offsets: GMemRead[I32],
+        inputs: GMemRead[F64],
+        outputs: GMemWrite[F64],
+        n_levels: IndexLike,
+        n_consts: IndexLike,
+        total_in: IndexLike,
+        total_out: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        smem = cutlass.utils.SmemAllocator()
+        s_work = smem.allocate_tensor(cutlass.Float64, cute.make_layout((4096,)), 16)
+        in_base = bidx * total_in
+        out_base = bidx * total_out
+        c_idx = cutlass.Int32(tidx)
+        while c_idx < n_consts:
+            slot = cutlass.Int32(const_slots.load(c_idx))
+            s_work[slot] = cutlass.Float64(const_vals.load(c_idx))
+            c_idx = c_idx + bdim
+        cute.arch.sync_threads()
+        lv = cutlass.Int32(0)
+        while lv < n_levels:
+            off = cutlass.Int32(level_offsets.load(lv))
+            wid = cutlass.Int32(level_widths.load(lv))
+            j = cutlass.Int32(tidx)
+            while j < wid:
+                nid = off + j
+                op = cutlass.Int32(node_ops.load(nid))
+                o_idx = cutlass.Int32(node_outs.load(nid))
+                a_idx = cutlass.Int32(node_in_a.load(nid))
+                b_idx = cutlass.Int32(node_in_b.load(nid))
+                if op == cutlass.Int32(45):
+                    arg_off = cutlass.Int32(in_offsets.load(a_idx))
+                    s_work[o_idx] = cutlass.Float64(inputs.load(in_base + arg_off + b_idx))
+                elif op == cutlass.Int32(46):
+                    out_off = cutlass.Int32(out_offsets.load(a_idx))
+                    outputs.store(s_work[o_idx], out_base + out_off + b_idx)
+                else:
+                    s_work[o_idx] = self._eval_trig_op(op, s_work[a_idx], s_work[b_idx])
+                j = j + bdim
+            cute.arch.sync_threads()
+            lv = lv + cutlass.Int32(1)
+
+    @cute.jit
     def _eval_scalar_op(
         self,
         op: int,

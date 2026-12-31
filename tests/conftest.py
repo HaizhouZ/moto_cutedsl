@@ -1,0 +1,31 @@
+"""Pytest hooks ensuring exclusive GPU tests run serially on one xdist worker."""
+
+from __future__ import annotations
+
+import pytest
+
+_GPU_SERIAL_MODULES: frozenset[str] = frozenset(
+    {
+        "test_declarative_ocp.py",
+        "test_symbolic_cusadi2.py",
+        "test_gpu_full_pipeline.py",
+        "test_autotuner.py",
+    }
+)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Group all CUDA / Graph-replay tests onto one xdist worker (``gpu_serial``).
+
+    Pure-CPU tests remain parallel across all workers, eliminating RTX 4090
+    stream/timing contention between concurrent ``pytest-xdist`` workers.
+    """
+    marker = pytest.mark.xdist_group("gpu_serial")
+    for item in items:
+        filename = item.path.name
+        if (
+            filename.endswith("_gpu.py")
+            or filename in _GPU_SERIAL_MODULES
+            or item.get_closest_marker("cuda") is not None
+        ):
+            item.add_marker(marker)
