@@ -6,6 +6,7 @@ from moto_cutedsl.optimizers.fused.components import (
     FusedMathComponent as FusedMathComponent,
 )
 from moto_cutedsl.optimizers.fused.kernel import (
+    BlockedLdltKernel as BlockedLdltKernel,
     MultiCtaPanelTrsmKernel as MultiCtaPanelTrsmKernel,
     MultiCtaTrailingGemmKernel as MultiCtaTrailingGemmKernel,
     NodeParallelFusedKernel as NodeParallelFusedKernel,
@@ -18,6 +19,7 @@ from moto_cutedsl.optimizers.fused.kernel import (
 )
 from moto_cutedsl.optimizers.fused.model import TileLayoutModel as TileLayoutModel
 from moto_cutedsl.optimizers.fused.spec import (
+    CacheBundle,
     EdgeBucketPlan as EdgeBucketPlan,
     FusedPipelineSpec as FusedPipelineSpec,
     FusedSolveAdapter as FusedSolveAdapter,
@@ -36,6 +38,7 @@ from moto_cutedsl.optimizers.fused.workspace import (
 )
 
 __all__ = [
+    "CacheBundle",
     "GraphScheduleSummary",
     "HardwareSpec",
     "ScheduleAutotuner",

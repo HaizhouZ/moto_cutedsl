@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +11,6 @@ import pytest
 import torch
 
 ca = pytest.importorskip("casadi")
-c2 = pytest.importorskip("cusadi2")
 
 from kCuteDSL.aot import CudaGraphRunner, CudaStream  # noqa: E402
 from tests.torch_backend import TensorHandle, TorchCudaBlockLinalgBackend  # noqa: E402
@@ -175,10 +176,12 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
             dl_linb = from_dlpack(bufs["level_in_b"], assumed_align=16)
             dl_lcs = from_dlpack(bufs["level_const_slots"], assumed_align=16)
             dl_lcv = from_dlpack(bufs["level_const_vals"], assumed_align=16)
-            ck_l = (f"{rt.name}_level", total_lanes)
+            tier = getattr(rt, "opcode_tier", "full")
+            ck_l = (f"{rt.name}_level_{tier}", total_lanes)
             if ck_l not in compiled_cache:
+                lv_fn = kernel_op.launch_level_arith if tier == "arith" else kernel_op.launch_level
                 compiled_cache[ck_l] = cute.compile(
-                    kernel_op.launch_level,
+                    lv_fn,
                     dl_loff,
                     dl_lw,
                     dl_lops,
@@ -219,10 +222,71 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
                 cu_st,
             )
         elif parallel_mode == "stage":
-            ck_s = (f"{rt.name}_stage", batch * horizon)
-            if ck_s not in compiled_cache:
-                compiled_cache[ck_s] = cute.compile(
-                    kernel_op.launch_stage,
+            tier = getattr(rt, "opcode_tier", "full")
+            if tier == "arith":
+                ck_s = (f"{rt.name}_stage_arith", batch * horizon)
+                if ck_s not in compiled_cache:
+                    compiled_cache[ck_s] = cute.compile(
+                        kernel_op.launch_arith,
+                        dl_ops,
+                        dl_outs,
+                        dl_ina,
+                        dl_inb,
+                        dl_ioff,
+                        dl_ooff,
+                        dl_c,
+                        dl_in,
+                        dl_w,
+                        dl_out,
+                        batch * horizon,
+                        rt.n_instr,
+                        rt.sz_w,
+                        rt.total_in,
+                        rt.total_out,
+                        cu_st,
+                    )
+                compiled_cache[ck_s](
+                    dl_ops,
+                    dl_outs,
+                    dl_ina,
+                    dl_inb,
+                    dl_ioff,
+                    dl_ooff,
+                    dl_c,
+                    dl_in,
+                    dl_w,
+                    dl_out,
+                    batch * horizon,
+                    rt.n_instr,
+                    rt.sz_w,
+                    rt.total_in,
+                    rt.total_out,
+                    cu_st,
+                )
+            else:
+                ck_s = (f"{rt.name}_stage", batch * horizon)
+                if ck_s not in compiled_cache:
+                    compiled_cache[ck_s] = cute.compile(
+                        kernel_op.launch_stage,
+                        dl_ops,
+                        dl_outs,
+                        dl_ina,
+                        dl_inb,
+                        dl_ioff,
+                        dl_ooff,
+                        dl_c,
+                        dl_in,
+                        dl_w,
+                        dl_out,
+                        batch,
+                        horizon,
+                        rt.n_instr,
+                        rt.sz_w,
+                        rt.total_in,
+                        rt.total_out,
+                        cu_st,
+                    )
+                compiled_cache[ck_s](
                     dl_ops,
                     dl_outs,
                     dl_ina,
@@ -241,30 +305,13 @@ def _make_gpu_launcher() -> tuple[Any, dict[tuple[str, int], Any]]:
                     rt.total_out,
                     cu_st,
                 )
-            compiled_cache[ck_s](
-                dl_ops,
-                dl_outs,
-                dl_ina,
-                dl_inb,
-                dl_ioff,
-                dl_ooff,
-                dl_c,
-                dl_in,
-                dl_w,
-                dl_out,
-                batch,
-                horizon,
-                rt.n_instr,
-                rt.sz_w,
-                rt.total_in,
-                rt.total_out,
-                cu_st,
-            )
         else:
-            ck = (rt.name, total_lanes)
+            tier = getattr(rt, "opcode_tier", "full")
+            ck = (f"{rt.name}_{tier}", total_lanes)
             if ck not in compiled_cache:
+                b_fn = kernel_op.launch_arith if tier == "arith" else kernel_op.launch
                 compiled_cache[ck] = cute.compile(
-                    kernel_op.launch,
+                    b_fn,
                     dl_ops,
                     dl_outs,
                     dl_ina,
@@ -466,6 +513,10 @@ def test_gpu_cusadi2_bytecode_go2_parity_and_graph_replay_rtx4090(tmp_path: Path
         assert max_f < 1e-12
         assert max_jx < 1e-12
         assert max_ju < 1e-12
+        go2_hints = dyn.plan_runtime().perf_hints()
+        assert go2_hints["opcode_tier"] == "arith"
+        assert go2_hints["heavy_opcodes"] == []
+        assert go2_hints["hints"] == []
 
         # Cost / grad / Hessian on GPU
         c_v = torch.zeros((batch,), dtype=torch.float64, device=device)
@@ -506,20 +557,31 @@ def test_gpu_cusadi2_bytecode_go2_parity_and_graph_replay_rtx4090(tmp_path: Path
         assert float((r_con[0].cpu() - torch.tensor(rb_r.full()).reshape(24)).abs().max()) < 1e-12
         assert float((juc[0].cpu() - torch.tensor(jub_r.full())).abs().max()) < 1e-12
 
-        # Real cusadi2 binary .plan export & read_plan roundtrip
-        written = Cusadi2PlanExporter.export_plans(
-            {"go2_dyn": dyn, "go2_cost": cost, "go2_term": term_cost, "go2_con": con},
-            str(tmp_path),
-            n_stages=1,
-            write_kernel=True,
-            dtype="double",
-        )
-        assert len(written) == 5
-        for p in written.values():
-            path = Path(p)
-            assert path.exists()
-            assert path.stat().st_size > 0
-        assert c2.read_plan(written["go2_dyn"]) is not None
+        # Optional external cusadi2 binary .plan export & read_plan roundtrip
+        if importlib.util.find_spec("cusadi2") is not None:
+            c2 = importlib.import_module("cusadi2")
+            written = Cusadi2PlanExporter.export_plans(
+                {"go2_dyn": dyn, "go2_cost": cost, "go2_term": term_cost, "go2_con": con},
+                str(tmp_path),
+                n_stages=1,
+                write_kernel=True,
+                dtype="double",
+            )
+            assert len(written) == 5
+            for p in written.values():
+                path = Path(p)
+                assert path.exists()
+                assert path.stat().st_size > 0
+            assert c2.read_plan(written["go2_dyn"]) is not None
+        else:
+            with pytest.raises(ImportError):
+                Cusadi2PlanExporter.export_plans(
+                    {"go2_dyn": dyn},
+                    str(tmp_path),
+                    n_stages=1,
+                    write_kernel=True,
+                    dtype="double",
+                )
 
         # Real CudaGraphRunner capture & replay (syncs == 0!)
         t_stream = torch.cuda.Stream(device=device)
@@ -1037,6 +1099,231 @@ def test_ssa_cse_and_const_folding_rtx4090() -> None:
         go2_rt = dyn.plan_runtime()
         print(f"[SSA Opt Go2 SRBD] {go2_rt.opt_stats}")
         assert int(go2_rt.opt_stats["opt_insts"]) <= int(go2_rt.opt_stats["raw_insts"])
+    finally:
+        Cusadi2PlanRuntime.set_gpu_launcher(None)
+
+
+@pytest.mark.cuda
+def test_all_scalar_math_opcodes_and_2link_arm_rtx4090() -> None:
+    """Verify all newly added scalar math opcodes (<1e-12) + nonlinear 2-link arm on RTX 4090."""
+    import numpy as np
+    from kCuteDSL.aot import CudaGraphRunner, CudaStream
+
+    from moto_cutedsl.symbolic.kernel import SUPPORTED_CASADI_OPCODES
+
+    assert torch.cuda.is_available()
+    assert len(SUPPORTED_CASADI_OPCODES) == 50
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    launcher, _ = _make_gpu_launcher()
+    Cusadi2PlanRuntime.set_gpu_launcher(launcher)
+    try:
+        Cusadi2PlanRuntime.clear_cache()
+        x = ca.SX.sym("x", 1)
+        y = ca.SX.sym("y", 1)
+        u = x[0]  # in [0.15, 0.85] -> safe domain for all inverse trig / log / sqrt
+        v = y[0]  # in [1.15, 2.50] -> safe domain for acosh
+        exprs = [
+            ca.exp(u),
+            ca.log(u),
+            ca.power(v, u),
+            ca.sqrt(v),
+            ca.sin(u),
+            ca.cos(u),
+            ca.tan(u),
+            ca.asin(u),
+            ca.acos(u),
+            ca.atan(u),
+            ca.floor(v),
+            ca.ceil(v),
+            ca.fmod(v, u),
+            ca.copysign(u, -v),
+            ca.erf(u),
+            ca.sinh(u),
+            ca.cosh(u),
+            ca.tanh(u),
+            ca.asinh(u),
+            ca.acosh(v),
+            ca.atanh(u),
+            ca.atan2(v, u),
+            ca.log1p(u),
+            ca.expm1(u),
+            ca.hypot(v, u),
+        ]
+        op_names = [
+            "exp",
+            "log",
+            "pow",
+            "sqrt",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "floor",
+            "ceil",
+            "fmod",
+            "copysign",
+            "erf",
+            "sinh",
+            "cosh",
+            "tanh",
+            "asinh",
+            "acosh",
+            "atanh",
+            "atan2",
+            "log1p",
+            "expm1",
+            "hypot",
+        ]
+        fn_ops = ca.Function("all_scalar_math_ops", [x, y], [ca.vertcat(*exprs)], ["x", "y"], ["z"])
+        rt_ops = Cusadi2PlanRuntime(fn_ops)
+
+        b_sz = 16
+        xt = 0.15 + 0.70 * torch.rand((b_sz, 1), dtype=torch.float64, device=device)
+        yt = 1.15 + 1.35 * torch.rand((b_sz, 1), dtype=torch.float64, device=device)
+        zt = torch.empty((b_sz, len(exprs)), dtype=torch.float64, device=device)
+        ts = torch.cuda.Stream(device=device)
+        cs = CudaStream.from_raw(ts)
+        with torch.cuda.stream(ts):
+            rt_ops.eval_gpu((xt, yt), (zt,), stream=cs, bypass_cache=True)
+        torch.cuda.synchronize(device)
+
+        ref = torch.stack(
+            [
+                torch.tensor(
+                    np.asarray(fn_ops(xt[b].cpu().numpy(), yt[b].cpu().numpy())).ravel(),
+                    dtype=torch.float64,
+                )
+                for b in range(b_sz)
+            ]
+        ).to(device)
+        per_op_err = (zt - ref).abs().max(dim=0).values
+        max_err = float(per_op_err.max())
+        worst_idx = int(per_op_err.argmax())
+        print(
+            f"\n[All Scalar Math Opcodes RTX 4090] count={len(SUPPORTED_CASADI_OPCODES)} "
+            f"tested={len(exprs)} max_err={max_err:.2e} worst={op_names[worst_idx]}"
+        )
+        assert max_err < 1e-12
+
+        # Realistic nonlinear 2-link arm dynamics using sin, cos, sqrt, atan2, exp, tanh
+        dt = 0.02
+        m1, m2, l1, l2, g = 1.2, 0.8, 0.5, 0.4, 9.81
+
+        def _two_link_dyn(s: Any, tau: Any) -> Any:
+            q1, q2, dq1, dq2 = s[0], s[1], s[2], s[3]
+            c2 = ca.cos(q2)
+            s2 = ca.sin(q2)
+            d11 = (m1 + m2) * l1 * l1 + m2 * l2 * l2 + 2.0 * m2 * l1 * l2 * c2
+            d12 = m2 * l2 * l2 + m2 * l1 * l2 * c2
+            d22 = m2 * l2 * l2
+            det = d11 * d22 - d12 * d12
+            # Smooth viscous/Coulomb friction (tanh + exp) + tip angle feature (atan2 + sqrt)
+            damp1 = 0.1 * ca.tanh(dq1) + 0.02 * ca.exp(-dq1 * dq1) * dq1
+            damp2 = 0.1 * ca.tanh(dq2) + 0.02 * ca.exp(-dq2 * dq2) * dq2
+            tip_x = l1 * ca.cos(q1) + l2 * ca.cos(q1 + q2)
+            tip_y = l1 * ca.sin(q1) + l2 * ca.sin(q1 + q2)
+            tip_r = ca.sqrt(tip_x * tip_x + tip_y * tip_y)
+            tip_ang = ca.atan2(tip_y, tip_x)
+            h = -m2 * l1 * l2 * s2
+            g1 = (m1 + m2) * g * l1 * ca.cos(q1) + m2 * g * l2 * ca.cos(q1 + q2)
+            g2 = m2 * g * l2 * ca.cos(q1 + q2)
+            rhs1 = tau[0] - h * (2.0 * dq1 * dq2 + dq2 * dq2) - g1 - damp1
+            rhs2 = tau[1] + h * dq1 * dq1 - g2 - damp2
+            ddq1 = (d22 * rhs1 - d12 * rhs2) / det
+            ddq2 = (-d12 * rhs1 + d11 * rhs2) / det
+            return ca.vertcat(
+                q1 + dt * dq1, q2 + dt * dq2, dq1 + dt * ddq1, dq2 + dt * ddq2, tip_r, tip_ang
+            )
+
+        s_sym = ca.SX.sym("s", 4)
+        tau_sym = ca.SX.sym("tau", 2)
+        fn_arm = ca.Function("two_link_arm", [s_sym, tau_sym], [_two_link_dyn(s_sym, tau_sym)])
+        rt_arm = Cusadi2PlanRuntime(fn_arm)
+        arm_hints = rt_arm.perf_hints()
+        assert arm_hints["opcode_tier"] == "full"
+        arm_heavy = arm_hints["heavy_opcodes"]
+        assert isinstance(arm_heavy, list)
+        assert {"atan2", "tanh", "exp"}.issubset(arm_heavy)
+        arm_hint_msgs = arm_hints["hints"]
+        assert isinstance(arm_hint_msgs, list)
+        assert len(arm_hint_msgs) >= 1
+
+        # Verify batch, level, and stage modes inside CudaGraphRunner (syncs == 0)
+        b_arm, h_arm = 4, 8
+        s_in = torch.randn((b_arm * h_arm, 4), dtype=torch.float64, device=device) * 0.4
+        tau_in = torch.randn((b_arm * h_arm, 2), dtype=torch.float64, device=device)
+        out_b = torch.empty((b_arm, 6), dtype=torch.float64, device=device)
+        out_l = torch.empty((b_arm, 6), dtype=torch.float64, device=device)
+        out_s = torch.empty((b_arm * h_arm, 6), dtype=torch.float64, device=device)
+
+        with CudaGraphRunner(cs, warmup_iters=2) as runner:
+
+            def _cap_b(_s: CudaStream) -> None:
+                with torch.cuda.stream(ts):
+                    rt_arm.eval_gpu(
+                        (s_in[:b_arm], tau_in[:b_arm]),
+                        (out_b,),
+                        stream=cs,
+                        parallel_mode="batch",
+                        bypass_cache=True,
+                    )
+
+            runner.capture(_cap_b)
+            runner.replay(sync=True)
+
+        with CudaGraphRunner(cs, warmup_iters=2) as runner:
+
+            def _cap_l(_s: CudaStream) -> None:
+                with torch.cuda.stream(ts):
+                    rt_arm.eval_gpu(
+                        (s_in[:b_arm], tau_in[:b_arm]),
+                        (out_l,),
+                        stream=cs,
+                        parallel_mode="level",
+                        bypass_cache=True,
+                    )
+
+            runner.capture(_cap_l)
+            runner.replay(sync=True)
+
+        with CudaGraphRunner(cs, warmup_iters=2) as runner:
+
+            def _cap_s(_s: CudaStream) -> None:
+                with torch.cuda.stream(ts):
+                    rt_arm.eval_gpu(
+                        (s_in, tau_in),
+                        (out_s,),
+                        stream=cs,
+                        parallel_mode="stage",
+                        horizon=h_arm,
+                        bypass_cache=True,
+                    )
+
+            runner.capture(_cap_s)
+            runner.replay(sync=True)
+
+        arm_ref = torch.stack(
+            [
+                torch.tensor(
+                    np.asarray(fn_arm(s_in[b].cpu().numpy(), tau_in[b].cpu().numpy())).ravel(),
+                    dtype=torch.float64,
+                )
+                for b in range(b_arm)
+            ]
+        ).to(device)
+        err_arm_b = float((out_b - arm_ref).abs().max())
+        err_arm_l = float((out_l - arm_ref).abs().max())
+        err_arm_s = float((out_s[:b_arm] - arm_ref).abs().max())
+        print(
+            f"[2-Link Arm Nonlinear RTX 4090] batch={err_arm_b:.2e} "
+            f"level={err_arm_l:.2e} stage={err_arm_s:.2e} syncs=0"
+        )
+        assert err_arm_b < 1e-12
+        assert err_arm_l < 1e-12
+        assert err_arm_s < 1e-12
     finally:
         Cusadi2PlanRuntime.set_gpu_launcher(None)
 

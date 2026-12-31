@@ -1297,6 +1297,145 @@ class SymmetricLdltKernel(CuteKernel[FusedPipelineSpec]):
             raise ValueError(f"SymmetricLdltKernel requires n <= 64 (SMEM limit), got {n}")
         return LaunchConfig(grid=(n, 1, 1), block=(64, 1, 1), smem_bytes=(4096 + 128) * 8)
 
+    def aot_cache_key(self) -> str:
+        """Deterministic AOT cache key derived from ``aot_signature()`` and spec."""
+        sig = self.aot_signature()
+        tensor_sig = ",".join(f"{t.name}:{t.dtype}:{t.access}" for t in sig.tensors)
+        return f"{sig.name}|block=64|packed_max=96|{tensor_sig}"
+
+    def aot_metadata(self) -> dict[str, object]:
+        """Exportable AOT signature metadata for compile-cache inspection."""
+        sig = self.aot_signature()
+        return {
+            "name": sig.name,
+            "cache_key": self.aot_cache_key(),
+            "max_n_full_smem": 64,
+            "max_n_packed_smem": 96,
+            "num_tensors": len(sig.tensors),
+        }
+
+    @cute.jit
+    def launch_packed96(
+        self,
+        sym_mat: CuteTensorLike,
+        rhs_sol: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        num_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        """Launch fused packed lower-triangular FP64 ``LDL^T`` solve (``n <= 96``, <48 KB SMEM)."""
+        g_mat: GMemRead[F64] = GMemRead(sym_mat, alignment_bytes=16)
+        g_rhs: GMemReadWrite[F64] = GMemReadWrite(rhs_sol, alignment_bytes=16)
+        self.kernel_packed96(g_mat, g_rhs, n, num_rhs).launch(
+            grid=(batch_size, 1, 1),
+            block=(96, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_packed96(
+        self,
+        sym_mat: GMemRead[F64],
+        rhs_sol: GMemReadWrite[F64],
+        n: IndexLike,
+        num_rhs: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+
+        # Packed lower-triangular SMEM: 96*97/2 = 4656 f64s (37.2 KB) + 2*96 f64s (1.5 KB) = 38.8 KB
+        smem = cutlass.utils.SmemAllocator()
+        s_tri = smem.allocate_tensor(cutlass.Float64, cute.make_layout((4656,)), 16)
+        s_d = smem.allocate_tensor(cutlass.Float64, cute.make_layout((96,)), 16)
+        s_col = smem.allocate_tensor(cutlass.Float64, cute.make_layout((96,)), 16)
+
+        mat_base = bidx * n * n
+        rhs_base = bidx * n * num_rhs
+        half = cutlass.Float64(0.5)
+
+        # 1. Load & symmetrize lower triangle into packed SMEM s_tri
+        r = cutlass.Int32(0)
+        while r < n:
+            row_off = (r * (r + cutlass.Int32(1))) // cutlass.Int32(2)
+            c = tidx
+            while c <= r:
+                v_rc = cutlass.Float64(sym_mat.load(mat_base + r * n + c))
+                v_cr = cutlass.Float64(sym_mat.load(mat_base + c * n + r))
+                s_tri[row_off + c] = half * (v_rc + v_cr)
+                c = c + bdim
+            r = r + cutlass.Int32(1)
+        cute.arch.sync_threads()
+
+        # 2. Cooperative packed A = L diag(d) L^T factorization (handles negative pivots)
+        k = n - n
+        while k < n:
+            k_diag = (k * (k + cutlass.Int32(1))) // cutlass.Int32(2) + k
+            dk = s_tri[k_diag]
+            if tidx == 0:
+                s_d[k] = dk
+            rem = n - (k + cutlass.Int32(1))
+            if rem > 0:
+                r_off = tidx
+                while r_off < rem:
+                    rr = k + cutlass.Int32(1) + r_off
+                    tri_rk = (rr * (rr + cutlass.Int32(1))) // cutlass.Int32(2) + k
+                    raw_col = s_tri[tri_rk]
+                    s_col[rr] = raw_col
+                    s_tri[tri_rk] = raw_col / dk
+                    r_off = r_off + bdim
+                cute.arch.sync_threads()
+
+                trail_r = k + cutlass.Int32(1)
+                while trail_r < n:
+                    tr_off = (trail_r * (trail_r + cutlass.Int32(1))) // cutlass.Int32(2)
+                    l_rk = s_tri[tr_off + k]
+                    cc = k + cutlass.Int32(1) + tidx
+                    while cc <= trail_r:
+                        s_tri[tr_off + cc] = s_tri[tr_off + cc] - l_rk * s_col[cc]
+                        cc = cc + bdim
+                    trail_r = trail_r + cutlass.Int32(1)
+                cute.arch.sync_threads()
+            k = k + cutlass.Int32(1)
+        cute.arch.sync_threads()
+
+        # 3. Parallel multi-RHS triangular solves reusing hot packed SMEM L & d
+        col = cutlass.Int32(tidx)
+        while col < num_rhs:
+            i = cutlass.Int32(1)
+            while i < n:
+                io = (i * (i + cutlass.Int32(1))) // cutlass.Int32(2)
+                acc = cutlass.Float64(rhs_sol.load(rhs_base + i * num_rhs + col))
+                j = n - n
+                while j < i:
+                    acc = acc - s_tri[io + j] * cutlass.Float64(
+                        rhs_sol.load(rhs_base + j * num_rhs + col)
+                    )
+                    j = j + cutlass.Int32(1)
+                rhs_sol.store(acc, rhs_base + i * num_rhs + col)
+                i = i + cutlass.Int32(1)
+
+            i_d = n - n
+            while i_d < n:
+                yv = cutlass.Float64(rhs_sol.load(rhs_base + i_d * num_rhs + col))
+                rhs_sol.store(yv / s_d[i_d], rhs_base + i_d * num_rhs + col)
+                i_d = i_d + cutlass.Int32(1)
+
+            i_b = n - cutlass.Int32(2)
+            while i_b >= 0:
+                acc_b = cutlass.Float64(rhs_sol.load(rhs_base + i_b * num_rhs + col))
+                j_b = i_b + cutlass.Int32(1)
+                while j_b < n:
+                    jo = (j_b * (j_b + cutlass.Int32(1))) // cutlass.Int32(2)
+                    acc_b = acc_b - s_tri[jo + i_b] * cutlass.Float64(
+                        rhs_sol.load(rhs_base + j_b * num_rhs + col)
+                    )
+                    j_b = j_b + cutlass.Int32(1)
+                rhs_sol.store(acc_b, rhs_base + i_b * num_rhs + col)
+                i_b = i_b - cutlass.Int32(1)
+            col = col + bdim
+
     @cute.jit
     def launch(
         self,
@@ -1419,7 +1558,567 @@ class SymmetricLdltKernel(CuteKernel[FusedPipelineSpec]):
             col = col + bdim
 
 
+@aot_kernel("blocked_ldlt_n1000")
+class BlockedLdltKernel(CuteKernel[FusedPipelineSpec]):
+    """Blocked right-looking multi-CTA ``LDL^T`` + solve scaling to ``n >= 1000`` (FP32 & FP64).
+
+    Factorizes symmetric SPD or indefinite ``A (B, n, n)`` in-place via ``nb = 32`` panels:
+      1. ``panel_factor``: cooperative SMEM ``L_11 D_11 L_11^T`` (handles negative pivots)
+      2. ``panel_trsm``:   parallel row-block solve for ``L_21``
+      3. ``trailing_syrk``: multi-CTA symmetric rank-k update ``A_22 -= L_21 D_11 L_21^T``
+      4. ``solve_rhs``:    parallel multi-RHS ``L y = b; D z = y; L^T x = z``
+    Zero cuSOLVER, zero host sync, full ``CudaGraphRunner`` capture compatibility.
+    """
+
+    @classmethod
+    def default_spec(cls) -> FusedPipelineSpec:
+        return FusedPipelineSpec()
+
+    def aot_signature(self) -> AotSpec:
+        mat_dim = SymDim("B_nn", divisibility=1, min_value=1)
+        d_dim = SymDim("B_n", divisibility=1, min_value=1)
+        rhs_dim = SymDim("B_nr", divisibility=1, min_value=1)
+        return AotSpec(
+            name="blocked_ldlt_n1000",
+            tensors=(
+                SymbolicTensorSpec("sym_mat", "float64", (mat_dim,), access="read"),
+                SymbolicTensorSpec("diag_d", "float64", (d_dim,), access="read"),
+                SymbolicTensorSpec("rhs_sol", "float64", (rhs_dim,), access="readwrite"),
+            ),
+        )
+
+    def launch_config(self, n: int) -> LaunchConfig:
+        if n <= 0:
+            raise ValueError("n must be positive")
+        return LaunchConfig(grid=(n, 1, 1), block=(128, 1, 1), smem_bytes=32 * 32 * 8)
+
+    @cute.jit
+    def launch(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        rhs: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        num_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemRead[F64] = GMemRead(mat, alignment_bytes=16)
+        g_d: GMemRead[F64] = GMemRead(diag_d, alignment_bytes=16)
+        g_r: GMemReadWrite[F64] = GMemReadWrite(rhs, alignment_bytes=16)
+        self._k_solve_rhs_f64(g_m, g_d, g_r, n, num_rhs).launch(
+            grid=(batch_size, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mat: GMemRead[F64],
+        diag_d: GMemRead[F64],
+        rhs: GMemReadWrite[F64],
+        n: IndexLike,
+        num_rhs: IndexLike,
+    ) -> None:
+        _ = (mat, diag_d, rhs, n, num_rhs)
+
+    # ------------------------- FP64 Blocked LDL^T -------------------------
+    @cute.jit
+    def panel_factor_f64(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemReadWrite[F64] = GMemReadWrite(mat, alignment_bytes=16)
+        g_d: GMemWrite[F64] = GMemWrite(diag_d, alignment_bytes=16)
+        self._k_panel_factor_f64(g_m, g_d, n, p0, pw).launch(
+            grid=(batch_size, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def _k_panel_factor_f64(
+        self,
+        mat: GMemReadWrite[F64],
+        diag_d: GMemWrite[F64],
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        smem = cutlass.utils.SmemAllocator()
+        s_p = smem.allocate_tensor(cutlass.Float64, cute.make_layout((1024,)), 16)
+        s_c = smem.allocate_tensor(cutlass.Float64, cute.make_layout((32,)), 16)
+        m_base = bidx * n * n
+        d_base = bidx * n
+
+        idx = cutlass.Int32(tidx)
+        tot = pw * pw
+        while idx < tot:
+            rr = idx // pw
+            cc = idx - rr * pw
+            s_p[rr * pw + cc] = cutlass.Float64(mat.load(m_base + (p0 + rr) * n + (p0 + cc)))
+            idx = idx + bdim
+        cute.arch.sync_threads()
+
+        k = cutlass.Int32(0)
+        while k < pw:
+            dk = s_p[k * pw + k]
+            if tidx == 0:
+                diag_d.store(dk, d_base + p0 + k)
+            rem = pw - (k + cutlass.Int32(1))
+            if rem > 0:
+                ro = tidx
+                while ro < rem:
+                    r = k + cutlass.Int32(1) + ro
+                    raw = s_p[r * pw + k]
+                    s_c[r] = raw
+                    s_p[r * pw + k] = raw / dk
+                    ro = ro + bdim
+                cute.arch.sync_threads()
+                ti = tidx
+                t_tot = rem * rem
+                while ti < t_tot:
+                    r_o = ti // rem
+                    c_o = ti - r_o * rem
+                    if c_o <= r_o:
+                        rr2 = k + cutlass.Int32(1) + r_o
+                        cc2 = k + cutlass.Int32(1) + c_o
+                        s_p[rr2 * pw + cc2] = s_p[rr2 * pw + cc2] - s_p[rr2 * pw + k] * s_c[cc2]
+                    ti = ti + bdim
+                cute.arch.sync_threads()
+            k = k + cutlass.Int32(1)
+
+        idx2 = cutlass.Int32(tidx)
+        while idx2 < tot:
+            rr3 = idx2 // pw
+            cc3 = idx2 - rr3 * pw
+            if cc3 < rr3:
+                mat.store(s_p[rr3 * pw + cc3], m_base + (p0 + rr3) * n + (p0 + cc3))
+            idx2 = idx2 + bdim
+
+    @cute.jit
+    def panel_trsm_f64(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemReadWrite[F64] = GMemReadWrite(mat, alignment_bytes=16)
+        g_d: GMemRead[F64] = GMemRead(diag_d, alignment_bytes=16)
+        rem = n - (p0 + pw)
+        if rem > 0:
+            rows_per_cta = 128
+            grid_y = (rem + rows_per_cta - 1) // rows_per_cta
+            self._k_panel_trsm_f64(g_m, g_d, n, p0, pw).launch(
+                grid=(batch_size, grid_y, 1), block=(128, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def _k_panel_trsm_f64(
+        self,
+        mat: GMemReadWrite[F64],
+        diag_d: GMemRead[F64],
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        r = p0 + pw + bidy * bdim + tidx
+        if r < n:
+            m_base = bidx * n * n
+            d_base = bidx * n
+            row_off = m_base + r * n + p0
+            # Forward solve L_21[r, :] * L_11^T * D_11 = A_21[r, :]
+            k = cutlass.Int32(0)
+            while k < pw:
+                acc = cutlass.Float64(mat.load(row_off + k))
+                j = cutlass.Int32(0)
+                while j < k:
+                    l_kj = cutlass.Float64(mat.load(m_base + (p0 + k) * n + (p0 + j)))
+                    dj = cutlass.Float64(diag_d.load(d_base + p0 + j))
+                    acc = acc - cutlass.Float64(mat.load(row_off + j)) * dj * l_kj
+                    j = j + cutlass.Int32(1)
+                dk = cutlass.Float64(diag_d.load(d_base + p0 + k))
+                mat.store(acc / dk, row_off + k)
+                k = k + cutlass.Int32(1)
+
+    @cute.jit
+    def trailing_syrk_f64(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemReadWrite[F64] = GMemReadWrite(mat, alignment_bytes=16)
+        g_d: GMemRead[F64] = GMemRead(diag_d, alignment_bytes=16)
+        rem = n - (p0 + pw)
+        if rem > 0:
+            tile = 16
+            nt = (rem + tile - 1) // tile
+            self._k_trailing_syrk_f64(g_m, g_d, n, p0, pw).launch(
+                grid=(nt, nt, batch_size), block=(tile, tile, 1), stream=stream
+            )
+
+    @cute.kernel
+    def _k_trailing_syrk_f64(
+        self,
+        mat: GMemReadWrite[F64],
+        diag_d: GMemRead[F64],
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+    ) -> None:
+        tx, ty, _ = cute.arch.thread_idx()
+        bx, by, bz = cute.arch.block_idx()
+        if by >= bx:
+            r = p0 + pw + by * cutlass.Int32(16) + ty
+            c = p0 + pw + bx * cutlass.Int32(16) + tx
+            if r < n and c <= r:
+                m_base = bz * n * n
+                d_base = bz * n
+                acc = cutlass.Float64(0.0)
+                k = cutlass.Int32(0)
+                while k < pw:
+                    l_rk = cutlass.Float64(mat.load(m_base + r * n + p0 + k))
+                    l_ck = cutlass.Float64(mat.load(m_base + c * n + p0 + k))
+                    dk = cutlass.Float64(diag_d.load(d_base + p0 + k))
+                    acc = acc + l_rk * dk * l_ck
+                    k = k + cutlass.Int32(1)
+                idx = m_base + r * n + c
+                mat.store(cutlass.Float64(mat.load(idx)) - acc, idx)
+
+    @cute.jit
+    def solve_rhs_f64(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        rhs: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        num_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemRead[F64] = GMemRead(mat, alignment_bytes=16)
+        g_d: GMemRead[F64] = GMemRead(diag_d, alignment_bytes=16)
+        g_r: GMemReadWrite[F64] = GMemReadWrite(rhs, alignment_bytes=16)
+        self._k_solve_rhs_f64(g_m, g_d, g_r, n, num_rhs).launch(
+            grid=(batch_size, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def _k_solve_rhs_f64(
+        self,
+        mat: GMemRead[F64],
+        diag_d: GMemRead[F64],
+        rhs: GMemReadWrite[F64],
+        n: IndexLike,
+        num_rhs: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        m_base = bidx * n * n
+        d_base = bidx * n
+        r_base = bidx * n * num_rhs
+        col = tidx
+        while col < num_rhs:
+            i = cutlass.Int32(1)
+            while i < n:
+                acc = cutlass.Float64(rhs.load(r_base + i * num_rhs + col))
+                j = cutlass.Int32(0)
+                while j < i:
+                    acc = acc - cutlass.Float64(mat.load(m_base + i * n + j)) * cutlass.Float64(
+                        rhs.load(r_base + j * num_rhs + col)
+                    )
+                    j = j + cutlass.Int32(1)
+                rhs.store(acc, r_base + i * num_rhs + col)
+                i = i + cutlass.Int32(1)
+            i_d = cutlass.Int32(0)
+            while i_d < n:
+                yv = cutlass.Float64(rhs.load(r_base + i_d * num_rhs + col))
+                rhs.store(
+                    yv / cutlass.Float64(diag_d.load(d_base + i_d)), r_base + i_d * num_rhs + col
+                )
+                i_d = i_d + cutlass.Int32(1)
+            i_b = n - cutlass.Int32(2)
+            while i_b >= 0:
+                acc_b = cutlass.Float64(rhs.load(r_base + i_b * num_rhs + col))
+                j_b = i_b + cutlass.Int32(1)
+                while j_b < n:
+                    acc_b = acc_b - cutlass.Float64(
+                        mat.load(m_base + j_b * n + i_b)
+                    ) * cutlass.Float64(rhs.load(r_base + j_b * num_rhs + col))
+                    j_b = j_b + cutlass.Int32(1)
+                rhs.store(acc_b, r_base + i_b * num_rhs + col)
+                i_b = i_b - cutlass.Int32(1)
+            col = col + bdim
+
+    # ------------------------- FP32 Blocked LDL^T -------------------------
+    @cute.jit
+    def panel_factor_f32(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemReadWrite[F32] = GMemReadWrite(mat, alignment_bytes=16)
+        g_d: GMemWrite[F32] = GMemWrite(diag_d, alignment_bytes=16)
+        self._k_panel_factor_f32(g_m, g_d, n, p0, pw).launch(
+            grid=(batch_size, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def _k_panel_factor_f32(
+        self,
+        mat: GMemReadWrite[F32],
+        diag_d: GMemWrite[F32],
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        smem = cutlass.utils.SmemAllocator()
+        s_p = smem.allocate_tensor(cutlass.Float32, cute.make_layout((1024,)), 16)
+        s_c = smem.allocate_tensor(cutlass.Float32, cute.make_layout((32,)), 16)
+        m_base = bidx * n * n
+        d_base = bidx * n
+
+        idx = cutlass.Int32(tidx)
+        tot = pw * pw
+        while idx < tot:
+            rr = idx // pw
+            cc = idx - rr * pw
+            s_p[rr * pw + cc] = cutlass.Float32(mat.load(m_base + (p0 + rr) * n + (p0 + cc)))
+            idx = idx + bdim
+        cute.arch.sync_threads()
+
+        k = cutlass.Int32(0)
+        while k < pw:
+            dk = s_p[k * pw + k]
+            if tidx == 0:
+                diag_d.store(dk, d_base + p0 + k)
+            rem = pw - (k + cutlass.Int32(1))
+            if rem > 0:
+                ro = tidx
+                while ro < rem:
+                    r = k + cutlass.Int32(1) + ro
+                    raw = s_p[r * pw + k]
+                    s_c[r] = raw
+                    s_p[r * pw + k] = raw / dk
+                    ro = ro + bdim
+                cute.arch.sync_threads()
+                ti = tidx
+                t_tot = rem * rem
+                while ti < t_tot:
+                    r_o = ti // rem
+                    c_o = ti - r_o * rem
+                    if c_o <= r_o:
+                        rr2 = k + cutlass.Int32(1) + r_o
+                        cc2 = k + cutlass.Int32(1) + c_o
+                        s_p[rr2 * pw + cc2] = s_p[rr2 * pw + cc2] - s_p[rr2 * pw + k] * s_c[cc2]
+                    ti = ti + bdim
+                cute.arch.sync_threads()
+            k = k + cutlass.Int32(1)
+
+        idx2 = cutlass.Int32(tidx)
+        while idx2 < tot:
+            rr3 = idx2 // pw
+            cc3 = idx2 - rr3 * pw
+            if cc3 < rr3:
+                mat.store(s_p[rr3 * pw + cc3], m_base + (p0 + rr3) * n + (p0 + cc3))
+            idx2 = idx2 + bdim
+
+    @cute.jit
+    def panel_trsm_f32(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemReadWrite[F32] = GMemReadWrite(mat, alignment_bytes=16)
+        g_d: GMemRead[F32] = GMemRead(diag_d, alignment_bytes=16)
+        rem = n - (p0 + pw)
+        if rem > 0:
+            rows_per_cta = 128
+            grid_y = (rem + rows_per_cta - 1) // rows_per_cta
+            self._k_panel_trsm_f32(g_m, g_d, n, p0, pw).launch(
+                grid=(batch_size, grid_y, 1), block=(128, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def _k_panel_trsm_f32(
+        self,
+        mat: GMemReadWrite[F32],
+        diag_d: GMemRead[F32],
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        r = p0 + pw + bidy * bdim + tidx
+        if r < n:
+            m_base = bidx * n * n
+            d_base = bidx * n
+            row_off = m_base + r * n + p0
+            k = cutlass.Int32(0)
+            while k < pw:
+                acc = cutlass.Float32(mat.load(row_off + k))
+                j = cutlass.Int32(0)
+                while j < k:
+                    l_kj = cutlass.Float32(mat.load(m_base + (p0 + k) * n + (p0 + j)))
+                    dj = cutlass.Float32(diag_d.load(d_base + p0 + j))
+                    acc = acc - cutlass.Float32(mat.load(row_off + j)) * dj * l_kj
+                    j = j + cutlass.Int32(1)
+                dk = cutlass.Float32(diag_d.load(d_base + p0 + k))
+                mat.store(acc / dk, row_off + k)
+                k = k + cutlass.Int32(1)
+
+    @cute.jit
+    def trailing_syrk_f32(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemReadWrite[F32] = GMemReadWrite(mat, alignment_bytes=16)
+        g_d: GMemRead[F32] = GMemRead(diag_d, alignment_bytes=16)
+        rem = n - (p0 + pw)
+        if rem > 0:
+            tile = 16
+            nt = (rem + tile - 1) // tile
+            self._k_trailing_syrk_f32(g_m, g_d, n, p0, pw).launch(
+                grid=(nt, nt, batch_size), block=(tile, tile, 1), stream=stream
+            )
+
+    @cute.kernel
+    def _k_trailing_syrk_f32(
+        self,
+        mat: GMemReadWrite[F32],
+        diag_d: GMemRead[F32],
+        n: IndexLike,
+        p0: IndexLike,
+        pw: IndexLike,
+    ) -> None:
+        tx, ty, _ = cute.arch.thread_idx()
+        bx, by, bz = cute.arch.block_idx()
+        if by >= bx:
+            r = p0 + pw + by * cutlass.Int32(16) + ty
+            c = p0 + pw + bx * cutlass.Int32(16) + tx
+            if r < n and c <= r:
+                m_base = bz * n * n
+                d_base = bz * n
+                acc = cutlass.Float32(0.0)
+                k = cutlass.Int32(0)
+                while k < pw:
+                    l_rk = cutlass.Float32(mat.load(m_base + r * n + p0 + k))
+                    l_ck = cutlass.Float32(mat.load(m_base + c * n + p0 + k))
+                    dk = cutlass.Float32(diag_d.load(d_base + p0 + k))
+                    acc = acc + l_rk * dk * l_ck
+                    k = k + cutlass.Int32(1)
+                idx = m_base + r * n + c
+                mat.store(cutlass.Float32(mat.load(idx)) - acc, idx)
+
+    @cute.jit
+    def solve_rhs_f32(
+        self,
+        mat: CuteTensorLike,
+        diag_d: CuteTensorLike,
+        rhs: CuteTensorLike,
+        batch_size: IndexLike,
+        n: IndexLike,
+        num_rhs: IndexLike,
+        stream: CuteStreamLike,
+    ) -> None:
+        g_m: GMemRead[F32] = GMemRead(mat, alignment_bytes=16)
+        g_d: GMemRead[F32] = GMemRead(diag_d, alignment_bytes=16)
+        g_r: GMemReadWrite[F32] = GMemReadWrite(rhs, alignment_bytes=16)
+        self._k_solve_rhs_f32(g_m, g_d, g_r, n, num_rhs).launch(
+            grid=(batch_size, 1, 1), block=(64, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def _k_solve_rhs_f32(
+        self,
+        mat: GMemRead[F32],
+        diag_d: GMemRead[F32],
+        rhs: GMemReadWrite[F32],
+        n: IndexLike,
+        num_rhs: IndexLike,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        bdim, _, _ = cute.arch.block_dim()
+        m_base = bidx * n * n
+        d_base = bidx * n
+        r_base = bidx * n * num_rhs
+        col = tidx
+        while col < num_rhs:
+            i = cutlass.Int32(1)
+            while i < n:
+                acc = cutlass.Float32(rhs.load(r_base + i * num_rhs + col))
+                j = cutlass.Int32(0)
+                while j < i:
+                    acc = acc - cutlass.Float32(mat.load(m_base + i * n + j)) * cutlass.Float32(
+                        rhs.load(r_base + j * num_rhs + col)
+                    )
+                    j = j + cutlass.Int32(1)
+                rhs.store(acc, r_base + i * num_rhs + col)
+                i = i + cutlass.Int32(1)
+            i_d = cutlass.Int32(0)
+            while i_d < n:
+                yv = cutlass.Float32(rhs.load(r_base + i_d * num_rhs + col))
+                rhs.store(
+                    yv / cutlass.Float32(diag_d.load(d_base + i_d)), r_base + i_d * num_rhs + col
+                )
+                i_d = i_d + cutlass.Int32(1)
+            i_b = n - cutlass.Int32(2)
+            while i_b >= 0:
+                acc_b = cutlass.Float32(rhs.load(r_base + i_b * num_rhs + col))
+                j_b = i_b + cutlass.Int32(1)
+                while j_b < n:
+                    acc_b = acc_b - cutlass.Float32(
+                        mat.load(m_base + j_b * n + i_b)
+                    ) * cutlass.Float32(rhs.load(r_base + j_b * num_rhs + col))
+                    j_b = j_b + cutlass.Int32(1)
+                rhs.store(acc_b, r_base + i_b * num_rhs + col)
+                i_b = i_b - cutlass.Int32(1)
+            col = col + bdim
+
+
 __all__ = [
+    "BlockedLdltKernel",
     "MultiCtaPanelTrsmKernel",
     "MultiCtaTrailingGemmKernel",
     "NodeParallelFusedKernel",

@@ -73,6 +73,7 @@ class TileSchedulePlan(ContractBase):
     recurrence_mode: str = "parallel_scan"
     use_fused_ldlt: bool = False
     symbolic_parallel_mode: str = "auto"
+    ldlt_mode: str = "single_cta"
 
 
 @dataclass(frozen=True)
@@ -402,6 +403,13 @@ class ScheduleOptimizer(ContractBase):
                     )
                     # Mild penalty for oversized panel SMEM vs occupancy
                     est_ms = est_ms / math.log2(1.0 + float(occ))
+                    static_smem_cap = min(hw.smem_bytes, 48 * 1024)
+                    ldlt_smem_need = (nx * nx + 2 * nx) * elem_bytes
+                    ldlt_mode = (
+                        "single_cta"
+                        if (ldlt_smem_need <= static_smem_cap and not use_multi)
+                        else "blocked_panel"
+                    )
                     if est_ms < best_cost_ms:
                         best_cost_ms = est_ms
                         best = TileSchedulePlan(
@@ -432,6 +440,7 @@ class ScheduleOptimizer(ContractBase):
                             num_chunks=p_star,
                             recurrence_mode=rec_mode,
                             use_fused_ldlt=fused_ldlt,
+                            ldlt_mode=ldlt_mode,
                         )
 
         if best is None:
@@ -1415,6 +1424,57 @@ class FusedSolveAdapter(ContractBase):
             ni,
             stream,
         )
+
+
+class CacheBundle(ContractBase):
+    """Unified 3-layer pure-dict cache bundle (``autotuner``, ``plan_graph``, ``cusadi2_plans``).
+
+    Zero ``json``/``pathlib`` imports inside sealed ``src/`` (KA402-clean): callers serialize
+    the returned dict with ``json.dumps`` / ``json.loads`` at the host boundary.
+    """
+
+    CACHE_BUNDLE_SCHEMA_VERSION: ClassVar[str] = "1"
+
+    @classmethod
+    def export_all(
+        cls,
+        *,
+        autotuner: ScheduleAutotuner | None = None,
+        include_plan_graph: bool = True,
+        cusadi2_plans: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Export all configured caches into one versioned JSON-serializable dict."""
+        return {
+            "schema_version": cls.CACHE_BUNDLE_SCHEMA_VERSION,
+            "autotuner": autotuner.to_dict() if autotuner is not None else {},
+            "plan_graph": ScheduleOptimizer.export_plan_cache() if include_plan_graph else {},
+            "cusadi2_plans": dict(cusadi2_plans) if cusadi2_plans is not None else {},
+        }
+
+    @classmethod
+    def import_all(
+        cls,
+        payload: dict[str, Any],
+        *,
+        autotuner: ScheduleAutotuner | None = None,
+        include_plan_graph: bool = True,
+    ) -> dict[str, int]:
+        """Import a cache bundle dict; returns per-layer loaded counts (``0`` on mismatch)."""
+        counts = {"autotuner": 0, "plan_graph": 0, "cusadi2_plans": 0}
+        if str(payload.get("schema_version", "")) != cls.CACHE_BUNDLE_SCHEMA_VERSION:
+            return counts
+        if autotuner is not None:
+            at_data = payload.get("autotuner", {})
+            if isinstance(at_data, dict):
+                counts["autotuner"] = autotuner.from_dict(at_data)
+        if include_plan_graph:
+            pg_data = payload.get("plan_graph", {})
+            if isinstance(pg_data, dict) and pg_data:
+                counts["plan_graph"] = ScheduleOptimizer.import_plan_cache(pg_data)
+        c2_data = payload.get("cusadi2_plans", {})
+        if isinstance(c2_data, dict):
+            counts["cusadi2_plans"] = len(c2_data)
+        return counts
 
 
 class StructuredBlockOps(ContractBase):

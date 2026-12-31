@@ -30,7 +30,12 @@ from moto_cutedsl.model import (
     ZeroOrderFunctions,
 )
 from moto_cutedsl.optimizers.fused import HardwareSpec, ScheduleOptimizer
-from moto_cutedsl.symbolic.kernel import SUPPORTED_CASADI_OPCODES
+from moto_cutedsl.symbolic._vendor_cusadi2 import Cusadi2VendorFrontend
+from moto_cutedsl.symbolic.kernel import (
+    ARITH_CASADI_OPCODES,
+    SUPPORTED_CASADI_OPCODES,
+    TRIG_CASADI_OPCODES,
+)
 
 
 class _SymbolicDeps(ContractBase):
@@ -48,13 +53,8 @@ class _SymbolicDeps(ContractBase):
 
     @staticmethod
     def cusadi2() -> Any:
-        imp: Any = __import__("importlib.util", fromlist=["find_spec"])
-        if imp.find_spec("cusadi2") is None:
-            raise ImportError(
-                "Optional dependency 'cusadi2' is required for CuSADi2 plan execution. "
-                "Install from https://github.com/johnviljoen/cusadi2.git."
-            )
-        return __import__("cusadi2")
+        """Return the vendored pure-Python ``cusadi2`` extraction frontend (zero external dep)."""
+        return Cusadi2VendorFrontend
 
     @staticmethod
     def unwrap(handle: Any) -> Any:
@@ -79,7 +79,7 @@ class Cusadi2PlanRuntime(ContractBase):
       clean batch lanes on-device without any host-device communication.
     """
 
-    OPCODE_SCHEMA_VERSION: str = "2"
+    OPCODE_SCHEMA_VERSION: str = "4"
     VALID_PARALLEL_MODES: ClassVar[frozenset[str]] = frozenset({"auto", "batch", "stage", "level"})
     MAX_LEVEL_SMEM_SLOTS: int = 4096
     _gpu_launcher: Callable[..., None] | None = None
@@ -264,6 +264,13 @@ class Cusadi2PlanRuntime(ContractBase):
         )
         self.total_out: int = int(entry["total_out"])
         self.opt_stats: dict[str, float | int] = dict(entry.get("opt_stats", {}))
+        used_ops = frozenset(self.ops)
+        if used_ops <= ARITH_CASADI_OPCODES:
+            self.opcode_tier: str = "arith"
+        elif used_ops <= TRIG_CASADI_OPCODES:
+            self.opcode_tier = "trig"
+        else:
+            self.opcode_tier = "full"
 
         # Level-parallel observability & tables
         self.num_levels: int = int(entry["n_levels"])
@@ -296,6 +303,72 @@ class Cusadi2PlanRuntime(ContractBase):
         self._explicit_dirty: bool = True
         self.eval_calls: int = 0
         self.eval_skipped: int = 0
+
+    _HEAVY_OPCODE_NAMES: ClassVar[dict[int, str]] = {
+        6: "exp",
+        7: "log",
+        8: "pow",
+        9: "constpow",
+        10: "sqrt",
+        13: "sin",
+        14: "cos",
+        15: "tan",
+        16: "asin",
+        17: "acos",
+        18: "atan",
+        26: "floor",
+        27: "ceil",
+        28: "fmod",
+        31: "copysign",
+        33: "erf",
+        37: "sinh",
+        38: "cosh",
+        39: "tanh",
+        40: "asinh",
+        41: "acosh",
+        42: "atanh",
+        43: "atan2",
+        93: "log1p",
+        94: "expm1",
+        95: "hypot",
+    }
+
+    def perf_hints(self) -> dict[str, object]:
+        """Return lightweight CuSADi2 bytecode tiering and parallelism performance hints."""
+        used_ops = frozenset(self.ops)
+        heavy_ops = sorted(
+            self._HEAVY_OPCODE_NAMES.get(op, f"op_{op}")
+            for op in used_ops
+            if op not in ARITH_CASADI_OPCODES
+        )
+        hints: list[str] = []
+        if self.opcode_tier == "full":
+            full_only = sorted(
+                self._HEAVY_OPCODE_NAMES.get(op, f"op_{op}")
+                for op in used_ops
+                if op not in TRIG_CASADI_OPCODES
+            )
+            hints.append(
+                f"Opcodes {full_only} promoted kernel to 'full' (50-op) tier "
+                "with higher register pressure and I-cache footprint."
+            )
+        elif self.opcode_tier == "trig":
+            hints.append(f"Opcodes {heavy_ops} promoted kernel from 'arith' to 'trig' tier.")
+        if self.peak_live_slots > Cusadi2PlanRuntime.MAX_LEVEL_SMEM_SLOTS:
+            hints.append(
+                f"peak_live_slots={self.peak_live_slots} exceeds "
+                f"MAX_LEVEL_SMEM_SLOTS={Cusadi2PlanRuntime.MAX_LEVEL_SMEM_SLOTS}; "
+                "parallel_mode='level' is unavailable."
+            )
+        return {
+            "opcode_tier": self.opcode_tier,
+            "num_opcodes_used": len(used_ops),
+            "num_levels": self.num_levels,
+            "max_level_width": self.max_level_width,
+            "peak_live_slots": self.peak_live_slots,
+            "heavy_opcodes": heavy_ops,
+            "hints": hints,
+        }
 
     def invalidate(self) -> None:
         """Mark cached outputs dirty so the next ``eval_gpu`` re-launches on GPU."""
@@ -468,7 +541,12 @@ class _ZeroOrderStub(ZeroOrderFunctions, ContractBase):
 
 
 class SymbolicDynamics(DynamicsFunc, ContractBase):
-    """CasADi symbolic explicit dynamics ``x_{t+1} = f(x, u)`` -> GPU ``DynamicsFunc``."""
+    """CasADi symbolic explicit dynamics ``x_{t+1} = f(x, u)`` -> GPU ``DynamicsFunc``.
+
+    Optional ``jac_fn(x, u) -> (jac_x, jac_u)`` lets callers supply analytic derivatives
+    (e.g. from Pinocchio ``computeRNEADerivatives`` / frame Jacobians) instead of calling
+    ``ca.jacobian`` on the full expression tree.
+    """
 
     def __init__(
         self,
@@ -476,6 +554,7 @@ class SymbolicDynamics(DynamicsFunc, ContractBase):
         input_dim: int,
         expr_fn: Callable[[Any, Any], Any],
         *,
+        jac_fn: Callable[[Any, Any], tuple[Any, Any]] | None = None,
         name: str = "symbolic_dynamics",
         solver_kind: str | None = None,
         parallel_mode: str = "auto",
@@ -484,11 +563,15 @@ class SymbolicDynamics(DynamicsFunc, ContractBase):
         ca = _SymbolicDeps.casadi()
         self._name = name
         self._solver_kind = solver_kind
+        self._uses_analytic_jac = jac_fn is not None
         x = ca.SX.sym("x", state_dim)
         u = ca.SX.sym("u", input_dim)
         f_expr = expr_fn(x, u)
-        jx_expr = ca.jacobian(f_expr, x)
-        ju_expr = ca.jacobian(f_expr, u)
+        if jac_fn is not None:
+            jx_expr, ju_expr = jac_fn(x, u)
+        else:
+            jx_expr = ca.jacobian(f_expr, x)
+            ju_expr = ca.jacobian(f_expr, u)
         self._fn = ca.Function(
             name,
             [x, u],
@@ -497,6 +580,10 @@ class SymbolicDynamics(DynamicsFunc, ContractBase):
             ["f_next", "jac_x", "jac_u"],
         )
         self._runtime = Cusadi2PlanRuntime(self._fn, parallel_mode=parallel_mode)
+
+    @property
+    def uses_analytic_jacobian(self) -> bool:
+        return self._uses_analytic_jac
 
     def solver_kind(self) -> str | None:
         return self._solver_kind
@@ -529,7 +616,11 @@ class SymbolicDynamics(DynamicsFunc, ContractBase):
 
 
 class SymbolicImplicitDynamics(ImplicitDynamicsFunc, ContractBase):
-    """CasADi symbolic implicit dynamics ``r(x, u, x_next, p) = 0`` -> GPU contract."""
+    """CasADi symbolic implicit dynamics ``r(x, u, x_next, p) = 0`` -> GPU contract.
+
+    Optional ``jac_fn(x, u, x_next, p) -> (jac_x, jac_u, jac_next)`` bypasses ``ca.jacobian``
+    when analytic derivatives are supplied directly.
+    """
 
     def __init__(
         self,
@@ -539,6 +630,7 @@ class SymbolicImplicitDynamics(ImplicitDynamicsFunc, ContractBase):
         expr_fn: Callable[[Any, Any, Any, Any], Any],
         params: CuteTensorLike,
         *,
+        jac_fn: Callable[[Any, Any, Any, Any], tuple[Any, Any, Any]] | None = None,
         param_dim: int = 0,
         name: str = "symbolic_implicit_dynamics",
         solver_kind: str | None = None,
@@ -549,6 +641,7 @@ class SymbolicImplicitDynamics(ImplicitDynamicsFunc, ContractBase):
         self._name = name
         self._params = params
         self._solver_kind = solver_kind
+        self._uses_analytic_jac = jac_fn is not None
         self._x_spec = VariableSpec(name="x", shape=(state_dim,), dtype=DType.FLOAT64)
         self._u_spec = VariableSpec(name="u", shape=(input_dim,), dtype=DType.FLOAT64)
         self._r_spec = VariableSpec(name="r", shape=(residual_dim,), dtype=DType.FLOAT64)
@@ -559,9 +652,12 @@ class SymbolicImplicitDynamics(ImplicitDynamicsFunc, ContractBase):
         xn = ca.SX.sym("x_next", state_dim)
         p = ca.SX.sym("p", p_d)
         r_expr = expr_fn(x, u, xn, p)
-        jx_expr = ca.jacobian(r_expr, x)
-        ju_expr = ca.jacobian(r_expr, u)
-        jn_expr = ca.jacobian(r_expr, xn)
+        if jac_fn is not None:
+            jx_expr, ju_expr, jn_expr = jac_fn(x, u, xn, p)
+        else:
+            jx_expr = ca.jacobian(r_expr, x)
+            ju_expr = ca.jacobian(r_expr, u)
+            jn_expr = ca.jacobian(r_expr, xn)
         self._fn = ca.Function(
             name,
             [x, u, xn, p],
@@ -574,6 +670,10 @@ class SymbolicImplicitDynamics(ImplicitDynamicsFunc, ContractBase):
             f"{name}_res", [x, u, xn, p], [r_expr], ["x", "u", "x_next", "p"], ["res"]
         )
         self._res_runtime = Cusadi2PlanRuntime(self._res_fn)
+
+    @property
+    def uses_analytic_jacobian(self) -> bool:
+        return self._uses_analytic_jac
 
     def solver_kind(self) -> str | None:
         return self._solver_kind
@@ -648,7 +748,13 @@ class SymbolicImplicitDynamics(ImplicitDynamicsFunc, ContractBase):
 
 
 class SymbolicCost(CostFunc, ContractBase):
-    """CasADi symbolic stage cost ``l(x, u)`` -> GPU ``CostFunc`` with exact grad & Hessian."""
+    """CasADi symbolic stage cost ``l(x, u)`` -> GPU ``CostFunc``.
+
+    ``hessian_mode="gauss_newton"`` omits second-order constraint Hessians downstream;
+    ``hessian_mode="exact"`` opts in to exact second-order derivatives.
+    """
+
+    VALID_HESSIAN_MODES: ClassVar[frozenset[str]] = frozenset({"gauss_newton", "exact"})
 
     def __init__(
         self,
@@ -656,11 +762,18 @@ class SymbolicCost(CostFunc, ContractBase):
         input_dim: int,
         expr_fn: Callable[[Any, Any], Any],
         *,
+        hessian_mode: str = "gauss_newton",
         name: str = "symbolic_cost",
         parallel_mode: str = "auto",
     ) -> None:
         super().__init__()
+        if hessian_mode not in self.VALID_HESSIAN_MODES:
+            raise ValueError(
+                f"Unknown hessian_mode={hessian_mode!r}; expected one of "
+                f"{sorted(self.VALID_HESSIAN_MODES)}."
+            )
         ca = _SymbolicDeps.casadi()
+        self._hessian_mode = hessian_mode
         x = ca.SX.sym("x", state_dim)
         u = ca.SX.sym("u", input_dim)
         c_expr = expr_fn(x, u)
@@ -674,6 +787,10 @@ class SymbolicCost(CostFunc, ContractBase):
             ["cost", "grad_x", "grad_u", "hess_x", "hess_u"],
         )
         self._runtime = Cusadi2PlanRuntime(self._fn, parallel_mode=parallel_mode)
+
+    @property
+    def hessian_mode(self) -> str:
+        return self._hessian_mode
 
     def casadi_function(self) -> Any:
         return self._fn
@@ -752,7 +869,11 @@ class SymbolicTerminalCost(TerminalCostFunc, ContractBase):
 
 
 class SymbolicConstraint(ConstraintFunc, ContractBase):
-    """CasADi symbolic inequality constraint ``c(x, u) <= 0`` -> GPU ``ConstraintFunc``."""
+    """CasADi symbolic inequality constraint ``c(x, u) <= 0`` -> GPU ``ConstraintFunc``.
+
+    Optional ``jac_fn(x, u) -> (jac_x, jac_u)`` supplies analytic Jacobians directly.
+    ``hessian_mode="gauss_newton"`` omits/zeros constraint Hessians.
+    """
 
     def __init__(
         self,
@@ -761,19 +882,31 @@ class SymbolicConstraint(ConstraintFunc, ContractBase):
         residual_dim: int,
         expr_fn: Callable[[Any, Any], Any],
         *,
+        jac_fn: Callable[[Any, Any], tuple[Any, Any]] | None = None,
+        hessian_mode: str = "gauss_newton",
         name: str = "symbolic_constraint",
         solver_kind: str | None = None,
         parallel_mode: str = "auto",
     ) -> None:
         super().__init__()
+        if hessian_mode not in SymbolicCost.VALID_HESSIAN_MODES:
+            raise ValueError(
+                f"Unknown hessian_mode={hessian_mode!r}; expected one of "
+                f"{sorted(SymbolicCost.VALID_HESSIAN_MODES)}."
+            )
         ca = _SymbolicDeps.casadi()
         self._solver_kind = solver_kind
+        self._hessian_mode = hessian_mode
+        self._uses_analytic_jac = jac_fn is not None
         self._r_spec = VariableSpec(name="c_ineq", shape=(residual_dim,), dtype=DType.FLOAT64)
         x = ca.SX.sym("x", state_dim)
         u = ca.SX.sym("u", input_dim)
         c_expr = expr_fn(x, u)
-        jx_expr = ca.jacobian(c_expr, x)
-        ju_expr = ca.jacobian(c_expr, u)
+        if jac_fn is not None:
+            jx_expr, ju_expr = jac_fn(x, u)
+        else:
+            jx_expr = ca.jacobian(c_expr, x)
+            ju_expr = ca.jacobian(c_expr, u)
         self._fn = ca.Function(
             name,
             [x, u],
@@ -782,6 +915,14 @@ class SymbolicConstraint(ConstraintFunc, ContractBase):
             ["res", "jac_x", "jac_u"],
         )
         self._runtime = Cusadi2PlanRuntime(self._fn, parallel_mode=parallel_mode)
+
+    @property
+    def uses_analytic_jacobian(self) -> bool:
+        return self._uses_analytic_jac
+
+    @property
+    def hessian_mode(self) -> str:
+        return self._hessian_mode
 
     def solver_kind(self) -> str | None:
         return self._solver_kind
@@ -840,6 +981,8 @@ class SymbolicEdgeConstraint(EdgeEqualityFunc, ContractBase):
         self,
         expr_fn: Callable[..., Any],
         *,
+        jac_fn: Callable[..., tuple[Any, Any, Any]] | None = None,
+        hessian_mode: str = "gauss_newton",
         state_dim: int | None = None,
         input_dim: int | None = None,
         param_dim: int = 0,
@@ -849,7 +992,15 @@ class SymbolicEdgeConstraint(EdgeEqualityFunc, ContractBase):
         parallel_mode: str = "auto",
     ) -> None:
         super().__init__()
+        if hessian_mode not in SymbolicCost.VALID_HESSIAN_MODES:
+            raise ValueError(
+                f"Unknown hessian_mode={hessian_mode!r}; expected one of "
+                f"{sorted(SymbolicCost.VALID_HESSIAN_MODES)}."
+            )
         self._expr_fn = expr_fn
+        self._jac_fn = jac_fn
+        self._hessian_mode = hessian_mode
+        self._uses_analytic_jac = jac_fn is not None
         self._name = name
         self._solver_kind = solver_kind
         self._parallel_mode = parallel_mode
@@ -867,6 +1018,14 @@ class SymbolicEdgeConstraint(EdgeEqualityFunc, ContractBase):
                 input_dim=input_dim if input_dim is not None else 0,
                 param_dim=param_dim,
             )
+
+    @property
+    def uses_analytic_jacobian(self) -> bool:
+        return self._uses_analytic_jac
+
+    @property
+    def hessian_mode(self) -> str:
+        return self._hessian_mode
 
     @staticmethod
     def _count_params(fn: Callable[..., Any]) -> int:
@@ -941,9 +1100,17 @@ class SymbolicEdgeConstraint(EdgeEqualityFunc, ContractBase):
             r_dim *= s
         self._residual_dim = r_dim
 
-        j_src = ca.jacobian(r_expr, x_src)
-        j_dst = ca.jacobian(r_expr, x_dst)
-        j_u = ca.jacobian(r_expr, u_src)
+        if self._jac_fn is not None:
+            if self._arity == 2:
+                j_src, j_dst, j_u = self._jac_fn(x_src, x_dst)
+            elif self._arity == 3:
+                j_src, j_dst, j_u = self._jac_fn(x_src, x_dst, u_src)
+            else:
+                j_src, j_dst, j_u = self._jac_fn(x_src, x_dst, u_src, p_sym)
+        else:
+            j_src = ca.jacobian(r_expr, x_src)
+            j_dst = ca.jacobian(r_expr, x_dst)
+            j_u = ca.jacobian(r_expr, u_src)
 
         if self._arity == 2:
             in_syms = [x_src, x_dst]
@@ -1023,6 +1190,62 @@ class SymbolicEdgeConstraint(EdgeEqualityFunc, ContractBase):
         )
 
 
+class PrecomputePlan(ContractBase):
+    """Moto-style parameter-only ``p -> precomputed_p`` remap with version-token caching.
+
+    Runs on GPU via :class:`Cusadi2PlanRuntime` ONLY when the input parameter tensor ``p``
+    changes (zero host-device sync, zero recompute when only ``(x, u)`` change).
+    """
+
+    def __init__(
+        self,
+        param_dim: int,
+        expr_fn: Callable[[Any], Any],
+        *,
+        name: str = "precompute_remap",
+        parallel_mode: str = "auto",
+    ) -> None:
+        super().__init__()
+        ca = _SymbolicDeps.casadi()
+        p = ca.SX.sym("p", param_dim)
+        out_expr = expr_fn(p)
+        self._out_dim = int(out_expr.shape[0]) * int(out_expr.shape[1])
+        self._fn = ca.Function(name, [p], [out_expr], ["p"], ["p_out"])
+        self._runtime = Cusadi2PlanRuntime(self._fn, parallel_mode=parallel_mode)
+
+    @property
+    def out_dim(self) -> int:
+        return self._out_dim
+
+    @property
+    def eval_calls(self) -> int:
+        return self._runtime.eval_calls
+
+    @property
+    def eval_skipped(self) -> int:
+        return self._runtime.eval_skipped
+
+    def plan_runtime(self) -> Cusadi2PlanRuntime:
+        return self._runtime
+
+    def casadi_function(self) -> Any:
+        return self._fn
+
+    def eval_gpu(
+        self,
+        params: CuteTensorLike,
+        out_precomputed: CuteTensorLike,
+        *,
+        stream: CuteStreamLike,
+    ) -> None:
+        """Evaluate ``p -> precomputed_p`` on GPU, skipping launch if ``p`` is unchanged."""
+        self._runtime.eval_gpu(
+            (_SymbolicDeps.unwrap(params),),
+            (_SymbolicDeps.unwrap(out_precomputed),),
+            stream=stream,
+        )
+
+
 class Cusadi2PlanExporter(ContractBase):
     """Exports lowered ``casadi.Function`` bundles via real ``cusadi2.write_plan``."""
 
@@ -1035,8 +1258,14 @@ class Cusadi2PlanExporter(ContractBase):
         write_kernel: bool = True,
         dtype: str = "double",
     ) -> dict[str, str]:
-        """Write ``<name>.plan`` files (and optional kernel source) via ``cusadi2``."""
-        c2 = _SymbolicDeps.cusadi2()
+        """Write ``<name>.plan`` files (and optional kernel source) via external ``cusadi2``."""
+        imp: Any = __import__("importlib.util", fromlist=["find_spec"])
+        if imp.find_spec("cusadi2") is None:
+            raise ImportError(
+                "Optional external 'cusadi2' package is required for binary .plan/CUDA export. "
+                "Runtime GPU evaluation uses the vendored pure-Python extractor with no install."
+            )
+        c2: Any = __import__("cusadi2")
         os_mod: Any = __import__("os")
         os_mod.makedirs(output_dir, exist_ok=True)
         written: dict[str, str] = {}
@@ -1056,6 +1285,8 @@ class Cusadi2PlanExporter(ContractBase):
 
 class SymbolicOcpBuilder(ContractBase):
     """Lowers symbolic (and/or mixed analytic) stage funcs into ``ProblemFormulation``."""
+
+    VALID_HESSIAN_MODES: ClassVar[frozenset[str]] = frozenset({"gauss_newton", "exact"})
 
     @staticmethod
     def sym(
@@ -1100,8 +1331,14 @@ class SymbolicOcpBuilder(ContractBase):
         initial_boundary: BoundaryFunc | None = None,
         terminal_boundary: BoundaryFunc | None = None,
         node_overrides: Mapping[str, ContractBase] | None = None,
+        hessian_mode: str = "gauss_newton",
     ) -> ProblemFormulation:
         """Assemble a chain ``ProblemFormulation`` accepting mixed symbolic/analytic funcs."""
+        if hessian_mode not in SymbolicOcpBuilder.VALID_HESSIAN_MODES:
+            raise ValueError(
+                f"Unknown hessian_mode={hessian_mode!r}; expected one of "
+                f"{sorted(SymbolicOcpBuilder.VALID_HESSIAN_MODES)}."
+            )
         stub = _ZeroOrderStub(state_dim, input_dim)
         x_spec = VariableSpec(name="x", shape=(state_dim,), dtype=DType.FLOAT64)
         u_spec = VariableSpec(name="u", shape=(input_dim,), dtype=DType.FLOAT64)

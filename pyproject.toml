@@ -13,8 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 symbolic = [
-    "casadi>=3.7",
-    "cusadi2 @ git+https://github.com/johnviljoen/cusadi2.git",
+    "casadi>=3.6",
 ]
 
 [tool.uv.sources]

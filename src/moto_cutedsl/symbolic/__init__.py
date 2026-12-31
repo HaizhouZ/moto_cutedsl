@@ -15,6 +15,7 @@ from moto_cutedsl.symbolic.kernel import (
 from moto_cutedsl.symbolic.model import (
     Cusadi2PlanExporter as Cusadi2PlanExporter,
     Cusadi2PlanRuntime as Cusadi2PlanRuntime,
+    PrecomputePlan,
     SymbolicBoundary as SymbolicBoundary,
     SymbolicConstraint,
     SymbolicCost,
@@ -26,6 +27,7 @@ from moto_cutedsl.symbolic.model import (
 )
 
 __all__ = [
+    "PrecomputePlan",
     "SymbolicConstraint",
     "SymbolicCost",
     "SymbolicDynamics",

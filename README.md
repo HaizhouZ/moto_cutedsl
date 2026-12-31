@@ -40,6 +40,10 @@ x_val, u_val = state[x_st], state[u_st]
 uv run --no-sync kcutedsl check --strict-ci
 ```
 
+## Attribution
+
+The minimal pure-Python CasADi `SXFunction` → `SerialProgram` / `LevelPlan` extractor in [`src/moto_cutedsl/symbolic/_vendor_cusadi2/`](src/moto_cutedsl/symbolic/_vendor_cusadi2/NOTICE.md) is vendored from [`johnviljoen/cusadi2`](https://github.com/johnviljoen/cusadi2) (commit `2c54db97d4f64263601cc157060e77724b26faa3`) under the [MIT License](src/moto_cutedsl/symbolic/_vendor_cusadi2/LICENSE).
+
 ## License
 
 Licensed under [MITNC-1.1](LICENSE).
